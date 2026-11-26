@@ -21,7 +21,11 @@ export function useAccountOnboarding(options: {
   const createForm = ref(emptyAccountCreateForm())
   const authorization = useAccountAuthorization(() => finishCreate(reauthorizingAccount.value
     ? t('accounts.onboarding.reauthorized')
-    : t('accounts.onboarding.accountAdded')))
+    : t('accounts.onboarding.accountAdded')), {
+    onVerificationRequired: async () => {
+      await options.reload()
+    },
+  })
   let submissionIds: string[] = []
   watch(createForm, () => {
     submissionIds = []
@@ -52,6 +56,10 @@ export function useAccountOnboarding(options: {
 
   async function handleCreate(document?: Record<string, unknown>) {
     if (createForm.value.mode === 'oauth') {
+      if (authorization.view.value.status === 'verification_required') {
+        await authorization.verify()
+        return
+      }
       await authorization.complete()
       return
     }

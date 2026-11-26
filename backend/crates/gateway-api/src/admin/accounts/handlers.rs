@@ -88,6 +88,10 @@ where
             "/api/admin/accounts/oauth/complete",
             post(complete_account_authorization::<S>),
         )
+        .route(
+            "/api/admin/accounts/oauth/verify",
+            post(verify_account_authorization::<S>),
+        )
 }
 
 async fn move_native_refresh_group_member<S>(
@@ -277,6 +281,27 @@ where
     Ok(AdminResponse::new(
         StatusCode::CREATED,
         AdminEnvelope::ok(AccountMutationData::from(result)),
+    ))
+}
+
+async fn verify_account_authorization<S>(
+    _auth: AdminAuth,
+    State(state): State<S>,
+    AdminJson(request): AdminJson<AccountActionRequest>,
+) -> Result<impl IntoResponse, AdminError>
+where
+    S: SessionState + Send + Sync,
+{
+    let account_id = request.into_id().map_err(map_wire_error)?;
+    let result = state
+        .admin_services()
+        .credentials()
+        .verify_authorization(&account_id)
+        .await
+        .map_err(map_service_error)?;
+    Ok(AdminResponse::new(
+        StatusCode::OK,
+        AdminEnvelope::ok(AccountAuthorizationVerificationData::from(result)),
     ))
 }
 

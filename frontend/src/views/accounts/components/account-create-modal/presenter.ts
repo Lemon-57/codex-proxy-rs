@@ -18,7 +18,10 @@ export function resolveAccountCreatePresentation(input: {
   const isBatch = form.source?.kind === 'bundle'
   const configuring = !input.reauthorizing && form.step === 'settings'
   const modes = importModeOptions(id)
-  const available = isBatch || (form.mode === 'oauth' && Boolean(authorization.flow)) || modes.some(mode => mode.value === form.mode)
+  const verificationRequired = form.mode === 'oauth'
+    && (authorization.status === 'verification_required' || authorization.status === 'verifying')
+    && Boolean(authorization.verification?.url)
+  const available = isBatch || verificationRequired || (form.mode === 'oauth' && Boolean(authorization.flow)) || modes.some(mode => mode.value === form.mode)
   let description = t('accounts.onboarding.jsonDescription')
   if (isBatch)
     description = t('accounts.onboarding.packageDescription')
@@ -32,7 +35,9 @@ export function resolveAccountCreatePresentation(input: {
     description = t('accounts.onboarding.refreshTokenDescription')
 
   let canSubmit = available && !input.busy
-  if (form.mode === 'oauth')
+  if (verificationRequired)
+    canSubmit = !input.busy
+  else if (form.mode === 'oauth')
     canSubmit &&= Boolean(authorization.flow && input.callback.trim())
   else if (form.mode !== 'api_key')
     canSubmit &&= Boolean(form.importTexts[form.mode].trim())
@@ -40,6 +45,7 @@ export function resolveAccountCreatePresentation(input: {
   return {
     configuring,
     isBatch,
+    verificationRequired,
     provider: id,
     label,
     modeOptions: modes,
@@ -82,9 +88,11 @@ export function resolveAccountCreatePresentation(input: {
           },
     canSubmit,
     submitLabel: form.mode === 'oauth'
-      ? input.reauthorizing
-        ? t('accounts.onboarding.completeReauthorization')
-        : t('accounts.onboarding.completeImport')
+      ? verificationRequired
+        ? t('accounts.onboarding.completeFinalAuthorization')
+        : input.reauthorizing
+          ? t('accounts.onboarding.completeReauthorization')
+          : t('accounts.onboarding.completeImport')
       : isBatch
         ? t('accounts.onboarding.batchImport')
         : t('accounts.filters.importAccount'),

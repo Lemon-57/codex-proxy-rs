@@ -32,8 +32,22 @@ export interface AccountImportTaskDetail extends AccountImportTask {
   items: AccountImportTaskItem[]
 }
 
+export interface AccountOAuthVerification {
+  url: string
+  message?: string | null
+  learnMoreUrl?: string | null
+  reasonCode?: string | null
+}
+
 export interface AccountOAuthCompleteResponse {
   accountId: string
+  verification?: AccountOAuthVerification | null
+}
+
+export interface AccountOAuthVerifyResponse {
+  accountId: string
+  verified: boolean
+  verification?: AccountOAuthVerification | null
 }
 
 export interface AccountOAuthStartResponse {
@@ -175,6 +189,15 @@ function providerInputBody(data: object) {
 export function completeAccountOAuth(data: AccountOAuthCompleteParam, options: RequestOptions = {}) {
   return request<AccountOAuthCompleteResponse>({
     url: '/api/admin/accounts/oauth/complete',
+    method: 'POST',
+    data,
+    ...options,
+  })
+}
+
+export function verifyAccountOAuth(data: AccountIdParam, options: RequestOptions = {}) {
+  return request<AccountOAuthVerifyResponse>({
+    url: '/api/admin/accounts/oauth/verify',
     method: 'POST',
     data,
     ...options,

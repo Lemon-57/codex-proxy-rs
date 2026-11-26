@@ -18,6 +18,8 @@ pub struct SettingsValues {
     pub(crate) request_location_enabled: bool,
     pub(crate) request_location: crate::account::RequestLocation,
     pub(crate) max_concurrent_per_account: u32,
+    #[serde(default)]
+    pub(crate) default_concurrency_rules: crate::account::AccountConcurrencyDefaults,
     pub(crate) max_waiting_per_key: u32,
     pub(crate) max_waiting_per_account: u32,
     pub(crate) key_queue_timeout_seconds: u32,
@@ -211,6 +213,20 @@ impl SettingsValues {
     }
 
     #[must_use]
+    pub fn with_default_concurrency_rules(
+        mut self,
+        rules: crate::account::AccountConcurrencyDefaults,
+    ) -> Self {
+        self.default_concurrency_rules = rules;
+        self
+    }
+
+    #[must_use]
+    pub const fn default_concurrency_rules(&self) -> &crate::account::AccountConcurrencyDefaults {
+        &self.default_concurrency_rules
+    }
+
+    #[must_use]
     pub fn new(
         max_concurrent_per_account: u32,
         rotation_strategy: impl Into<String>,
@@ -227,6 +243,7 @@ impl SettingsValues {
             request_location_enabled: false,
             request_location: crate::account::RequestLocation::default(),
             max_concurrent_per_account,
+            default_concurrency_rules: crate::account::AccountConcurrencyDefaults::default(),
             max_waiting_per_key: 0,
             max_waiting_per_account: 0,
             key_queue_timeout_seconds: 30,

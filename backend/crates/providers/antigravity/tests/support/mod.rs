@@ -111,6 +111,7 @@ impl ProviderLeaseGuard for Lease {
 
 pub(crate) struct Fixture {
     pub(crate) provider: Arc<AntigravityProvider>,
+    pub(crate) admin: Arc<crate::admin::AntigravityAdmin>,
     pub(crate) catalog: Arc<CatalogService>,
     pub(crate) store: Arc<MemoryPorts>,
     pub(crate) feedback: Arc<gateway_core::account::AccountFeedbackStats>,
@@ -237,16 +238,30 @@ impl Fixture {
             origin.clone(),
         ));
         let provider = Arc::new(AntigravityProvider::new(
-            kind,
+            kind.clone(),
             &ports,
-            credentials,
+            credentials.clone(),
             catalog.clone(),
             quota.clone(),
-            release,
+            release.clone(),
             origin,
         ));
+        let admin = Arc::new(crate::admin::AntigravityAdmin {
+            kind: kind.clone(),
+            credentials: credentials.clone(),
+            authorization: crate::credential::AuthorizationService {
+                kind,
+                credentials,
+                oauth,
+                store: ports.oauth_pending(),
+            },
+            catalog: catalog.clone(),
+            release,
+            quota: quota.clone(),
+        });
         Self {
             provider,
+            admin,
             catalog,
             store,
             feedback: ports.account_feedback(),

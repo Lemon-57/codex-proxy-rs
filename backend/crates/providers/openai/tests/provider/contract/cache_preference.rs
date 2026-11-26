@@ -225,7 +225,7 @@ async fn strict_cache_preference_waits_and_preserves_binding_on_rejected_waits()
                     session_binding::context_with_affinity_policy(
                         "req_strict_cache",
                         contract_account_scope(),
-                        policy,
+                        policy.clone(),
                     ),
                 )
             };

@@ -3,6 +3,7 @@ import type { useSettingsForm } from './useSettingsForm'
 import { computed } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { protectionPolicyError, trimProtectionText } from '../components/error-protection/policy'
+import { validateConcurrencyRulesDraft } from '../utils/concurrencyRules'
 import { isSemver } from '../utils/version'
 
 type SettingsForm = ReturnType<typeof useSettingsForm>['form']
@@ -28,6 +29,12 @@ export function useSettingsFormRules(form: () => SettingsForm) {
     'refreshMarginSeconds': integer(0, Number.MAX_SAFE_INTEGER, t('settings.form.invalidRefreshSettings')),
     'refreshConcurrency': integer(0, 4_294_967_295, t('settings.form.invalidRefreshSettings')),
     'maxConcurrentPerAccount': integer(0, 4_294_967_295, t('settings.form.invalidConcurrency')),
+    'defaultConcurrencyRules': {
+      trigger: [],
+      validator: () => validateConcurrencyRulesDraft(form().defaultConcurrencyRules)
+        ? true
+        : new Error(t('settings.form.invalidConcurrencyRules')),
+    },
     'openaiGuardianReservedConcurrency': integer(0, 4_294_967_295, t('settings.form.invalidReviewConcurrency')),
     'accountAffinity': {
       required: true,

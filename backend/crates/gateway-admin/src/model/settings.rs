@@ -53,6 +53,8 @@ pub struct RuntimeSettingsValues {
     pub refresh_margin_seconds: u64,
     pub refresh_concurrency: u32,
     pub max_concurrent_per_account: u32,
+    #[serde(default)]
+    pub default_concurrency_rules: gateway_core::account::AccountConcurrencyDefaults,
     pub max_waiting_per_key: u32,
     pub max_waiting_per_account: u32,
     pub key_queue_timeout_seconds: u32,
@@ -211,6 +213,7 @@ impl RuntimeSettingsValues {
         self.request_location
             .validate()
             .map_err(|_| "request_location")?;
+        self.default_concurrency_rules.validate()?;
         gateway_core::settings::validate_request_limits(
             self.max_waiting_per_key,
             self.max_waiting_per_account,

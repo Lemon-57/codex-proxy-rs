@@ -423,3 +423,146 @@ async fn peer_model_facts_keep_membership_quota_and_revision_separate() {
             .is_empty()
     );
 }
+
+#[tokio::test]
+async fn validation_required_returns_google_verification_url_and_succeeds_after_verification() {
+    use gateway_admin::model::provider_credentials::AuthorizationVerificationOutcome;
+    use gateway_admin::ports::provider::ProviderAdmin;
+
+    let server = MockServer::start().await;
+    let verify_url = "https://accounts.google.com/v3/signin/continue?plt=test_token&continue=https://developers.google.com/gemini-code-assist/auth/auth_success_gemini";
+    let learn_more = "https://support.google.com/accounts?p=al_alert";
+    Mock::given(path("/v1internal:loadCodeAssist"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "cloudaicompanionProject": "proj-1",
+            "currentTier": {"id": "standard-tier", "name": "Antigravity"},
+            "paidTier": {"id": "g1-ultra-tier", "name": "Google AI Ultra"},
+            "ineligibleTiers": [{
+                "reasonCode": "VALIDATION_REQUIRED",
+                "validationErrorMessage": "Verify your account to continue.",
+                "validationUrl": verify_url,
+                "validationLearnMoreUrl": learn_more
+            }]
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(path("/v1internal:fetchAvailableModels"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "models": {"fixture-model": {"displayName": "Gemini"}}
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(path("/v1internal:retrieveUserQuotaSummary"))
+        .respond_with(ResponseTemplate::new(403).set_body_json(json!({
+            "error": {
+                "code": 403,
+                "message": "Verify your account to continue.",
+                "status": "PERMISSION_DENIED",
+                "details": [{
+                    "@type": "type.googleapis.com/google.rpc.ErrorInfo",
+                    "reason": "VALIDATION_REQUIRED",
+                    "domain": "cloudcode-pa.googleapis.com",
+                    "metadata": {
+                        "validation_error_message": "Verify your account to continue.",
+                        "validation_url": verify_url,
+                        "validation_learn_more_url": learn_more
+                    }
+                }]
+            }
+        })))
+        .mount(&server)
+        .await;
+
+    let f = Fixture::new(&server.uri());
+    let account = f.store.primary().loaded.lock().unwrap().account.clone();
+    assert_eq!(
+        f.admin.plan_type_display("g1-ultra-tier"),
+        "Google AI Ultra"
+    );
+    assert_eq!(f.admin.plan_type_display("g1-pro-tier"), "Google AI Pro");
+    assert_eq!(f.admin.plan_type_display("free-tier"), "Antigravity");
+
+    let outcome = f.admin.verify_authorization(account.id()).await.unwrap();
+    match outcome {
+        AuthorizationVerificationOutcome::Required(verification) => {
+            assert_eq!(verification.url, verify_url);
+            assert_eq!(
+                verification.message.as_deref(),
+                Some("Verify your account to continue.")
+            );
+            assert_eq!(verification.learn_more_url.as_deref(), Some(learn_more));
+            assert_eq!(
+                verification.reason_code.as_deref(),
+                Some("VALIDATION_REQUIRED")
+            );
+        }
+        other => panic!("expected Required verification outcome, got {other:?}"),
+    }
+    assert!(f.store.primary().quota.lock().unwrap().is_none());
+
+    // 模拟用户完成浏览器验证后重新确认最终授权
+    server.reset().await;
+    Mock::given(path("/v1internal:loadCodeAssist"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "cloudaicompanionProject": "proj-1",
+            "currentTier": {"id": "free-tier", "name": "Antigravity"},
+            "paidTier": {"id": "g1-ultra-tier", "name": "Google AI Ultra"}
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(path("/v1internal:fetchAvailableModels"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "models": {"fixture-model": {"displayName": "Gemini", "quotaInfo": {"remainingFraction": 0.9, "resetTime": "2099-01-01T00:00:00Z"}}}
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(path("/v1internal:retrieveUserQuotaSummary"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "groups": [{"displayName": "Gemini Models", "buckets": [{"bucketId": "gemini-5h", "displayName": "5h", "window": "5h", "remainingFraction": 0.9, "resetTime": "2099-01-01T00:00:00Z"}]}]
+        })))
+        .mount(&server)
+        .await;
+
+    let outcome = f.admin.verify_authorization(account.id()).await.unwrap();
+    assert_eq!(outcome, AuthorizationVerificationOutcome::Verified);
+    let view = f.quota.read(account.id()).await.unwrap();
+    assert_eq!(view.plan_type.as_deref(), Some("g1-ultra-tier"));
+}
+
+#[tokio::test]
+async fn validation_required_without_project_extracts_challenge_and_rejects_untrusted_urls() {
+    use gateway_admin::model::provider_credentials::AuthorizationVerificationOutcome;
+    use gateway_admin::ports::provider::ProviderAdmin;
+
+    let server = MockServer::start().await;
+    let verify_url = "https://accounts.google.com/v3/signin/continue?plt=empty_proj";
+    Mock::given(path("/v1internal:loadCodeAssist"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "ineligibleTiers": [{
+                "reasonCode": "VALIDATION_REQUIRED",
+                "validationErrorMessage": "Verify account",
+                "validationUrl": verify_url
+            }]
+        })))
+        .mount(&server)
+        .await;
+    let f = Fixture::new(&server.uri());
+    let account = f.store.primary().loaded.lock().unwrap().account.clone();
+    let outcome = f.admin.verify_authorization(account.id()).await.unwrap();
+    assert!(matches!(
+        outcome,
+        AuthorizationVerificationOutcome::Required(v) if v.url == verify_url
+    ));
+
+    server.reset().await;
+    Mock::given(path("/v1internal:loadCodeAssist"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "ineligibleTiers": [{
+                "reasonCode": "VALIDATION_REQUIRED",
+                "validationUrl": "https://evil.example.com/phish"
+            }]
+        })))
+        .mount(&server)
+        .await;
+    assert!(f.admin.verify_authorization(account.id()).await.is_err());
+}

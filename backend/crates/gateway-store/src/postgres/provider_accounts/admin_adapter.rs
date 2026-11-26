@@ -12,12 +12,19 @@ use crate::postgres::ObservabilityQueryBudget;
 fn account_capacity(
     account: &AccountRecord,
     default_concurrency: u64,
+    default_concurrency_rules: &gateway_core::account::AccountConcurrencyDefaults,
     in_flight: Option<&BTreeMap<String, u64>>,
 ) -> gateway_admin::model::accounts::AccountCapacity {
+    let global_default = u32::try_from(default_concurrency).unwrap_or(u32::MAX);
+    let resolved_default = u64::from(default_concurrency_rules.resolve_u32(
+        global_default,
+        account.provider_kind.as_str(),
+        account.plan_type.as_deref(),
+    ));
     gateway_admin::model::accounts::AccountCapacity {
         used_slots: in_flight.map(|counts| counts.get(&account.id).copied().unwrap_or(0)),
         total_slots: account.concurrency_limit.map_or_else(
-            || (default_concurrency > 0).then_some(default_concurrency),
+            || (resolved_default > 0).then_some(resolved_default),
             |limit| Some(u64::from(limit.get())),
         ),
     }
@@ -383,6 +390,7 @@ impl AccountStore for PgAdminAccountStore {
                     capacity: account_capacity(
                         &account,
                         page.default_concurrency,
+                        &page.default_concurrency_rules,
                         runtime.in_flight.as_ref(),
                     ),
                     account,
@@ -420,8 +428,11 @@ impl AccountStore for PgAdminAccountStore {
             .await?;
         let mut account = admin_account_record(record.summary)?;
         account.groups = groups.remove(&account_id).unwrap_or_default();
-        let default_concurrency: i64 = sqlx::query_scalar(
-            "select max_concurrent_per_account from runtime_settings where id = 1",
+        let (default_concurrency, default_concurrency_rules): (
+            i64,
+            sqlx::types::Json<gateway_core::account::AccountConcurrencyDefaults>,
+        ) = sqlx::query_as(
+            "select max_concurrent_per_account, default_concurrency_rules_json from runtime_settings where id = 1",
         )
         .fetch_one(&self.pool)
         .await
@@ -438,13 +449,25 @@ impl AccountStore for PgAdminAccountStore {
                 "invalid default account concurrency",
             )
         })?;
+        let default_concurrency_rules = default_concurrency_rules.0.normalized().map_err(|_| {
+            AdminStoreError::new(
+                AdminStoreErrorKind::Invalid,
+                ENTITY,
+                "invalid default concurrency rules",
+            )
+        })?;
         Ok(Some(AccountPageItem {
             protection_rules: runtime
                 .protection_rules
                 .get(&account_id)
                 .cloned()
                 .unwrap_or_default(),
-            capacity: account_capacity(&account, default_concurrency, runtime.in_flight.as_ref()),
+            capacity: account_capacity(
+                &account,
+                default_concurrency,
+                &default_concurrency_rules,
+                runtime.in_flight.as_ref(),
+            ),
             account,
             projection,
         }))

@@ -44,6 +44,13 @@ export type OpenAiRequestCountry
   = | { mode: 'default' | 'passthrough' | 'follow_location' }
     | { mode: 'custom', country: string }
 
+export interface ProviderAccountConcurrencyDefaults {
+  default?: number
+  plans?: Record<string, number>
+}
+
+export type AccountConcurrencyDefaults = Record<string, ProviderAccountConcurrencyDefaults>
+
 export interface RuntimeSettings {
   configRevision: number
   smartScheduling: SmartSchedulingConfig
@@ -61,6 +68,7 @@ export interface RuntimeSettings {
   refreshMarginSeconds: number
   refreshConcurrency: number
   maxConcurrentPerAccount: number
+  defaultConcurrencyRules: AccountConcurrencyDefaults
   openaiGuardianReservedConcurrency: number
   accountAffinity: AccountAffinity
   maxAccountRotations: number

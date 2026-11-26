@@ -230,10 +230,12 @@ watch(() => !loading.value && route.hash === '#reset-credits', async (ready) => 
           <div class="grid min-w-0 gap-5 @6xl/settings:grid-cols-2">
             <ConcurrencyPolicyCard
               v-model:max-concurrent-per-account="maxConcurrentPerAccountValue"
+              v-model:default-concurrency-rules="form.defaultConcurrencyRules"
               v-model:max-waiting-per-key="maxWaitingPerKeyValue"
               v-model:max-waiting-per-account="maxWaitingPerAccountValue"
               v-model:key-queue-timeout-seconds="keyQueueTimeoutSecondsValue"
               v-model:account-queue-timeout-seconds="accountQueueTimeoutSecondsValue"
+              :disabled="disabled"
               class="col-span-full"
             />
             <RetryPolicyCard

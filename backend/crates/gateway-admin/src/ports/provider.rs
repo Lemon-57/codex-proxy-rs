@@ -338,6 +338,17 @@ pub trait ProviderAdmin: Send + Sync {
         command: CompleteAuthorization,
     ) -> Result<PreparedAuthorizationCommit, ProviderAdminError>;
 
+    /// OAuth 提交后的上游账号资格校验与最终授权确认；默认交由后台额度观察
+    async fn verify_authorization(
+        &self,
+        _account_id: &ProviderAccountId,
+    ) -> Result<
+        crate::model::provider_credentials::AuthorizationVerificationOutcome,
+        ProviderAdminError,
+    > {
+        Ok(crate::model::provider_credentials::AuthorizationVerificationOutcome::Skipped)
+    }
+
     async fn prepare_rotation(
         &self,
         command: PrepareCredentialRotation,

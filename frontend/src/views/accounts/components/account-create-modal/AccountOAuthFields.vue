@@ -2,11 +2,12 @@
 import type { AccountAuthorizationView } from '../../composables/useAccountAuthorization'
 
 import { ZButton, ZForm, ZFormItem, ZIconButton, ZScrollbar, ZTextarea } from '@codex-proxy/ui'
-import { Copy, KeyRound } from '@lucide/vue'
+import { Copy, ExternalLink, KeyRound, ShieldAlert } from '@lucide/vue'
+import { computed } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { useCopyText } from '@/composables/useCopyText'
 
-defineProps<{
+const props = defineProps<{
   authUrl: string
   panelTitle: string
   panelDescription: string
@@ -23,72 +24,160 @@ const { t } = useI18n({ useScope: 'global' })
 
 const callback = defineModel<string>({ required: true })
 const copyWithToast = useCopyText()
+const verification = computed(() =>
+  (props.authorization.status === 'verification_required' || props.authorization.status === 'verifying')
+    ? props.authorization.verification
+    : null,
+)
 </script>
 
 <template>
   <div class="flex flex-col gap-4">
-    <div class="rounded-z bg-z-fill-quaternary px-4 py-3">
-      <div class="flex items-start gap-3">
-        <div
-          class="mt-0.5 flex size-8 shrink-0 items-center justify-center rounded-z bg-z-bg-container text-z-primary-text"
-        >
-          <KeyRound class="size-4" />
-        </div>
-        <div class="min-w-0 flex-1">
-          <p class="m-0 text-z font-bold text-z-text">
-            {{ panelTitle }}
-          </p>
-          <p class="m-0 mt-1 text-z-sm leading-[1.55] font-medium text-z-text-secondary">
-            {{ panelDescription }}
-          </p>
+    <template v-if="verification">
+      <div class="rounded-z bg-z-warning-bg px-4 py-3.5 shadow-z-tertiary">
+        <div class="flex items-start gap-3">
+          <div
+            class="mt-0.5 flex size-8 shrink-0 items-center justify-center rounded-z bg-z-bg-container text-z-warning-text"
+          >
+            <ShieldAlert class="size-4" />
+          </div>
+          <div class="min-w-0 flex-1">
+            <p class="m-0 text-z font-bold text-z-text">
+              {{ t('accounts.onboarding.verificationRequiredTitle') }}
+            </p>
+            <p class="m-0 mt-1 text-z-sm leading-[1.55] font-medium text-z-text-secondary">
+              {{ t('accounts.onboarding.verificationRequiredDescription') }}
+            </p>
+            <p
+              v-if="verification.message"
+              class="m-0 mt-1.5 text-z-xs leading-[1.5] text-z-text-tertiary"
+            >
+              {{ verification.message }}
+            </p>
+          </div>
         </div>
       </div>
-    </div>
 
-    <div class="flex flex-wrap items-center gap-2">
-      <ZButton
-        :loading="loading"
-        :disabled="disabled"
-        @click="emit('regenerate')"
-      >
-        {{ authUrl ? t('accounts.onboarding.regenerateAuthorizationLink') : t('accounts.onboarding.generateAuthorizationLink') }}
-      </ZButton>
-    </div>
-
-    <ZForm v-if="authUrl">
-      <ZFormItem :label="t('accounts.onboarding.authorizationLink')">
-        <template #extra>
-          <ZIconButton
-            variant="solid"
-            size="small"
-            :aria-label="t('accounts.onboarding.copyLink')"
-            :disabled="disabled"
-            @click="copyWithToast(authUrl, { successText: t('accounts.onboarding.authorizationLinkCopied') })"
-          >
-            <Copy class="size-3.5" />
-          </ZIconButton>
-        </template>
-        <ZScrollbar max-height="92px">
-          <div class="rounded-z bg-(--z-input-bg) px-3.5 py-3 shadow-z-tertiary">
-            <pre
-              class="m-0 whitespace-pre-wrap wrap-break-word font-mono text-z-sm leading-[1.6] font-emphasis text-z-text-secondary"
-              v-text="authUrl"
-            />
-          </div>
-        </ZScrollbar>
-      </ZFormItem>
-    </ZForm>
-
-    <ZForm v-if="authorization.flow">
-      <ZFormItem :label="callbackLabel" required>
-        <ZTextarea
-          v-model="callback"
-          :aria-label="callbackLabel"
-          :rows="4"
-          :placeholder="callbackPlaceholder"
+      <div class="flex flex-wrap items-center gap-2">
+        <a
+          :href="verification.url"
+          target="_blank"
+          rel="noopener noreferrer"
+          class="inline-flex h-z-control items-center gap-1.5 rounded-z bg-z-primary px-3.5 text-z-sm font-medium text-z-text-on-primary no-underline transition-opacity hover:opacity-90"
+        >
+          <ExternalLink class="size-3.5" />
+          {{ t('accounts.onboarding.openVerificationLink') }}
+        </a>
+        <ZButton
           :disabled="disabled"
-        />
-      </ZFormItem>
-    </ZForm>
+          @click="copyWithToast(verification.url, { successText: t('accounts.onboarding.verificationLinkCopied') })"
+        >
+          <template #icon>
+            <Copy class="size-3.5" />
+          </template>
+          {{ t('accounts.onboarding.copyVerificationLink') }}
+        </ZButton>
+        <a
+          v-if="verification.learnMoreUrl"
+          :href="verification.learnMoreUrl"
+          target="_blank"
+          rel="noopener noreferrer"
+          class="ml-auto inline-flex items-center gap-1 text-z-xs font-medium text-z-text-secondary hover:text-z-primary-text"
+        >
+          {{ t('accounts.onboarding.verificationLearnMore') }}
+          <ExternalLink class="size-3" />
+        </a>
+      </div>
+
+      <ZForm>
+        <ZFormItem :label="t('accounts.onboarding.verificationLink')">
+          <template #extra>
+            <ZIconButton
+              variant="solid"
+              size="small"
+              :aria-label="t('accounts.onboarding.copyVerificationLink')"
+              :disabled="disabled"
+              @click="copyWithToast(verification.url, { successText: t('accounts.onboarding.verificationLinkCopied') })"
+            >
+              <Copy class="size-3.5" />
+            </ZIconButton>
+          </template>
+          <ZScrollbar max-height="112px">
+            <div class="rounded-z bg-(--z-input-bg) px-3.5 py-3 shadow-z-tertiary">
+              <pre
+                class="m-0 whitespace-pre-wrap wrap-break-word font-mono text-z-sm leading-[1.6] font-emphasis text-z-text-secondary"
+                v-text="verification.url"
+              />
+            </div>
+          </ZScrollbar>
+        </ZFormItem>
+      </ZForm>
+    </template>
+
+    <template v-else>
+      <div class="rounded-z bg-z-fill-quaternary px-4 py-3">
+        <div class="flex items-start gap-3">
+          <div
+            class="mt-0.5 flex size-8 shrink-0 items-center justify-center rounded-z bg-z-bg-container text-z-primary-text"
+          >
+            <KeyRound class="size-4" />
+          </div>
+          <div class="min-w-0 flex-1">
+            <p class="m-0 text-z font-bold text-z-text">
+              {{ panelTitle }}
+            </p>
+            <p class="m-0 mt-1 text-z-sm leading-[1.55] font-medium text-z-text-secondary">
+              {{ panelDescription }}
+            </p>
+          </div>
+        </div>
+      </div>
+
+      <div class="flex flex-wrap items-center gap-2">
+        <ZButton
+          :loading="loading"
+          :disabled="disabled"
+          @click="emit('regenerate')"
+        >
+          {{ authUrl ? t('accounts.onboarding.regenerateAuthorizationLink') : t('accounts.onboarding.generateAuthorizationLink') }}
+        </ZButton>
+      </div>
+
+      <ZForm v-if="authUrl">
+        <ZFormItem :label="t('accounts.onboarding.authorizationLink')">
+          <template #extra>
+            <ZIconButton
+              variant="solid"
+              size="small"
+              :aria-label="t('accounts.onboarding.copyLink')"
+              :disabled="disabled"
+              @click="copyWithToast(authUrl, { successText: t('accounts.onboarding.authorizationLinkCopied') })"
+            >
+              <Copy class="size-3.5" />
+            </ZIconButton>
+          </template>
+          <ZScrollbar max-height="92px">
+            <div class="rounded-z bg-(--z-input-bg) px-3.5 py-3 shadow-z-tertiary">
+              <pre
+                class="m-0 whitespace-pre-wrap wrap-break-word font-mono text-z-sm leading-[1.6] font-emphasis text-z-text-secondary"
+                v-text="authUrl"
+              />
+            </div>
+          </ZScrollbar>
+        </ZFormItem>
+      </ZForm>
+
+      <ZForm v-if="authorization.flow">
+        <ZFormItem :label="callbackLabel" required>
+          <ZTextarea
+            v-model="callback"
+            :aria-label="callbackLabel"
+            :rows="4"
+            :placeholder="callbackPlaceholder"
+            :disabled="disabled"
+          />
+        </ZFormItem>
+      </ZForm>
+    </template>
   </div>
 </template>

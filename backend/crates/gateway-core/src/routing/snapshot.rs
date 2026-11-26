@@ -1882,7 +1882,7 @@ impl RuntimeSnapshot {
                 .settings
                 .values
                 .account_error_protection_revision,
-            account_selection_policy: self.settings.account_selection_policy,
+            account_selection_policy: self.settings.account_selection_policy.clone(),
             operation: operation.kind(),
             max_attempts: NonZeroU32::new(super::MAX_REQUEST_ATTEMPTS)
                 .expect("constant request attempt limit is non-zero"),
@@ -1973,7 +1973,7 @@ impl RuntimeSnapshot {
                 .settings
                 .values
                 .account_error_protection_revision,
-            account_selection_policy: self.settings.account_selection_policy,
+            account_selection_policy: self.settings.account_selection_policy.clone(),
             operation: operation.kind(),
             max_attempts: NonZeroU32::new(super::MAX_REQUEST_ATTEMPTS)
                 .expect("constant request attempt limit is non-zero"),

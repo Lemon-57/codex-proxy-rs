@@ -1184,3 +1184,119 @@ fn reserved_capacity_stays_bounded_when_normal_concurrency_is_unlimited() {
         .unwrap();
     assert_eq!((capacity.used_slots(), capacity.total_slots()), (3, 3));
 }
+
+#[test]
+fn default_concurrency_rules_resolve_plan_then_provider_then_global_with_unlimited_overrides() {
+    use gateway_core::account::{
+        AccountConcurrency, AccountConcurrencyDefaults, AccountConcurrencyLimit,
+        ProviderAccountConcurrencyDefaults,
+    };
+    use std::collections::BTreeMap;
+
+    let rules = AccountConcurrencyDefaults::new(BTreeMap::from([
+        (
+            "OpenAI".to_owned(),
+            ProviderAccountConcurrencyDefaults {
+                default: Some(4),
+                plans: BTreeMap::from([
+                    ("Pro".to_owned(), 20),
+                    ("team".to_owned(), 8),
+                    ("enterprise".to_owned(), 12),
+                    ("free".to_owned(), 1),
+                ]),
+            },
+        ),
+        (
+            "antigravity".to_owned(),
+            ProviderAccountConcurrencyDefaults {
+                default: Some(2),
+                plans: BTreeMap::from([("g1-ultra-tier".to_owned(), 0)]),
+            },
+        ),
+        (
+            "xai".to_owned(),
+            ProviderAccountConcurrencyDefaults::default(),
+        ),
+    ]))
+    .normalized()
+    .expect("valid normalized rules");
+
+    assert!(!rules.as_map().contains_key("xai"));
+    assert_eq!(rules.resolve_u32(5, "openai", Some("pro")), 20);
+    assert_eq!(
+        rules.resolve_u32(5, "openai", Some("self_serve_business_usage_based")),
+        8
+    );
+    assert_eq!(rules.resolve_u32(5, "openai", Some("ent26")), 12);
+    assert_eq!(rules.resolve_u32(5, "openai", Some("plus")), 4);
+    assert_eq!(rules.resolve_u32(5, "openai", None), 4);
+    assert_eq!(
+        rules.resolve_u32(5, "antigravity", Some("g1-ultra-tier")),
+        0
+    );
+    assert_eq!(rules.resolve_u32(5, "antigravity", Some("g1-pro-tier")), 2);
+    assert_eq!(rules.resolve_u32(5, "xai", Some("supergrok")), 5);
+
+    let make_candidate = |provider: &str, plan: Option<&str>, explicit: Option<u32>| {
+        let mut account = ProviderAccount::new(
+            ProviderAccountId::new(format!("acct_{provider}_{}", plan.unwrap_or("none"))).unwrap(),
+            ProviderKind::new(provider.to_owned()).unwrap(),
+            "Account".to_owned(),
+            None,
+            "oauth".to_owned(),
+            CredentialRevision::new(1).unwrap(),
+            None,
+        )
+        .with_profile(None, None, plan.map(str::to_owned));
+        if let Some(limit) = explicit {
+            account = account.with_scheduling(
+                Some(AccountConcurrencyLimit::new(limit).unwrap()),
+                AccountWeight::DEFAULT,
+            );
+        }
+        AccountCandidate {
+            account,
+            signals: AccountRuntimeSignals {
+                in_flight: 0,
+                last_started_at: None,
+                quota_reset_at: None,
+                quota_reset_windows: None,
+                quota_remaining_rank: None,
+                cooldown: None,
+                failure_rate_basis_points: None,
+                first_output_latency_ms: None,
+            },
+            inherited_concurrency: None,
+        }
+    };
+
+    let mut ctx = context(RotationStrategy::Smart);
+    ctx.policy = AccountSelectionPolicy::new(RotationStrategy::Smart, AccountConcurrency::new(5))
+        .with_default_concurrency_rules(rules);
+
+    assert_eq!(
+        ctx.concurrency_limit(&make_candidate("openai", Some("pro"), None)),
+        AccountConcurrency::new(20)
+    );
+    assert_eq!(
+        ctx.concurrency_limit(&make_candidate("openai", Some("pro"), Some(7))),
+        AccountConcurrency::new(7)
+    );
+    assert_eq!(
+        ctx.concurrency_limit(&make_candidate("antigravity", Some("g1-ultra-tier"), None)),
+        AccountConcurrency::Unlimited
+    );
+    assert_eq!(
+        ctx.concurrency_limit(&make_candidate("xai", Some("free"), None)),
+        AccountConcurrency::new(5)
+    );
+
+    let invalid_unknown = AccountConcurrencyDefaults::new(BTreeMap::from([(
+        "openai".to_owned(),
+        ProviderAccountConcurrencyDefaults {
+            default: None,
+            plans: BTreeMap::from([("unknown".to_owned(), 3)]),
+        },
+    )]));
+    assert!(invalid_unknown.normalized().is_err());
+}

@@ -391,8 +391,8 @@ impl GrokSessionSelection {
 
     /// 返回冻结的全局账号调度策略
     #[must_use]
-    pub const fn account_selection_policy(&self) -> AccountSelectionPolicy {
-        self.account_selection_policy
+    pub fn account_selection_policy(&self) -> AccountSelectionPolicy {
+        self.account_selection_policy.clone()
     }
 
     #[must_use]

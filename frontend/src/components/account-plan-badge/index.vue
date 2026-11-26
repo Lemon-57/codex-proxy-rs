@@ -54,6 +54,9 @@ const planPalettes = new Map([
   ['edu pro', palettes.green],
   ['academic researchers', palettes.cyan],
   ['academic researchers plus', palettes.cyan],
+  ['antigravity', palettes.cyan],
+  ['google ai pro', 'plan-pro text-z-purple-on-container'],
+  ['google ai ultra', 'bg-z-purple-container-strong text-z-purple-on-container'],
 ])
 
 const displayText = computed(() => props.authenticationKind === 'api_key'

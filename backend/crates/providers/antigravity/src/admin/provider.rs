@@ -10,11 +10,11 @@ use gateway_admin::{
     model::{
         observability::{CalculatedBillingBreakdown, DashboardWireProfile, ProviderBillingInput},
         provider_credentials::{
-            AuthorizationStarted, CompleteAuthorization, PendingAuthorizationMutation,
-            PrepareCredentialImport, PrepareCredentialRefresh, PrepareCredentialRotation,
-            PreparedAuthorizationCommit, PreparedCredentialImport, PreparedCredentialRotation,
-            ProviderExport, ProviderExportCredentialInput, ProviderModels, ProviderQuota,
-            ProviderQuotaRequest,
+            AuthorizationStarted, AuthorizationVerificationOutcome, CompleteAuthorization,
+            PendingAuthorizationMutation, PrepareCredentialImport, PrepareCredentialRefresh,
+            PrepareCredentialRotation, PreparedAuthorizationCommit, PreparedCredentialImport,
+            PreparedCredentialRotation, ProviderExport, ProviderExportCredentialInput,
+            ProviderModels, ProviderQuota, ProviderQuotaRequest,
         },
     },
     ports::provider::{ProviderAdmin, ProviderAdminError, ProviderAdminErrorKind as Kind},
@@ -78,6 +78,7 @@ impl ProviderAdmin for AntigravityAdmin {
     fn plan_type_display(&self, plan: &str) -> String {
         match plan {
             "g1-pro-tier" => "Google AI Pro",
+            "g1-ultra-tier" => "Google AI Ultra",
             "free-tier" => "Antigravity",
             _ => plan,
         }
@@ -164,6 +165,12 @@ impl ProviderAdmin for AntigravityAdmin {
         command: CompleteAuthorization,
     ) -> Result<PreparedAuthorizationCommit, ProviderAdminError> {
         self.authorization.complete(command).await
+    }
+    async fn verify_authorization(
+        &self,
+        account_id: &ProviderAccountId,
+    ) -> Result<AuthorizationVerificationOutcome, ProviderAdminError> {
+        self.quota.refresh_or_verification(account_id).await
     }
     async fn prepare_refresh(
         &self,

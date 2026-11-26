@@ -1,16 +1,18 @@
-import type { AccountImportSettings, AccountOAuthStartResponse } from '@/api'
+import type { AccountImportSettings, AccountOAuthStartResponse, AccountOAuthVerification } from '@/api'
 import { computed, onScopeDispose, shallowRef } from 'vue'
-import { completeAccountOAuth, startAccountOAuth } from '@/api'
+import { completeAccountOAuth, startAccountOAuth, verifyAccountOAuth } from '@/api'
 import { ApiError } from '@/api/request'
 import { t } from '@/i18n'
 import { notification as ZNotification } from '@/plugins/notification'
 import { errorMessage } from '@/utils/operation'
 
-type Status = 'idle' | 'starting' | 'waiting' | 'expired' | 'completing'
+type Status = 'idle' | 'starting' | 'waiting' | 'expired' | 'completing' | 'verification_required' | 'verifying'
 
 export interface AccountAuthorizationView {
   flow: AccountOAuthStartResponse | null
   status: Status
+  verification: AccountOAuthVerification | null
+  accountId: string | null
 }
 
 interface AuthorizationRequest {
@@ -18,14 +20,25 @@ interface AuthorizationRequest {
   settings?: AccountImportSettings
 }
 
-export function useAccountAuthorization(onComplete: () => Promise<void>) {
+export function useAccountAuthorization(
+  onComplete: () => Promise<void>,
+  options?: { onVerificationRequired?: () => Promise<void> },
+) {
   const flow = shallowRef<AccountOAuthStartResponse | null>(null)
   const status = shallowRef<Status>('idle')
   const callback = shallowRef('')
-  const busy = computed(() => status.value === 'starting' || status.value === 'completing')
+  const verification = shallowRef<AccountOAuthVerification | null>(null)
+  const accountId = shallowRef<string | null>(null)
+  const busy = computed(() =>
+    status.value === 'starting'
+    || status.value === 'completing'
+    || status.value === 'verifying',
+  )
   const view = computed<AccountAuthorizationView>(() => ({
     flow: flow.value,
     status: status.value,
+    verification: verification.value,
+    accountId: accountId.value,
   }))
   let context: { provider: string, settings?: AccountImportSettings } | undefined
   let controller: AbortController | undefined
@@ -48,6 +61,8 @@ export function useAccountAuthorization(onComplete: () => Promise<void>) {
     flow.value = null
     status.value = 'idle'
     callback.value = ''
+    verification.value = null
+    accountId.value = null
   }
 
   function expired() {
@@ -106,13 +121,23 @@ export function useAccountAuthorization(onComplete: () => Promise<void>) {
     }
     status.value = 'completing'
     try {
-      await completeAccountOAuth({
+      const result = await completeAccountOAuth({
         ...context,
         flowId: currentFlow.flowId,
         callbackUrl: callback.value.trim(),
       }, { signal: current.signal })
       if (!current.signal.aborted) {
         clearTimers()
+        if (result.verification?.url) {
+          accountId.value = result.accountId
+          verification.value = result.verification
+          status.value = 'verification_required'
+          ZNotification.warning({
+            message: t('accounts.onboarding.verificationRequiredToast'),
+          })
+          void options?.onVerificationRequired?.()
+          return
+        }
         await onComplete()
       }
     }
@@ -130,6 +155,40 @@ export function useAccountAuthorization(onComplete: () => Promise<void>) {
     }
   }
 
+  async function verify() {
+    const targetId = accountId.value
+    if (!targetId || busy.value)
+      return
+    const current = controller ?? new AbortController()
+    controller = current
+    status.value = 'verifying'
+    try {
+      const result = await verifyAccountOAuth({ accountId: targetId }, { signal: current.signal })
+      if (current.signal.aborted)
+        return
+      if (result.verified) {
+        verification.value = null
+        await onComplete()
+        return
+      }
+      verification.value = result.verification ?? verification.value
+      status.value = 'verification_required'
+      ZNotification.warning({
+        message: t('accounts.onboarding.verificationStillRequired'),
+      })
+    }
+    catch (cause) {
+      if (!current.signal.aborted) {
+        status.value = 'verification_required'
+        if (!(cause instanceof ApiError)) {
+          ZNotification.error({
+            message: errorMessage(cause, t('accounts.onboarding.verificationFailed')),
+          })
+        }
+      }
+    }
+  }
+
   onScopeDispose(reset)
   return {
     view,
@@ -137,6 +196,7 @@ export function useAccountAuthorization(onComplete: () => Promise<void>) {
     busy,
     start,
     complete,
+    verify,
     cancel,
     reset,
   }

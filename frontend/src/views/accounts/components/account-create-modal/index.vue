@@ -51,7 +51,8 @@ const accountCopyValue = computed(() =>
 )
 const busy = computed(() => props.saving
   || props.authorization.status === 'starting'
-  || props.authorization.status === 'completing')
+  || props.authorization.status === 'completing'
+  || props.authorization.status === 'verifying')
 const canSelect = computed(() => form.value.source?.kind === 'bundle' || Boolean(accountCreateProvider(form.value)))
 const formRef = useTemplateRef<InstanceType<typeof ZForm>>('formElement')
 const settingsRules = useAccountSettingsFormRules(() => ({
@@ -154,7 +155,7 @@ async function continueToImport() {
       </ZForm>
       <template v-if="!view.configuring">
         <ZSegmented
-          v-if="!reauthorizing && !view.isBatch"
+          v-if="!reauthorizing && !view.isBatch && !view.verificationRequired"
           v-model="mode"
           :aria-label="t('accounts.onboarding.howToAddAccount')"
           :options="view.modeOptions"
@@ -208,8 +209,8 @@ async function continueToImport() {
     </div>
 
     <template #footer>
-      <ZButton v-if="view.configuring || reauthorizing" :disabled="busy" @click="open = false">
-        {{ t('common.actions.cancel') }}
+      <ZButton v-if="view.configuring || reauthorizing || view.verificationRequired" :disabled="busy" @click="open = false">
+        {{ view.verificationRequired ? t('accounts.onboarding.handleLater') : t('common.actions.cancel') }}
       </ZButton>
       <ZButton v-else class="mr-auto" :disabled="busy" @click="form.step = 'settings'">
         {{ t('common.actions.previous') }}
@@ -220,7 +221,7 @@ async function continueToImport() {
       <ZButton v-else-if="mode === 'api_key'" type="primary" native-type="submit" :form="importFormId" :loading="saving" :disabled="!view.canSubmit">
         {{ view.submitLabel }}
       </ZButton>
-      <ZButton v-else type="primary" :loading="saving || authorization.status === 'completing'" :disabled="!view.canSubmit" @click="emit('create')">
+      <ZButton v-else type="primary" :loading="saving || authorization.status === 'completing' || authorization.status === 'verifying'" :disabled="!view.canSubmit" @click="emit('create')">
         {{ view.submitLabel }}
       </ZButton>
     </template>

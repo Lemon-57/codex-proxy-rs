@@ -1,6 +1,9 @@
 //! 验证 Antigravity 授权、画像、目录、执行与传输合同
 
 use provider_antigravity::ConfigError;
+#[path = "../src/admin/mod.rs"]
+#[allow(dead_code, unused_imports)]
+mod admin;
 #[path = "../src/billing/mod.rs"]
 #[allow(dead_code, unused_imports)]
 mod billing;

@@ -528,14 +528,68 @@ impl From<AuthorizationStarted> for AccountAuthorizationData {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
+pub struct AuthorizationVerificationView {
+    pub url: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub learn_more_url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason_code: Option<String>,
+}
+
+impl From<AuthorizationVerification> for AuthorizationVerificationView {
+    fn from(verification: AuthorizationVerification) -> Self {
+        Self {
+            url: verification.url,
+            message: verification.message,
+            learn_more_url: verification.learn_more_url,
+            reason_code: verification.reason_code,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct AccountMutationData {
     pub account_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub verification: Option<AuthorizationVerificationView>,
 }
 
 impl From<CredentialMutationResult> for AccountMutationData {
     fn from(result: CredentialMutationResult) -> Self {
         Self {
             account_id: result.account_id.to_string(),
+            verification: None,
+        }
+    }
+}
+
+impl From<AuthorizationCompletionResult> for AccountMutationData {
+    fn from(result: AuthorizationCompletionResult) -> Self {
+        Self {
+            account_id: result.account_id.to_string(),
+            verification: result.verification.map(AuthorizationVerificationView::from),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AccountAuthorizationVerificationData {
+    pub account_id: String,
+    pub verified: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub verification: Option<AuthorizationVerificationView>,
+}
+
+impl From<AuthorizationVerificationResult> for AccountAuthorizationVerificationData {
+    fn from(result: AuthorizationVerificationResult) -> Self {
+        Self {
+            account_id: result.account_id.to_string(),
+            verified: result.verified,
+            verification: result.verification.map(AuthorizationVerificationView::from),
         }
     }
 }

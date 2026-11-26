@@ -818,11 +818,21 @@ pub struct DashboardAccountUsage {
     pub models: Vec<AccountModelUsage>,
 }
 
+/// 继承默认并发规则的可调度账号画像
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DashboardInheritedAccount {
+    pub provider_kind: String,
+    pub plan_type: Option<String>,
+    pub quota_version: Option<gateway_core::account::QuotaObservationVersion>,
+}
+
 /// Dashboard 当前账号池的可重建运行时槽位事实
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DashboardRuntimeSlots {
     /// 仅未设置本地覆盖的账号可能继承有效互联观测
     pub inherited_versions: Vec<gateway_core::account::QuotaObservationVersion>,
+    /// 继承默认并发规则的账号平台与套餐列表；存在时用于精确计算按平台/套餐并发的槽位总数
+    pub inherited_account_profiles: Vec<DashboardInheritedAccount>,
     /// 继承运行参数默认并发上限的可调度账号数
     pub inherited_accounts: u64,
     /// 已配置账号级并发上限的可调度账号槽位总数

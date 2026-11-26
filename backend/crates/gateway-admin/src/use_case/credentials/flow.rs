@@ -8,11 +8,12 @@ use crate::{
     model::{
         AdminError,
         provider_credentials::{
-            AuthorizationCommitResult, AuthorizationReceiptKey, AuthorizationStarted,
-            CompleteAuthorization, CredentialDeletion, CredentialDeletionResult,
-            CredentialImportCommit, CredentialImportResult, CredentialMutationResult,
-            ImportCredentials, PrepareCredentialImport, PrepareCredentialRotation,
-            RotateCredential, StartAuthorization,
+            AuthorizationCommitResult, AuthorizationCompletionResult, AuthorizationReceiptKey,
+            AuthorizationStarted, AuthorizationVerification, AuthorizationVerificationOutcome,
+            AuthorizationVerificationResult, CompleteAuthorization, CredentialDeletion,
+            CredentialDeletionResult, CredentialImportCommit, CredentialImportResult,
+            CredentialMutationResult, ImportCredentials, PrepareCredentialImport,
+            PrepareCredentialRotation, RotateCredential, StartAuthorization,
         },
     },
     ports::{provider::ProviderAdmin, store::AccountStore},
@@ -20,9 +21,9 @@ use crate::{
 
 use super::super::{
     commit_authorization, commit_credential_rotation, delete_credentials, map_provider_error,
-    map_store_error, pending_authorization, publish_committed,
-    publish_credentials_and_observe_quota, required_credential, validate_authorization_commit,
-    validate_prepared_import, validate_prepared_rotation,
+    map_store_error, notify_account_facts_changed, observe_account_quotas, pending_authorization,
+    publish_committed, publish_credentials_and_observe_quota, required_credential,
+    validate_authorization_commit, validate_prepared_import, validate_prepared_rotation,
 };
 
 pub struct ProviderCredentials {
@@ -204,9 +205,11 @@ impl super::CredentialsService {
         &self,
         kind: &gateway_core::routing::ProviderKind,
         mut command: CompleteAuthorization,
-    ) -> Result<CredentialMutationResult, AdminError> {
+    ) -> Result<AuthorizationCompletionResult, AdminError> {
         let context = command.context.clone();
         let key = AuthorizationReceiptKey::new(kind.clone(), &command.flow_id, &context)?;
+        let scope = self.for_provider(kind)?;
+        let provider = &scope.provider;
         if let Some(result) = self
             .accounts
             .authorization_receipt(&key)
@@ -214,10 +217,21 @@ impl super::CredentialsService {
             .map_err(|error| map_store_error(error, "authorization receipt"))?
         {
             publish_committed(self.snapshot.as_ref(), result.config_revision).await?;
-            return Ok(result);
+            let verification = self
+                .check_authorization_verification(
+                    provider,
+                    &result.account_id,
+                    &context.request_id,
+                    false,
+                )
+                .await;
+            return Ok(AuthorizationCompletionResult {
+                config_revision: result.config_revision,
+                account_id: result.account_id,
+                credential_revision: result.credential_revision,
+                verification,
+            });
         }
-        let scope = self.for_provider(kind)?;
-        let provider = &scope.provider;
         let settings = command.settings.take();
         let prepared = provider
             .complete_authorization(command)
@@ -241,27 +255,118 @@ impl super::CredentialsService {
         Ok(result)
     }
 
+    pub async fn verify_authorization(
+        &self,
+        account_id: &gateway_core::account::ProviderAccountId,
+    ) -> Result<AuthorizationVerificationResult, AdminError> {
+        let account = self
+            .accounts
+            .load_account_record(account_id)
+            .await
+            .map_err(|error| map_store_error(error, "provider account"))?
+            .ok_or_else(|| AdminError::not_found("服务商账号不存在"))?;
+        let scope = self.for_provider(&account.provider_kind)?;
+        match scope
+            .provider
+            .verify_authorization(account_id)
+            .await
+            .map_err(|error| map_provider_error(error, "provider authorization verification"))?
+        {
+            AuthorizationVerificationOutcome::Verified
+            | AuthorizationVerificationOutcome::Skipped => {
+                notify_account_facts_changed(
+                    self.upstream_info.as_deref(),
+                    scope.provider.as_ref(),
+                    std::slice::from_ref(account_id),
+                )
+                .await;
+                Ok(AuthorizationVerificationResult {
+                    account_id: account_id.clone(),
+                    verified: true,
+                    verification: None,
+                })
+            }
+            AuthorizationVerificationOutcome::Required(verification) => {
+                Ok(AuthorizationVerificationResult {
+                    account_id: account_id.clone(),
+                    verified: false,
+                    verification: Some(verification),
+                })
+            }
+        }
+    }
+
     async fn publish_authorization(
         &self,
         provider: &Arc<dyn ProviderAdmin>,
         outcome: AuthorizationCommitResult,
         request_id: &str,
-    ) -> Result<CredentialMutationResult, AdminError> {
+    ) -> Result<AuthorizationCompletionResult, AdminError> {
         let result = outcome.result;
         if outcome.newly_committed {
-            publish_credentials_and_observe_quota(
-                self.upstream_info.as_ref(),
-                provider,
-                &self.accounts,
-                self.snapshot.as_ref(),
-                result.config_revision,
+            notify_account_facts_changed(
+                self.upstream_info.as_deref(),
+                provider.as_ref(),
                 std::slice::from_ref(&result.account_id),
-                request_id,
             )
-            .await?;
+            .await;
+            publish_committed(self.snapshot.as_ref(), result.config_revision).await?;
+            let verification = self
+                .check_authorization_verification(provider, &result.account_id, request_id, true)
+                .await;
+            Ok(AuthorizationCompletionResult {
+                config_revision: result.config_revision,
+                account_id: result.account_id,
+                credential_revision: result.credential_revision,
+                verification,
+            })
         } else {
             publish_committed(self.snapshot.as_ref(), result.config_revision).await?;
+            let verification = self
+                .check_authorization_verification(provider, &result.account_id, request_id, false)
+                .await;
+            Ok(AuthorizationCompletionResult {
+                config_revision: result.config_revision,
+                account_id: result.account_id,
+                credential_revision: result.credential_revision,
+                verification,
+            })
         }
-        Ok(result)
+    }
+
+    async fn check_authorization_verification(
+        &self,
+        provider: &Arc<dyn ProviderAdmin>,
+        account_id: &gateway_core::account::ProviderAccountId,
+        request_id: &str,
+        observe_on_skip: bool,
+    ) -> Option<AuthorizationVerification> {
+        match provider.verify_authorization(account_id).await {
+            Ok(AuthorizationVerificationOutcome::Verified) => None,
+            Ok(AuthorizationVerificationOutcome::Required(verification)) => Some(verification),
+            Ok(AuthorizationVerificationOutcome::Skipped) => {
+                if observe_on_skip {
+                    observe_account_quotas(
+                        self.upstream_info.as_ref(),
+                        provider,
+                        &self.accounts,
+                        std::slice::from_ref(account_id),
+                        request_id,
+                    );
+                }
+                None
+            }
+            Err(error) => {
+                // 凭据已提交，验证或额度同步失败不回滚授权结果
+                tracing::warn!(
+                    request_id,
+                    provider = %provider.provider_kind().as_str(),
+                    account_id = %account_id.as_str(),
+                    verification_error = ?error.kind(),
+                    "post-authorization verification check failed"
+                );
+                None
+            }
+        }
     }
 }

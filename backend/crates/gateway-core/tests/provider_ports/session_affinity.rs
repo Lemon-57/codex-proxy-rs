@@ -77,7 +77,7 @@ fn binding() -> ProviderSessionBinding {
 fn strict_waits_only_while_primary_remains_eligible_and_queuing_is_enabled() {
     let key = ProviderSessionAffinityKey::try_new("session").unwrap();
     let mut context = context(AccountAffinity::Strict);
-    let state = ProviderSessionAffinityState::new(&key, Some(binding()), context.policy);
+    let state = ProviderSessionAffinityState::new(&key, Some(binding()), context.policy.clone());
     let candidates = [
         candidate("acct_primary", true),
         candidate("acct_backup", false),
@@ -98,7 +98,7 @@ fn strict_waits_only_while_primary_remains_eligible_and_queuing_is_enabled() {
 fn preferred_spillover_renews_primary_but_ineligible_binding_can_migrate() {
     let key = ProviderSessionAffinityKey::try_new("session").unwrap();
     let mut context = context(AccountAffinity::Preferred);
-    let state = ProviderSessionAffinityState::new(&key, Some(binding()), context.policy);
+    let state = ProviderSessionAffinityState::new(&key, Some(binding()), context.policy.clone());
     let candidates = [
         candidate("acct_primary", true),
         candidate("acct_backup", false),
@@ -136,7 +136,7 @@ fn preferred_spillover_renews_primary_but_ineligible_binding_can_migrate() {
 fn relaxed_does_not_prefer_primary_and_admits_the_scheduled_account() {
     let key = ProviderSessionAffinityKey::try_new("session").unwrap();
     let mut context = context(AccountAffinity::Relaxed);
-    let state = ProviderSessionAffinityState::new(&key, Some(binding()), context.policy);
+    let state = ProviderSessionAffinityState::new(&key, Some(binding()), context.policy.clone());
     state.apply_preference(&mut context);
     assert!(context.preferred_account.is_none());
     let selected = ProviderAccountId::new("acct_backup").unwrap();
@@ -147,7 +147,7 @@ fn relaxed_does_not_prefer_primary_and_admits_the_scheduled_account() {
 fn native_pinned_account_keeps_its_preference_and_does_not_replace_primary() {
     let key = ProviderSessionAffinityKey::try_new("session").unwrap();
     let mut context = context(AccountAffinity::Strict);
-    let state = ProviderSessionAffinityState::new(&key, Some(binding()), context.policy);
+    let state = ProviderSessionAffinityState::new(&key, Some(binding()), context.policy.clone());
     let pinned = ProviderAccountId::new("acct_native_owner").unwrap();
     context.preferred_account = Some(pinned.clone());
     state.apply_preference(&mut context);

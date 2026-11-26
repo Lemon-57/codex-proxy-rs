@@ -1736,3 +1736,40 @@ fn reset_credit_weekly_threshold_accepts_unset_and_zero_to_one_hundred() {
         assert!(serde_json::from_value::<UpdateRuntimeSettingsRequest>(body).is_err());
     }
 }
+
+#[test]
+fn default_concurrency_rules_validate_provider_and_plan_overrides() {
+    let mut body = update_body();
+    body["defaultConcurrencyRules"] = json!({
+        "openai": { "default": 4, "plans": { "pro": 20, "team": 8, "free": 1 } },
+        "xai": { "default": 3, "plans": { "supergrok": 10 } },
+        "antigravity": { "default": 2, "plans": { "g1-ultra-tier": 0 } }
+    });
+    let request: UpdateRuntimeSettingsRequest = serde_json::from_value(body).unwrap();
+    request.validate().unwrap();
+    assert_eq!(
+        request.values.default_concurrency_rules.resolve_u32(
+            5,
+            "antigravity",
+            Some("g1-ultra-tier")
+        ),
+        0
+    );
+    assert_eq!(
+        request
+            .values
+            .default_concurrency_rules
+            .resolve_u32(5, "openai", Some("pro")),
+        20
+    );
+
+    let mut invalid = update_body();
+    invalid["defaultConcurrencyRules"] = json!({
+        "openai": { "plans": { "unknown": 5 } }
+    });
+    let request: UpdateRuntimeSettingsRequest = serde_json::from_value(invalid).unwrap();
+    assert_eq!(
+        request.validate().unwrap_err().field(),
+        "defaultConcurrencyRules"
+    );
+}

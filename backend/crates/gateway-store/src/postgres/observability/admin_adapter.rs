@@ -130,6 +130,15 @@ impl PgObservabilityRepository {
                 .iter()
                 .filter_map(|account| account.quota_version.clone())
                 .collect(),
+            inherited_account_profiles: normal_accounts
+                .iter()
+                .filter(|account| account.concurrency_limit.is_none())
+                .map(|account| admin_observability::DashboardInheritedAccount {
+                    provider_kind: account.provider_kind.clone(),
+                    plan_type: account.plan_type.clone(),
+                    quota_version: account.quota_version.clone(),
+                })
+                .collect(),
             inherited_accounts,
             overridden_slots,
             used_slots,

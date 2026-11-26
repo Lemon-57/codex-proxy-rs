@@ -99,6 +99,8 @@ pub(super) struct FakeProviderAdmin {
     profile_result: Mutex<Result<ProviderProfileStatistics, ProviderAdminErrorKind>>,
     subscription_result: Mutex<Result<Option<ProviderSubscription>, ProviderAdminErrorKind>>,
     personal_info_barrier: Mutex<Option<Arc<tokio::sync::Barrier>>>,
+    verification_outcome:
+        Mutex<gateway_admin::model::provider_credentials::AuthorizationVerificationOutcome>,
 }
 
 impl FakeProviderAdmin {
@@ -130,7 +132,20 @@ impl FakeProviderAdmin {
             profile_result: Mutex::new(Ok(empty_profile_statistics())),
             subscription_result: Mutex::new(Ok(None)),
             personal_info_barrier: Mutex::new(None),
+            verification_outcome: Mutex::new(
+                gateway_admin::model::provider_credentials::AuthorizationVerificationOutcome::Skipped,
+            ),
         })
+    }
+
+    pub(super) fn set_verification_outcome(
+        &self,
+        outcome: gateway_admin::model::provider_credentials::AuthorizationVerificationOutcome,
+    ) {
+        *self
+            .verification_outcome
+            .lock()
+            .expect("verification outcome") = outcome;
     }
 
     pub(super) fn block_imports(&self) -> Arc<tokio::sync::Semaphore> {
@@ -470,6 +485,26 @@ impl ProviderAdmin for FakeProviderAdmin {
             }
             None => prepared,
         })
+    }
+
+    async fn verify_authorization(
+        &self,
+        _: &ProviderAccountId,
+    ) -> Result<
+        gateway_admin::model::provider_credentials::AuthorizationVerificationOutcome,
+        ProviderAdminError,
+    > {
+        let outcome = self
+            .verification_outcome
+            .lock()
+            .expect("verification outcome")
+            .clone();
+        if outcome
+            != gateway_admin::model::provider_credentials::AuthorizationVerificationOutcome::Skipped
+        {
+            self.record("provider.verify_authorization");
+        }
+        Ok(outcome)
     }
 
     async fn prepare_rotation(
@@ -1218,6 +1253,7 @@ impl SettingsStore for StaticSettingsStore {
                 refresh_margin_seconds: 300,
                 refresh_concurrency: 2,
                 max_concurrent_per_account: 1,
+                default_concurrency_rules: Default::default(),
                 max_waiting_per_key: 0,
                 max_waiting_per_account: 0,
                 key_queue_timeout_seconds: 30,

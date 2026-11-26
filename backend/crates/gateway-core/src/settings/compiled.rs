@@ -90,10 +90,15 @@ impl CompiledSettings {
         .map_err(|_| InvalidSettings)?;
         let strategy =
             RotationStrategy::parse(&settings.rotation_strategy).ok_or(InvalidSettings)?;
+        settings.default_concurrency_rules = settings
+            .default_concurrency_rules
+            .normalized()
+            .map_err(|_| InvalidSettings)?;
         let account_selection_policy = AccountSelectionPolicy::new(
             strategy,
             AccountConcurrency::new(settings.max_concurrent_per_account),
         )
+        .with_default_concurrency_rules(settings.default_concurrency_rules.clone())
         .with_openai_guardian_reserved_concurrency(settings.openai_guardian_reserved_concurrency)
         .with_account_affinity(settings.account_affinity)
         .with_max_account_rotations(settings.max_account_rotations)

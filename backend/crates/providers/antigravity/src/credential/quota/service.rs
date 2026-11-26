@@ -4,11 +4,11 @@ use super::document::Document;
 use crate::{
     credential::catalog::CatalogService,
     credential::{CredentialService, oauth::error},
-    transport::CloudCodeClient,
+    transport::{CloudCodeClient, account::validation_challenge_from_error, sent},
 };
 use futures::{StreamExt, stream};
 use gateway_admin::{
-    model::provider_credentials::ProviderQuota,
+    model::provider_credentials::{AuthorizationVerificationOutcome, ProviderQuota},
     ports::provider::{ProviderAdminError, ProviderAdminErrorKind as Kind},
 };
 use gateway_core::{
@@ -16,6 +16,7 @@ use gateway_core::{
         AccountQuotaSignals, OpaqueProviderData, ProviderAccount, ProviderAccountId,
         ProviderAccountStore, QuotaObservation, QuotaWriteOutcome,
     },
+    error::ProviderErrorKind,
     lifecycle::CancellationToken,
     routing::ProviderKind,
     task::{ScheduledTask, WorkerCycleContext, WorkerTaskError},
@@ -144,6 +145,20 @@ impl QuotaService {
     }
 
     pub(crate) async fn refresh(&self, id: &ProviderAccountId) -> Result<(), ProviderAdminError> {
+        match self.refresh_or_verification(id).await? {
+            AuthorizationVerificationOutcome::Verified
+            | AuthorizationVerificationOutcome::Skipped => Ok(()),
+            AuthorizationVerificationOutcome::Required(_) => Err(error(Kind::Unavailable)
+                .with_public_message(
+                    "Antigravity 账号需要完成 Google 验证，请点击重新授权获取验证链接",
+                )),
+        }
+    }
+
+    pub(crate) async fn refresh_or_verification(
+        &self,
+        id: &ProviderAccountId,
+    ) -> Result<AuthorizationVerificationOutcome, ProviderAdminError> {
         let current = self.credentials.current(id).await?;
         let material = self
             .credentials
@@ -155,14 +170,29 @@ impl QuotaService {
         // 用查询开始时间隔离交错返回的旧结果，失败不覆盖已有快照
         let observed_at = SystemTime::now();
         let info = client
-            .account_info(&material.access_token)
+            .account_info_with_eligibility(&material.access_token)
             .await
             .map_err(upstream)?;
-        let (catalog, summary) = tokio::try_join!(
+        if info.project.trim().is_empty() {
+            if let Some(challenge) = info.validation_challenge() {
+                return Ok(AuthorizationVerificationOutcome::Required(challenge));
+            }
+            return Err(upstream(sent(ProviderErrorKind::Protocol)));
+        }
+        let (catalog, summary) = match tokio::try_join!(
             client.catalog_for_project(&material.access_token, info.project.clone()),
             client.quota_summary(&material.access_token, &info.project),
-        )
-        .map_err(upstream)?;
+        ) {
+            Ok(pair) => pair,
+            Err(err) => {
+                if let Some(challenge) =
+                    validation_challenge_from_error(&err).or_else(|| info.validation_challenge())
+                {
+                    return Ok(AuthorizationVerificationOutcome::Required(challenge));
+                }
+                return Err(upstream(err));
+            }
+        };
         let doc = Document {
             tier: info.paid_tier.or(info.current_tier),
             bucket_models: super::document::bucket_models(&summary, &catalog),
@@ -221,7 +251,7 @@ impl QuotaService {
                 observed_at,
             )
             .await?;
-        Ok(())
+        Ok(AuthorizationVerificationOutcome::Verified)
     }
 
     pub(crate) async fn scheduling(

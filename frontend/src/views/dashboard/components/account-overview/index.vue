@@ -22,7 +22,7 @@ const props = defineProps<{
 
 const { t } = useI18n({ useScope: 'global' })
 
-const unlimitedCapacity = computed(() => props.capacity?.maxConcurrentPerAccount === 0 && props.capacity.totalSlots === null)
+const unlimitedCapacity = computed(() => props.capacity !== undefined && props.capacity.totalSlots === null)
 
 const scheduleStats = computed(() => {
   const cap = props.capacity

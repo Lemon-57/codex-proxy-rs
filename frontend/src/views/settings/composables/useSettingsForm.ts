@@ -13,6 +13,10 @@ import { notification as ZNotification } from '@/plugins/notification'
 import { normalizeRequestLocation } from '@/utils/location'
 import { errorMessage } from '@/utils/operation'
 import { trimProtectionText } from '../components/error-protection/policy'
+import {
+  concurrencyRulesFromDraft,
+  concurrencyRulesToDraft,
+} from '../utils/concurrencyRules'
 
 type RotationStrategy = (typeof rotationOptions.value)[number]['value']
 
@@ -46,6 +50,7 @@ export function useSettingsForm() {
     refreshMarginSeconds: null as number | null,
     refreshConcurrency: null as number | null,
     maxConcurrentPerAccount: null as number | null,
+    defaultConcurrencyRules: concurrencyRulesToDraft(),
     openaiGuardianReservedConcurrency: null as number | null,
     accountAffinity: '' as AccountAffinity | '',
     maxAccountRotations: null as number | null,
@@ -143,6 +148,7 @@ export function useSettingsForm() {
     form.refreshMarginSeconds = data.refreshMarginSeconds
     form.refreshConcurrency = data.refreshConcurrency
     form.maxConcurrentPerAccount = data.maxConcurrentPerAccount
+    form.defaultConcurrencyRules = concurrencyRulesToDraft(data.defaultConcurrencyRules)
     form.openaiGuardianReservedConcurrency = data.openaiGuardianReservedConcurrency
     form.accountAffinity = data.accountAffinity
     form.maxAccountRotations = data.maxAccountRotations
@@ -288,6 +294,7 @@ export function useSettingsForm() {
         refreshMarginSeconds: refreshMarginSeconds!,
         refreshConcurrency: refreshConcurrency!,
         maxConcurrentPerAccount: maxConcurrentPerAccount!,
+        defaultConcurrencyRules: concurrencyRulesFromDraft(form.defaultConcurrencyRules),
         openaiGuardianReservedConcurrency: openaiGuardianReservedConcurrency!,
         accountAffinity: accountAffinity as AccountAffinity,
         maxAccountRotations: maxAccountRotations!,

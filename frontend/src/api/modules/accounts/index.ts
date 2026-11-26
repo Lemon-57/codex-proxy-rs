@@ -8,6 +8,7 @@ export {
   refreshAccount,
   startAccountOAuth,
   stopAccountImportTask,
+  verifyAccountOAuth,
 } from './credentials'
 
 export type {
@@ -19,6 +20,8 @@ export type {
   AccountImportTaskItem,
   AccountOAuthCompleteResponse,
   AccountOAuthStartResponse,
+  AccountOAuthVerification,
+  AccountOAuthVerifyResponse,
   ImportItemStatus,
 } from './credentials'
 

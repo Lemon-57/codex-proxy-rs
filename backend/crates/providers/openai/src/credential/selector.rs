@@ -1242,7 +1242,7 @@ impl CodexCredentialSelector {
                     .clone()
                     .or_else(|| affinity.preferred_account().cloned());
                 let mut context = AccountSelectionContext {
-                    policy,
+                    policy: policy.clone(),
                     now: SystemTime::now(),
                     excluded_accounts: excluded.clone(),
                     busy_accounts: busy_accounts.clone(),

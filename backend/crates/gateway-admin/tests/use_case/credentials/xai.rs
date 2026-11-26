@@ -187,6 +187,79 @@ async fn xai_authorization_should_observe_quota_without_affecting_commit() {
 }
 
 #[tokio::test]
+async fn authorization_completion_surfaces_verification_link_and_verifies_on_follow_up() {
+    use gateway_admin::model::provider_credentials::{
+        AuthorizationVerification, AuthorizationVerificationOutcome,
+    };
+
+    let events = events();
+    let provider = FakeProviderAdmin::new("antigravity", events.clone());
+    let verify_url = "https://accounts.google.com/v3/signin/continue?plt=test".to_owned();
+    provider.set_verification_outcome(AuthorizationVerificationOutcome::Required(
+        AuthorizationVerification {
+            url: verify_url.clone(),
+            message: Some("Verify your account to continue.".to_owned()),
+            learn_more_url: Some("https://support.google.com/accounts?p=al_alert".to_owned()),
+            reason_code: Some("VALIDATION_REQUIRED".to_owned()),
+        },
+    ));
+    let store = FakeAccountStore::new("antigravity", events);
+    let services = service(provider.clone(), store.clone()).await;
+    let kind = gateway_core::routing::ProviderKind::new("antigravity").unwrap();
+    let existing_id = gateway_core::account::ProviderAccountId::new("acct_test").unwrap();
+    services
+        .credentials()
+        .for_provider(&kind)
+        .unwrap()
+        .start_authorization(StartAuthorization {
+            outbound_proxy: None,
+            context: context("oauth-agy-verify"),
+            name: "agy account".to_owned(),
+            reauthorization: Some(existing_id.clone()),
+        })
+        .await
+        .unwrap();
+    let completed = services
+        .credentials()
+        .complete_authorization(
+            &kind,
+            CompleteAuthorization {
+                expected_identity_revision: None,
+                settings: None,
+                context: context("oauth-agy-verify"),
+                flow_id: "flow-test".to_owned(),
+                callback_url: "http://localhost:8085/auth/callback?code=c&state=s".to_owned(),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        completed.verification.as_ref().map(|v| v.url.as_str()),
+        Some(verify_url.as_str())
+    );
+
+    let still_required = services
+        .credentials()
+        .verify_authorization(&completed.account_id)
+        .await
+        .unwrap();
+    assert!(!still_required.verified);
+    assert_eq!(
+        still_required.verification.as_ref().map(|v| v.url.as_str()),
+        Some(verify_url.as_str())
+    );
+
+    provider.set_verification_outcome(AuthorizationVerificationOutcome::Verified);
+    let verified = services
+        .credentials()
+        .verify_authorization(&completed.account_id)
+        .await
+        .unwrap();
+    assert!(verified.verified);
+    assert!(verified.verification.is_none());
+}
+
+#[tokio::test]
 async fn credential_import_should_return_while_initial_quota_is_pending() {
     for kind in ["openai", "xai"] {
         let events = events();

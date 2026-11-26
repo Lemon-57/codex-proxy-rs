@@ -650,6 +650,44 @@ pub struct CredentialMutationResult {
     pub credential_revision: Option<Revision>,
 }
 
+/// 上游要求管理员在浏览器中完成的额外账号验证信息
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AuthorizationVerification {
+    pub url: String,
+    pub message: Option<String>,
+    pub learn_more_url: Option<String>,
+    pub reason_code: Option<String>,
+}
+
+/// 授权完成后的上游验证结果
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AuthorizationVerificationOutcome {
+    /// Provider 无需同步验证，沿用后台额度观察
+    Skipped,
+    /// 上游验证通过，套餐与额度已同步
+    Verified,
+    /// 上游要求打开验证链接完成后再确认最终授权
+    Required(AuthorizationVerification),
+}
+
+/// OAuth 授权完成提交结果；若上游要求额外验证，附带验证链接供管理员继续完成
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuthorizationCompletionResult {
+    pub config_revision: Revision,
+    pub account_id: ProviderAccountId,
+    pub credential_revision: Option<Revision>,
+    pub verification: Option<AuthorizationVerification>,
+}
+
+/// 管理员触发最终授权验证的结果
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuthorizationVerificationResult {
+    pub account_id: ProviderAccountId,
+    pub verified: bool,
+    pub verification: Option<AuthorizationVerification>,
+}
+
 /// 同一 Provider 管理范围内的 credential 批量删除
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CredentialDeletion {

@@ -44,6 +44,8 @@ pub struct RuntimeSettingsFields {
     pub refresh_margin_seconds: u64,
     pub refresh_concurrency: u64,
     pub max_concurrent_per_account: u64,
+    #[serde(default)]
+    pub default_concurrency_rules: gateway_core::account::AccountConcurrencyDefaults,
     pub max_waiting_per_key: u32,
     pub max_waiting_per_account: u32,
     pub key_queue_timeout_seconds: u32,
@@ -720,6 +722,10 @@ impl RuntimeSettingsFields {
                 .map_err(|_| WireValidationError::new("settingsRefreshConcurrencyOverflow"))?,
             max_concurrent_per_account: u32::try_from(self.max_concurrent_per_account)
                 .map_err(|_| WireValidationError::new("settingsMaxConcurrencyOverflow"))?,
+            default_concurrency_rules: self
+                .default_concurrency_rules
+                .normalized()
+                .map_err(|_| WireValidationError::new("defaultConcurrencyRules"))?,
             max_waiting_per_key: self.max_waiting_per_key,
             max_waiting_per_account: self.max_waiting_per_account,
             key_queue_timeout_seconds: self.key_queue_timeout_seconds,
@@ -767,6 +773,7 @@ impl From<gateway_admin::model::settings::RuntimeSettingsValues> for RuntimeSett
             refresh_margin_seconds: settings.refresh_margin_seconds,
             refresh_concurrency: u64::from(settings.refresh_concurrency),
             max_concurrent_per_account: u64::from(settings.max_concurrent_per_account),
+            default_concurrency_rules: settings.default_concurrency_rules,
             max_waiting_per_key: settings.max_waiting_per_key,
             max_waiting_per_account: settings.max_waiting_per_account,
             key_queue_timeout_seconds: settings.key_queue_timeout_seconds,
@@ -811,6 +818,7 @@ fn settings_validation_error(field: &'static str) -> WireValidationError {
         "account_queue_timeout_seconds" => "accountQueueTimeoutSeconds",
         "max_account_rotations" => "maxAccountRotations",
         "max_concurrent_per_account" => "maxConcurrentPerAccount",
+        "default_concurrency_rules" => "defaultConcurrencyRules",
         "max_waiting_per_account" => "maxWaitingPerAccount",
         "max_waiting_per_key" => "maxWaitingPerKey",
         "min_codex_cli_version" => "minCodexCliVersion",

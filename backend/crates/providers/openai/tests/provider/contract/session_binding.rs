@@ -1445,7 +1445,7 @@ async fn relaxed_and_preferred_session_requests_apply_distinct_scheduling_polici
                 context_with_affinity_policy(
                     "req_preferred_session",
                     contract_account_scope(),
-                    policy,
+                    policy.clone(),
                 ),
             )
         };
@@ -2024,7 +2024,7 @@ async fn preferred_primary_migration_distinguishes_temporary_and_persistent_unav
                 context_with_affinity_policy(
                     "req_primary_availability",
                     contract_account_scope(),
-                    policy,
+                    policy.clone(),
                 ),
             )
         };

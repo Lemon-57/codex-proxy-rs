@@ -436,6 +436,7 @@ async fn dashboard_summary_should_project_rebuildable_runtime_slots() {
     let store = Arc::new(FixtureObservabilityStore::new(observation_range(now)));
     store.replace_runtime_slots(Some(DashboardRuntimeSlots {
         inherited_versions: Vec::new(),
+        inherited_account_profiles: Vec::new(),
         inherited_accounts: 2,
         overridden_slots: 5,
         used_slots: Some(2),
@@ -465,6 +466,7 @@ async fn dashboard_capacity_distinguishes_unlimited_inheritance_finite_overrides
         let store = Arc::new(FixtureObservabilityStore::new(observation_range(now)));
         store.replace_runtime_slots(Some(DashboardRuntimeSlots {
             inherited_versions: Vec::new(),
+            inherited_account_profiles: Vec::new(),
             inherited_accounts,
             overridden_slots,
             used_slots: Some(2),
@@ -473,6 +475,7 @@ async fn dashboard_capacity_distinguishes_unlimited_inheritance_finite_overrides
             .observability(store)
             .settings(Arc::new(FixtureSettingsStore {
                 max_concurrent_per_account: 0,
+                default_concurrency_rules: Default::default(),
             }))
             .provider(crate::use_case::dashboard_profile_provider())
             .build()
@@ -487,6 +490,99 @@ async fn dashboard_capacity_distinguishes_unlimited_inheritance_finite_overrides
         assert_eq!(capacity.available_slots, expected_available);
         assert_eq!(capacity.used_slots, Some(2));
     }
+}
+
+#[tokio::test]
+async fn dashboard_capacity_resolves_provider_and_plan_default_concurrency_rules() {
+    use gateway_admin::model::observability::DashboardInheritedAccount;
+    use gateway_core::account::{AccountConcurrencyDefaults, ProviderAccountConcurrencyDefaults};
+    use std::collections::BTreeMap;
+
+    let now = Utc::now();
+    let store = Arc::new(FixtureObservabilityStore::new(observation_range(now)));
+    store.replace_runtime_slots(Some(DashboardRuntimeSlots {
+        inherited_versions: Vec::new(),
+        inherited_account_profiles: vec![
+            DashboardInheritedAccount {
+                provider_kind: "openai".to_owned(),
+                plan_type: Some("pro".to_owned()),
+                quota_version: None,
+            },
+            DashboardInheritedAccount {
+                provider_kind: "antigravity".to_owned(),
+                plan_type: Some("g1-ultra-tier".to_owned()),
+                quota_version: None,
+            },
+            DashboardInheritedAccount {
+                provider_kind: "xai".to_owned(),
+                plan_type: None,
+                quota_version: None,
+            },
+        ],
+        inherited_accounts: 3,
+        overridden_slots: 4,
+        used_slots: Some(5),
+    }));
+    let rules = AccountConcurrencyDefaults::new(BTreeMap::from([
+        (
+            "openai".to_owned(),
+            ProviderAccountConcurrencyDefaults {
+                default: Some(3),
+                plans: BTreeMap::from([("pro".to_owned(), 20)]),
+            },
+        ),
+        (
+            "antigravity".to_owned(),
+            ProviderAccountConcurrencyDefaults {
+                default: Some(2),
+                plans: BTreeMap::from([("g1-ultra-tier".to_owned(), 10)]),
+            },
+        ),
+    ]));
+    let services = crate::use_case::AdminHarness::new()
+        .observability(store.clone())
+        .settings(Arc::new(FixtureSettingsStore {
+            max_concurrent_per_account: 5,
+            default_concurrency_rules: rules,
+        }))
+        .provider(crate::use_case::dashboard_profile_provider())
+        .build()
+        .await;
+    let capacity = services
+        .observability()
+        .dashboard_summary(observation_range(now), TrendKind::Usage)
+        .await
+        .expect("dashboard")
+        .capacity;
+    // 20 (openai pro) + 10 (antigravity ultra) + 5 (xai -> global) + 4 (overridden) = 39
+    assert_eq!(capacity.total_slots, Some(39));
+    assert_eq!(capacity.available_slots, Some(34));
+
+    // 任意继承账号命中 0（不限）时总容量转为不限
+    let unlimited_rules = AccountConcurrencyDefaults::new(BTreeMap::from([(
+        "antigravity".to_owned(),
+        ProviderAccountConcurrencyDefaults {
+            default: None,
+            plans: BTreeMap::from([("g1-ultra-tier".to_owned(), 0)]),
+        },
+    )]));
+    let services = crate::use_case::AdminHarness::new()
+        .observability(store)
+        .settings(Arc::new(FixtureSettingsStore {
+            max_concurrent_per_account: 5,
+            default_concurrency_rules: unlimited_rules,
+        }))
+        .provider(crate::use_case::dashboard_profile_provider())
+        .build()
+        .await;
+    let capacity = services
+        .observability()
+        .dashboard_summary(observation_range(now), TrendKind::Usage)
+        .await
+        .expect("dashboard")
+        .capacity;
+    assert_eq!(capacity.total_slots, None);
+    assert_eq!(capacity.available_slots, None);
 }
 
 #[tokio::test]
@@ -554,6 +650,7 @@ async fn dashboard_should_preserve_provider_plan_names() {
         .observability(store)
         .settings(Arc::new(FixtureSettingsStore {
             max_concurrent_per_account: 1,
+            default_concurrency_rules: Default::default(),
         }))
         .provider(provider)
         .build()

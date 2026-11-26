@@ -851,6 +851,36 @@ mod actions {
             serde_json::to_value(response).expect("serialize credential mutation"),
             json!({ "accountId": "acct_1" })
         );
+
+        let with_verification = AccountMutationData::from(
+            gateway_admin::model::provider_credentials::AuthorizationCompletionResult {
+                config_revision: Revision::new(8).expect("config revision"),
+                account_id: ProviderAccountId::new("acct_1").expect("account ID"),
+                credential_revision: Some(Revision::new(9).expect("credential revision")),
+                verification: Some(
+                    gateway_admin::model::provider_credentials::AuthorizationVerification {
+                        url: "https://accounts.google.com/v3/signin/continue?plt=1".to_owned(),
+                        message: Some("Verify your account to continue.".to_owned()),
+                        learn_more_url: Some(
+                            "https://support.google.com/accounts?p=al_alert".to_owned(),
+                        ),
+                        reason_code: Some("VALIDATION_REQUIRED".to_owned()),
+                    },
+                ),
+            },
+        );
+        assert_eq!(
+            serde_json::to_value(with_verification).expect("serialize verification mutation"),
+            json!({
+                "accountId": "acct_1",
+                "verification": {
+                    "url": "https://accounts.google.com/v3/signin/continue?plt=1",
+                    "message": "Verify your account to continue.",
+                    "learnMoreUrl": "https://support.google.com/accounts?p=al_alert",
+                    "reasonCode": "VALIDATION_REQUIRED"
+                }
+            })
+        );
     }
 
     #[test]

@@ -308,6 +308,7 @@ impl ObservabilityStore for FixtureObservabilityStore {
 
 struct FixtureSettingsStore {
     max_concurrent_per_account: u32,
+    default_concurrency_rules: gateway_core::account::AccountConcurrencyDefaults,
 }
 
 #[async_trait]
@@ -345,6 +346,7 @@ impl SettingsStore for FixtureSettingsStore {
                 refresh_margin_seconds: 300,
                 refresh_concurrency: 2,
                 max_concurrent_per_account: self.max_concurrent_per_account,
+                default_concurrency_rules: self.default_concurrency_rules.clone(),
                 max_waiting_per_key: 0,
                 max_waiting_per_account: 0,
                 key_queue_timeout_seconds: 30,
@@ -408,6 +410,7 @@ async fn observability_services(store: Arc<FixtureObservabilityStore>) -> AdminS
         .observability(store)
         .settings(Arc::new(FixtureSettingsStore {
             max_concurrent_per_account: 1,
+            default_concurrency_rules: Default::default(),
         }))
         .provider(super::dashboard_profile_provider())
         .build()
@@ -421,6 +424,7 @@ async fn observability_services_with_calculated_billing(
         .observability(store)
         .settings(Arc::new(FixtureSettingsStore {
             max_concurrent_per_account: 1,
+            default_concurrency_rules: Default::default(),
         }))
         .provider(super::calculated_billing_provider())
         .build()

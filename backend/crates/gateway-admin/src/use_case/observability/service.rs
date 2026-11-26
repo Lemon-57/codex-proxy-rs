@@ -170,24 +170,51 @@ impl DefaultObservabilityService {
             .providers
             .dashboard_wire_profiles(&settings.request_profiles);
         let max_concurrent_per_account = u64::from(settings.values.max_concurrent_per_account);
-        let (mut inherited_accounts, mut overridden_slots) = runtime_slots
-            .map_or((observation.provider_accounts.normal, 0), |slots| {
-                (slots.inherited_accounts, slots.overridden_slots)
-            });
-        if let (Some(peer), Some(slots)) = (&self.upstream_info, runtime_slots) {
+        let total_slots = if let Some(slots) = runtime_slots
+            && !slots.inherited_account_profiles.is_empty()
+        {
             let now = std::time::SystemTime::now();
-            for version in &slots.inherited_versions {
-                if let Some(limit) = peer.observed_concurrency_limit(version, now) {
-                    inherited_accounts -= 1;
-                    overridden_slots = overridden_slots.saturating_add(u64::from(limit.get()));
+            let mut total = slots.overridden_slots;
+            let mut unlimited = false;
+            for account in &slots.inherited_account_profiles {
+                if let (Some(peer), Some(version)) = (&self.upstream_info, &account.quota_version)
+                    && let Some(limit) = peer.observed_concurrency_limit(version, now)
+                {
+                    total = total.saturating_add(u64::from(limit.get()));
+                    continue;
+                }
+                let limit = settings.values.default_concurrency_rules.resolve_u32(
+                    settings.values.max_concurrent_per_account,
+                    &account.provider_kind,
+                    account.plan_type.as_deref(),
+                );
+                if limit == 0 {
+                    unlimited = true;
+                    break;
+                }
+                total = total.saturating_add(u64::from(limit));
+            }
+            (!unlimited).then_some(total)
+        } else {
+            let (mut inherited_accounts, mut overridden_slots) = runtime_slots
+                .map_or((observation.provider_accounts.normal, 0), |slots| {
+                    (slots.inherited_accounts, slots.overridden_slots)
+                });
+            if let (Some(peer), Some(slots)) = (&self.upstream_info, runtime_slots) {
+                let now = std::time::SystemTime::now();
+                for version in &slots.inherited_versions {
+                    if let Some(limit) = peer.observed_concurrency_limit(version, now) {
+                        inherited_accounts -= 1;
+                        overridden_slots = overridden_slots.saturating_add(u64::from(limit.get()));
+                    }
                 }
             }
-        }
-        let total_slots = (max_concurrent_per_account > 0 || inherited_accounts == 0).then(|| {
-            inherited_accounts
-                .saturating_mul(max_concurrent_per_account)
-                .saturating_add(overridden_slots)
-        });
+            (max_concurrent_per_account > 0 || inherited_accounts == 0).then(|| {
+                inherited_accounts
+                    .saturating_mul(max_concurrent_per_account)
+                    .saturating_add(overridden_slots)
+            })
+        };
         let used_slots = runtime_slots.and_then(|slots| slots.used_slots);
         Ok(DashboardResult {
             capacity: DashboardCapacity {

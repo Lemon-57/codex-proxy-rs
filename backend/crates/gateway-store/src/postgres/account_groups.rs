@@ -248,7 +248,8 @@ impl AccountGroupStore for PgAccountGroupRepository {
                     account.quota_reset_at, account.quota_limit_window_minutes, account.last_error_reason,
                     account.last_error_message, account.credential_observed_at,
                     account.created_at, account.updated_at,
-                    settings.max_concurrent_per_account
+                    settings.max_concurrent_per_account,
+                    settings.default_concurrency_rules_json
                from account_group_accounts membership
                join provider_accounts account on account.id = membership.provider_account_id
                left join outbound_proxies proxy on proxy.id = account.outbound_proxy_id
@@ -268,7 +269,7 @@ impl AccountGroupStore for PgAccountGroupRepository {
                         .map_err(|source| invalid("invalid group ID").with_source(source))?,
                 )
                 .map_err(|source| invalid("invalid group ID").with_source(source))?;
-                let default_slots = u64::try_from(
+                let global_default = u32::try_from(
                     row.try_get::<i64, _>("max_concurrent_per_account")
                         .map_err(|source| {
                             invalid("invalid default account concurrency").with_source(source)
@@ -277,8 +278,23 @@ impl AccountGroupStore for PgAccountGroupRepository {
                 .map_err(|source| {
                     invalid("invalid default account concurrency").with_source(source)
                 })?;
+                let default_concurrency_rules = row
+                    .try_get::<sqlx::types::Json<gateway_core::account::AccountConcurrencyDefaults>, _>(
+                        "default_concurrency_rules_json",
+                    )
+                    .map_err(|source| {
+                        invalid("invalid default concurrency rules").with_source(source)
+                    })?
+                    .0
+                    .normalized()
+                    .map_err(|_| invalid("invalid default concurrency rules"))?;
                 let version = super::provider_accounts::quota_version_from_row(&row)?;
                 let account = account_summary_from_row(row)?;
+                let default_slots = u64::from(default_concurrency_rules.resolve_u32(
+                    global_default,
+                    &account.provider_kind,
+                    account.plan_type.as_deref(),
+                ));
                 Ok(AccountGroupMemberFact {
                     inherited_version: version.filter(|_| account.concurrency_limit.is_none()),
                     group_id,

@@ -326,8 +326,11 @@ async fn strict_bound_waiters_recheck_only_their_account_until_capacity_opens() 
             max_waiting: 10,
             timeout: Duration::from_secs(3),
         });
-    let first_attempt =
-        projection_attempt("key_codex_contract", contract_account_scope(), queue_policy);
+    let first_attempt = projection_attempt(
+        "key_codex_contract",
+        contract_account_scope(),
+        queue_policy.clone(),
+    );
     let second_attempt =
         projection_attempt("key_codex_contract", contract_account_scope(), queue_policy);
     drop(
@@ -391,7 +394,13 @@ async fn strict_queue_failure_reselects_once_and_only_rebinds_after_admission() 
                 timeout: Duration::from_millis(150),
             })
             .with_switch_account_on_queue_failure(enabled);
-        let context = || projection_attempt("key_codex_contract", contract_account_scope(), policy);
+        let context = || {
+            projection_attempt(
+                "key_codex_contract",
+                contract_account_scope(),
+                policy.clone(),
+            )
+        };
         let key = ProviderSessionAffinityKey::try_new("strict-queue-failure").unwrap();
         assert_eq!(
             select(&selector, &context(), &key, "gpt-5.4")
@@ -560,8 +569,11 @@ async fn movable_waiters_use_other_accounts_even_before_queue_promotion() {
                     ])
                     .unwrap(),
                 );
-            let head_attempt =
-                projection_attempt("key_codex_contract", contract_account_scope(), policy);
+            let head_attempt = projection_attempt(
+                "key_codex_contract",
+                contract_account_scope(),
+                policy.clone(),
+            );
             let head_key = ProviderSessionAffinityKey::try_new("fixed-head").unwrap();
             assert_eq!(
                 select(&selector, &head_attempt, &head_key, "gpt-5.4")

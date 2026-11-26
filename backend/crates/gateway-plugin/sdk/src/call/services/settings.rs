@@ -15,6 +15,15 @@ pub type Revision = NonZeroU64;
 pub type RotationStrategy = String;
 pub type AccountAffinity = String;
 pub type PricingOverrides = BTreeMap<String, BTreeMap<String, ModelPriceOverride>>;
+pub type AccountConcurrencyDefaults = BTreeMap<String, ProviderAccountConcurrencyDefaults>;
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ProviderAccountConcurrencyDefaults {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default: Option<u32>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub plans: BTreeMap<String, u32>,
+}
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct AccountErrorProtection {
@@ -145,6 +154,8 @@ pub struct RuntimeSettings {
     pub refresh_margin_seconds: u64,
     pub refresh_concurrency: u32,
     pub max_concurrent_per_account: u32,
+    #[serde(default)]
+    pub default_concurrency_rules: AccountConcurrencyDefaults,
     pub max_waiting_per_key: u32,
     pub max_waiting_per_account: u32,
     pub key_queue_timeout_seconds: u32,
@@ -189,6 +200,8 @@ pub struct ReplaceRuntimeSettings {
     pub refresh_margin_seconds: u64,
     pub refresh_concurrency: u32,
     pub max_concurrent_per_account: u32,
+    #[serde(default)]
+    pub default_concurrency_rules: AccountConcurrencyDefaults,
     pub max_waiting_per_key: u32,
     pub max_waiting_per_account: u32,
     pub key_queue_timeout_seconds: u32,
@@ -413,6 +426,7 @@ impl From<RuntimeSettings> for ReplaceRuntimeSettings {
             refresh_margin_seconds: settings.refresh_margin_seconds,
             refresh_concurrency: settings.refresh_concurrency,
             max_concurrent_per_account: settings.max_concurrent_per_account,
+            default_concurrency_rules: settings.default_concurrency_rules,
             max_waiting_per_key: settings.max_waiting_per_key,
             max_waiting_per_account: settings.max_waiting_per_account,
             key_queue_timeout_seconds: settings.key_queue_timeout_seconds,

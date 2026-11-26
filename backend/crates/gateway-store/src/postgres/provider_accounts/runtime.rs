@@ -64,6 +64,8 @@ pub(crate) async fn load_cooldown(
 /// Dashboard 仅需状态事实、账号标识和并发覆盖，不读取身份资料与代理位置
 pub(crate) struct ProviderAccountStatus {
     pub id: String,
+    pub provider_kind: String,
+    pub plan_type: Option<String>,
     pub concurrency_limit: Option<gateway_core::account::AccountConcurrencyLimit>,
     pub quota_version: Option<gateway_core::account::QuotaObservationVersion>,
     pub facts: AccountStatusFacts,
@@ -74,7 +76,7 @@ pub(crate) async fn load_account_statuses<'e, E: sqlx::Executor<'e, Database = s
 ) -> crate::StoreResult<Vec<ProviderAccountStatus>> {
     use super::rows::{account_status_facts_from_row, get};
     let rows = sqlx::query(
-        "select id, enabled, quota_paused, concurrency_limit, credential_revision, quota_observed_at, credential_state, access_token_expires_at,
+        "select id, provider_kind, plan_type, enabled, quota_paused, concurrency_limit, credential_revision, quota_observed_at, credential_state, access_token_expires_at,
                 quota_access_state, quota_evidence, quota_access_observed_at, quota_reset_at, quota_limit_window_minutes,
                 last_error_reason, last_error_message
          from provider_accounts",
@@ -99,6 +101,8 @@ pub(crate) async fn load_account_statuses<'e, E: sqlx::Executor<'e, Database = s
                     None
                 },
                 id: get(row, "id")?,
+                provider_kind: get(row, "provider_kind")?,
+                plan_type: get(row, "plan_type")?,
                 concurrency_limit,
                 facts: account_status_facts_from_row(row)?,
             })

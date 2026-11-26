@@ -1,17 +1,35 @@
 //! Cloud Code 账号套餐、分组额度与模型额度的原生合同
 
 use super::{CloudCodeClient, client::control, failure::sent};
+use gateway_admin::model::provider_credentials::AuthorizationVerification;
 use gateway_core::error::{ProviderError, ProviderErrorKind};
 use serde::{Deserialize, Serialize};
-use serde_json::json;
+use serde_json::{Value, json};
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct AccountInfo {
-    #[serde(rename = "cloudaicompanionProject")]
+    #[serde(rename = "cloudaicompanionProject", default)]
     pub(crate) project: String,
     pub(crate) paid_tier: Option<Tier>,
     pub(crate) current_tier: Option<Tier>,
+    #[serde(default)]
+    pub(crate) ineligible_tiers: Vec<IneligibleTier>,
+}
+
+#[derive(Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct IneligibleTier {
+    #[serde(default)]
+    pub(crate) reason_code: Option<String>,
+    #[serde(default)]
+    pub(crate) reason_message: Option<String>,
+    #[serde(default)]
+    pub(crate) validation_error_message: Option<String>,
+    #[serde(default)]
+    pub(crate) validation_url: Option<String>,
+    #[serde(default)]
+    pub(crate) validation_learn_more_url: Option<String>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -54,6 +72,17 @@ pub(crate) struct QuotaBucket {
 
 impl CloudCodeClient {
     pub(crate) async fn account_info(&self, token: &str) -> Result<AccountInfo, ProviderError> {
+        let info = self.account_info_with_eligibility(token).await?;
+        if info.project.trim().is_empty() {
+            return Err(sent(ProviderErrorKind::Protocol));
+        }
+        Ok(info)
+    }
+
+    pub(crate) async fn account_info_with_eligibility(
+        &self,
+        token: &str,
+    ) -> Result<AccountInfo, ProviderError> {
         let info: AccountInfo = control(
             self.post("loadCodeAssist", token)
                 .json(&json!({"metadata":{}})),
@@ -61,8 +90,7 @@ impl CloudCodeClient {
         )
         .await?;
         let project = &info.project;
-        if project.trim().is_empty() || project.len() > 255 || project.chars().any(char::is_control)
-        {
+        if project.len() > 255 || project.chars().any(char::is_control) {
             return Err(sent(ProviderErrorKind::Protocol));
         }
         Ok(info)
@@ -79,5 +107,141 @@ impl CloudCodeClient {
             token,
         )
         .await
+    }
+}
+
+impl AccountInfo {
+    pub(crate) fn validation_challenge(&self) -> Option<AuthorizationVerification> {
+        let preferred = self.ineligible_tiers.iter().find(|tier| {
+            tier.reason_code.as_deref() == Some("VALIDATION_REQUIRED")
+                && tier
+                    .validation_url
+                    .as_deref()
+                    .and_then(safe_google_https_url)
+                    .is_some()
+        });
+        let tier = preferred.or_else(|| {
+            self.ineligible_tiers.iter().find(|tier| {
+                tier.validation_url
+                    .as_deref()
+                    .and_then(safe_google_https_url)
+                    .is_some()
+            })
+        })?;
+        let url = safe_google_https_url(tier.validation_url.as_deref()?)?;
+        let message = clean_text(
+            tier.validation_error_message
+                .as_deref()
+                .or(tier.reason_message.as_deref()),
+        );
+        let learn_more_url = tier
+            .validation_learn_more_url
+            .as_deref()
+            .and_then(safe_google_https_url);
+        let reason_code = clean_text(tier.reason_code.as_deref());
+        Some(AuthorizationVerification {
+            url,
+            message,
+            learn_more_url,
+            reason_code,
+        })
+    }
+}
+
+pub(crate) fn validation_challenge_from_error(
+    error: &ProviderError,
+) -> Option<AuthorizationVerification> {
+    let raw = error.raw_upstream_error()?.as_str();
+    let document: Value = serde_json::from_str(raw).ok()?;
+    let err = document
+        .get("error")
+        .or_else(|| document.pointer("/response/error"))?;
+    let top_message = clean_text(err.get("message").and_then(Value::as_str));
+    let details = err.get("details")?.as_array()?;
+    let mut reason_code = None;
+    let mut url = None;
+    let mut message = None;
+    let mut learn_more_url = None;
+    for detail in details {
+        match detail.get("@type").and_then(Value::as_str) {
+            Some("type.googleapis.com/google.rpc.ErrorInfo") => {
+                let reason = clean_text(detail.get("reason").and_then(Value::as_str));
+                let metadata = detail.get("metadata").and_then(Value::as_object);
+                let candidate_url = metadata
+                    .and_then(|map| map.get("validation_url"))
+                    .and_then(Value::as_str)
+                    .and_then(safe_google_https_url);
+                if reason.as_deref() == Some("VALIDATION_REQUIRED") || candidate_url.is_some() {
+                    reason_code = reason.or(reason_code);
+                    url = candidate_url.or(url);
+                    message = metadata
+                        .and_then(|map| map.get("validation_error_message"))
+                        .and_then(Value::as_str)
+                        .and_then(|text| clean_text(Some(text)))
+                        .or(message);
+                    learn_more_url = metadata
+                        .and_then(|map| map.get("validation_learn_more_url"))
+                        .and_then(Value::as_str)
+                        .and_then(safe_google_https_url)
+                        .or(learn_more_url);
+                }
+            }
+            Some("type.googleapis.com/google.rpc.Help") => {
+                if let Some(links) = detail.get("links").and_then(Value::as_array) {
+                    for link in links {
+                        let Some(link_url) = link
+                            .get("url")
+                            .and_then(Value::as_str)
+                            .and_then(safe_google_https_url)
+                        else {
+                            continue;
+                        };
+                        let is_accounts = url::Url::parse(&link_url)
+                            .ok()
+                            .and_then(|parsed| parsed.host_str().map(str::to_ascii_lowercase))
+                            .is_some_and(|host| host == "accounts.google.com");
+                        if is_accounts && url.is_none() {
+                            url = Some(link_url);
+                        } else if !is_accounts && learn_more_url.is_none() {
+                            learn_more_url = Some(link_url);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    let url = url?;
+    Some(AuthorizationVerification {
+        url,
+        message: message.or(top_message),
+        learn_more_url,
+        reason_code,
+    })
+}
+
+fn clean_text(value: Option<&str>) -> Option<String> {
+    let text = value?.trim();
+    if text.is_empty() {
+        return None;
+    }
+    let end = text.floor_char_boundary(512.min(text.len()));
+    Some(text[..end].to_owned())
+}
+
+fn safe_google_https_url(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 4096 || trimmed.chars().any(char::is_control) {
+        return None;
+    }
+    let parsed = url::Url::parse(trimmed).ok()?;
+    if parsed.scheme() != "https" || !parsed.username().is_empty() || parsed.password().is_some() {
+        return None;
+    }
+    let host = parsed.host_str()?.to_ascii_lowercase();
+    if host == "google.com" || host.ends_with(".google.com") {
+        Some(trimmed.to_owned())
+    } else {
+        None
     }
 }

@@ -1,10 +1,17 @@
 <script setup lang="ts">
+import type { AccountConcurrencyRulesDraft } from '../utils/concurrencyRules'
 import { ZCard, ZFormItem, ZInput } from '@codex-proxy/ui'
 import { useI18n } from 'vue-i18n'
+import AccountConcurrencyDefaultsPanel from './AccountConcurrencyDefaultsPanel.vue'
+
+defineProps<{
+  disabled?: boolean
+}>()
 
 const { t } = useI18n({ useScope: 'global' })
 
 const maxConcurrentPerAccount = defineModel<string>('maxConcurrentPerAccount', { required: true })
+const defaultConcurrencyRules = defineModel<AccountConcurrencyRulesDraft>('defaultConcurrencyRules', { required: true })
 const maxWaitingPerKey = defineModel<string>('maxWaitingPerKey', { required: true })
 const maxWaitingPerAccount = defineModel<string>('maxWaitingPerAccount', { required: true })
 const keyQueueTimeoutSeconds = defineModel<string>('keyQueueTimeoutSeconds', { required: true })
@@ -51,5 +58,11 @@ const accountQueueTimeoutSeconds = defineModel<string>('accountQueueTimeoutSecon
         </ZInput>
       </ZFormItem>
     </div>
+
+    <AccountConcurrencyDefaultsPanel
+      v-model="defaultConcurrencyRules"
+      :global-default="maxConcurrentPerAccount"
+      :disabled="disabled"
+    />
   </ZCard>
 </template>

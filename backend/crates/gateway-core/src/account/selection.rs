@@ -87,12 +87,13 @@ impl AccountAffinity {
 }
 
 /// 从 `runtime_settings` 冻结到一次请求计划的账号调度策略
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AccountSelectionPolicy {
     strategy: RotationStrategy,
     smart_scheduling: SmartSchedulingConfig,
     quota_reset_window_weights: ResetWindowWeights,
     max_concurrent_per_account: AccountConcurrency,
+    default_concurrency_rules: Option<Arc<super::AccountConcurrencyDefaults>>,
     queue_policy: ConcurrencyQueuePolicy,
     openai_guardian_reserved_concurrency: u32,
     account_affinity: AccountAffinity,
@@ -112,6 +113,7 @@ impl AccountSelectionPolicy {
             smart_scheduling: SmartSchedulingConfig::default(),
             quota_reset_window_weights: ResetWindowWeights::default(),
             max_concurrent_per_account: max_concurrent_per_account.into(),
+            default_concurrency_rules: None,
             openai_guardian_reserved_concurrency: 0,
             account_affinity: AccountAffinity::default(),
             switch_account_on_queue_failure: false,
@@ -125,13 +127,27 @@ impl AccountSelectionPolicy {
     }
 
     #[must_use]
+    pub fn with_default_concurrency_rules(
+        mut self,
+        rules: super::AccountConcurrencyDefaults,
+    ) -> Self {
+        self.default_concurrency_rules = (!rules.is_empty()).then(|| Arc::new(rules));
+        self
+    }
+
+    #[must_use]
+    pub fn default_concurrency_rules(&self) -> Option<&super::AccountConcurrencyDefaults> {
+        self.default_concurrency_rules.as_deref()
+    }
+
+    #[must_use]
     pub const fn with_quota_reset_window_weights(mut self, weights: ResetWindowWeights) -> Self {
         self.quota_reset_window_weights = weights;
         self
     }
 
     #[must_use]
-    pub const fn quota_reset_window_weights(self) -> ResetWindowWeights {
+    pub const fn quota_reset_window_weights(&self) -> ResetWindowWeights {
         self.quota_reset_window_weights
     }
 
@@ -142,7 +158,7 @@ impl AccountSelectionPolicy {
     }
 
     #[must_use]
-    pub const fn account_affinity(self) -> AccountAffinity {
+    pub const fn account_affinity(&self) -> AccountAffinity {
         self.account_affinity
     }
 
@@ -158,7 +174,7 @@ impl AccountSelectionPolicy {
         E: From<QueueRejection>,
         F: Future<Output = Result<T, E>>,
     >(
-        self,
+        &self,
         rejection: QueueRejection,
         remaining: Option<Duration>,
         select: impl FnOnce(ConcurrencyQueuePolicy) -> F,
@@ -192,7 +208,7 @@ impl AccountSelectionPolicy {
     }
 
     #[must_use]
-    pub const fn max_account_rotations(self) -> u32 {
+    pub const fn max_account_rotations(&self) -> u32 {
         self.max_account_rotations
     }
 
@@ -203,7 +219,7 @@ impl AccountSelectionPolicy {
     }
 
     #[must_use]
-    pub const fn session_affinity_ttl(self) -> Duration {
+    pub const fn session_affinity_ttl(&self) -> Duration {
         self.session_affinity_ttl
     }
 
@@ -215,7 +231,7 @@ impl AccountSelectionPolicy {
     }
 
     #[must_use]
-    pub const fn openai_guardian_reserved_concurrency(self) -> u32 {
+    pub const fn openai_guardian_reserved_concurrency(&self) -> u32 {
         self.openai_guardian_reserved_concurrency
     }
 
@@ -226,12 +242,12 @@ impl AccountSelectionPolicy {
     }
 
     #[must_use]
-    pub const fn queue_policy(self) -> ConcurrencyQueuePolicy {
+    pub const fn queue_policy(&self) -> ConcurrencyQueuePolicy {
         self.queue_policy
     }
 
     #[must_use]
-    pub const fn strategy(self) -> RotationStrategy {
+    pub const fn strategy(&self) -> RotationStrategy {
         self.strategy
     }
 
@@ -242,13 +258,26 @@ impl AccountSelectionPolicy {
     }
 
     #[must_use]
-    pub const fn smart_scheduling(self) -> SmartSchedulingConfig {
+    pub const fn smart_scheduling(&self) -> SmartSchedulingConfig {
         self.smart_scheduling
     }
 
     #[must_use]
-    pub const fn max_concurrent_per_account(self) -> AccountConcurrency {
+    pub const fn max_concurrent_per_account(&self) -> AccountConcurrency {
         self.max_concurrent_per_account
+    }
+
+    /// 按账号平台与套餐解析有效默认并发；未命中覆盖时回退全局默认并发
+    #[must_use]
+    pub fn default_concurrency_for(
+        &self,
+        provider_kind: &str,
+        plan_type: Option<&str>,
+    ) -> AccountConcurrency {
+        match &self.default_concurrency_rules {
+            Some(rules) => rules.resolve(self.max_concurrent_per_account, provider_kind, plan_type),
+            None => self.max_concurrent_per_account,
+        }
     }
 }
 
@@ -605,11 +634,15 @@ impl AccountSelectionContext {
         if self.reserved_concurrency > 0 {
             AccountConcurrency::new(self.reserved_concurrency)
         } else {
-            let default = candidate
-                .inherited_concurrency
-                .map_or(self.policy.max_concurrent_per_account(), |limit| {
-                    limit.into_non_zero().into()
-                });
+            let default = candidate.inherited_concurrency.map_or_else(
+                || {
+                    self.policy.default_concurrency_for(
+                        candidate.account.provider().as_str(),
+                        candidate.account.plan_type(),
+                    )
+                },
+                |limit| limit.into_non_zero().into(),
+            );
             candidate.account.effective_concurrency(default)
         }
     }

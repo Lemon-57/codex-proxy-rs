@@ -516,7 +516,7 @@ async fn filtered_waiting_never_leases_excluded_affinity_and_next_request_can_re
         max_waiting: 1,
         timeout: Duration::from_secs(2),
     });
-    let filtered = capacity_attempt(policy, Some(filtered_policy(&["acct_first"])));
+    let filtered = capacity_attempt(policy.clone(), Some(filtered_policy(&["acct_first"])));
     let url = Url::parse(OFFICIAL_CODEX_BASE_URL).unwrap();
     let request = SelectCodexCredential {
         upstream_model: "gpt-5.4",

@@ -5,6 +5,7 @@ use super::*;
 pub(crate) struct AdminAccountPageRows {
     pub(crate) config_revision: AdminRevision,
     pub(crate) default_concurrency: u64,
+    pub(crate) default_concurrency_rules: gateway_core::account::AccountConcurrencyDefaults,
     pub(crate) accounts: Vec<ProviderAccountSummary>,
     pub(crate) total: u64,
     pub(crate) summary: AccountSummary,
@@ -113,7 +114,7 @@ pub(crate) async fn load_admin_account_page(
            select count(*)::bigint as filtered_total from filtered
          ),
          settings as (
-           select config_revision, usage_retention_days, max_concurrent_per_account
+           select config_revision, usage_retention_days, max_concurrent_per_account, default_concurrency_rules_json
              from runtime_settings
             where id = 1
          )
@@ -128,7 +129,8 @@ pub(crate) async fn load_admin_account_page(
                 global_summary.summary_total, global_summary.summary_normal,
                 global_summary.summary_quota_paused, global_summary.summary_quota_exhausted, global_summary.summary_rate_limited,
                 global_summary.summary_disabled, global_summary.summary_error,
-                settings.config_revision, settings.max_concurrent_per_account
+                settings.config_revision, settings.max_concurrent_per_account,
+                settings.default_concurrency_rules_json
            from filtered_total
            cross join global_summary
            cross join settings
@@ -197,6 +199,27 @@ pub(crate) async fn load_admin_account_page(
     })?;
     let config_revision = revision_from_row(metadata)?;
     let default_concurrency = unsigned_metadata(metadata, "max_concurrent_per_account")?;
+    let default_concurrency_rules = metadata
+        .try_get::<sqlx::types::Json<gateway_core::account::AccountConcurrencyDefaults>, _>(
+            "default_concurrency_rules_json",
+        )
+        .map_err(|source| {
+            AdminStoreError::new(
+                AdminStoreErrorKind::Invalid,
+                ENTITY,
+                "invalid default concurrency rules",
+            )
+            .with_source(source)
+        })?
+        .0
+        .normalized()
+        .map_err(|_| {
+            AdminStoreError::new(
+                AdminStoreErrorKind::Invalid,
+                ENTITY,
+                "invalid default concurrency rules",
+            )
+        })?;
     let total = unsigned_metadata(metadata, "filtered_total")?;
     let summary = AccountSummary {
         total: unsigned_metadata(metadata, "summary_total")?,
@@ -221,6 +244,7 @@ pub(crate) async fn load_admin_account_page(
     Ok(AdminAccountPageRows {
         config_revision,
         default_concurrency,
+        default_concurrency_rules,
         accounts,
         total,
         summary,
