@@ -170,7 +170,7 @@ impl ProviderAdmin for AntigravityAdmin {
         &self,
         account_id: &ProviderAccountId,
     ) -> Result<AuthorizationVerificationOutcome, ProviderAdminError> {
-        self.quota.refresh_or_verification(account_id).await
+        self.quota.verify(account_id).await
     }
     async fn prepare_refresh(
         &self,

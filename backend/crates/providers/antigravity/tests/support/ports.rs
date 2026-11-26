@@ -570,6 +570,14 @@ impl ProviderAccountStore for MemoryPorts {
             || quota
                 .as_ref()
                 .is_some_and(|q| q.observed_at > observation.observed_at)
+            || observation
+                .expected_connection
+                .as_ref()
+                .is_some_and(|expected| {
+                    !current.account.enabled()
+                        || gateway_core::account::UpstreamConnection::for_account(&current.account)
+                            != *expected
+                })
         {
             return Ok(QuotaWriteOutcome::Conflict);
         }

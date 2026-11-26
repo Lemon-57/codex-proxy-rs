@@ -566,3 +566,56 @@ async fn validation_required_without_project_extracts_challenge_and_rejects_untr
         .await;
     assert!(f.admin.verify_authorization(account.id()).await.is_err());
 }
+
+#[tokio::test]
+async fn disabled_account_explicit_refresh_and_verify_persist_plan_and_quota() {
+    use gateway_admin::model::provider_credentials::AuthorizationVerificationOutcome;
+    use gateway_admin::ports::provider::ProviderAdmin;
+
+    let server = MockServer::start().await;
+    Mock::given(path("/v1internal:loadCodeAssist"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "cloudaicompanionProject": "proj-disabled",
+            "currentTier": {"id": "free-tier", "name": "Antigravity"},
+            "paidTier": {"id": "g1-ultra-tier", "name": "Google AI Ultra"}
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(path("/v1internal:fetchAvailableModels"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "models": {"fixture-model": {"displayName": "Gemini", "quotaInfo": {"remainingFraction": 0.95, "resetTime": "2099-01-01T00:00:00Z"}}}
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(path("/v1internal:retrieveUserQuotaSummary"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "groups": [{"displayName": "Gemini Models", "buckets": [{"bucketId": "gemini-5h", "displayName": "5h", "window": "5h", "remainingFraction": 0.95, "resetTime": "2099-01-01T00:00:00Z"}]}]
+        })))
+        .mount(&server)
+        .await;
+
+    let f = Fixture::new(&server.uri());
+    let account = {
+        let mut loaded = f.store.primary().loaded.lock().unwrap();
+        loaded.account = loaded.account.clone().with_account_facts(
+            false,
+            CredentialState::Ready,
+            QuotaState::unknown(),
+            None,
+            None,
+        );
+        loaded.account.clone()
+    };
+    assert!(!account.enabled());
+
+    let outcome = f.admin.verify_authorization(account.id()).await.unwrap();
+    assert_eq!(outcome, AuthorizationVerificationOutcome::Verified);
+    let view = f.quota.read(account.id()).await.unwrap();
+    assert_eq!(view.plan_type.as_deref(), Some("g1-ultra-tier"));
+
+    f.quota.refresh(account.id()).await.unwrap();
+    assert_eq!(
+        f.store.primary().loaded.lock().unwrap().account.plan_type(),
+        Some("g1-ultra-tier")
+    );
+}

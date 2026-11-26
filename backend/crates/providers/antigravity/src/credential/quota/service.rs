@@ -145,7 +145,7 @@ impl QuotaService {
     }
 
     pub(crate) async fn refresh(&self, id: &ProviderAccountId) -> Result<(), ProviderAdminError> {
-        match self.refresh_or_verification(id).await? {
+        match self.refresh_or_verification(id, false).await? {
             AuthorizationVerificationOutcome::Verified
             | AuthorizationVerificationOutcome::Skipped => Ok(()),
             AuthorizationVerificationOutcome::Required(_) => Err(error(Kind::Unavailable)
@@ -155,9 +155,28 @@ impl QuotaService {
         }
     }
 
-    pub(crate) async fn refresh_or_verification(
+    pub(crate) async fn verify(
         &self,
         id: &ProviderAccountId,
+    ) -> Result<AuthorizationVerificationOutcome, ProviderAdminError> {
+        self.refresh_or_verification(id, false).await
+    }
+
+    async fn refresh_background(&self, id: &ProviderAccountId) -> Result<(), ProviderAdminError> {
+        match self.refresh_or_verification(id, true).await? {
+            AuthorizationVerificationOutcome::Verified
+            | AuthorizationVerificationOutcome::Skipped => Ok(()),
+            AuthorizationVerificationOutcome::Required(_) => Err(error(Kind::Unavailable)
+                .with_public_message(
+                    "Antigravity 账号需要完成 Google 验证，请点击重新授权获取验证链接",
+                )),
+        }
+    }
+
+    async fn refresh_or_verification(
+        &self,
+        id: &ProviderAccountId,
+        require_enabled_connection: bool,
     ) -> Result<AuthorizationVerificationOutcome, ProviderAdminError> {
         let current = self.credentials.current(id).await?;
         let material = self
@@ -218,9 +237,9 @@ impl QuotaService {
         let quota = serde_json::to_value(&doc).map_err(|e| error(Kind::Internal).with_source(e))?;
         let observation = QuotaObservation {
             quota_pause: None,
-            expected_connection: Some(gateway_core::account::UpstreamConnection::for_account(
-                &current.account,
-            )),
+            // 后台自动巡检仍校验账号保持启用且连接未变；显式管理刷新/授权验证允许在停用或适配器临时暂停期间落库套餐与额度
+            expected_connection: require_enabled_connection
+                .then(|| gateway_core::account::UpstreamConnection::for_account(&current.account)),
             account_id: id.clone(),
             expected_revision: current.account.revision(),
             quota: OpaqueProviderData::new(
@@ -342,7 +361,7 @@ impl QuotaService {
                 tokio::select! {
                     biased;
                     _ = cancel.cancelled() => Ok(()),
-                    result = self.refresh(&id) => result,
+                    result = self.refresh_background(&id) => result,
                 }
             })
             .buffer_unordered(4);
