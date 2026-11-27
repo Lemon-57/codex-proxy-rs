@@ -536,9 +536,18 @@ async fn validation_required_returns_google_verification_url_and_succeeds_after_
 
     let f = Fixture::new(&server.uri());
     let account = f.store.primary().loaded.lock().unwrap().account.clone();
-    assert_eq!(f.admin.plan_type_display("g1-ultra-tier"), None);
-    assert_eq!(f.admin.plan_type_display("g1-pro-tier"), None);
-    assert_eq!(f.admin.plan_type_display("free-tier"), None);
+    assert_eq!(
+        f.admin.plan_type_display("g1-ultra-tier").as_deref(),
+        Some("Google AI Ultra")
+    );
+    assert_eq!(
+        f.admin.plan_type_display("g1-pro-tier").as_deref(),
+        Some("Google AI Pro")
+    );
+    assert_eq!(
+        f.admin.plan_type_display("free-tier").as_deref(),
+        Some("Antigravity")
+    );
 
     let outcome = f.admin.verify_authorization(account.id()).await.unwrap();
     match outcome {

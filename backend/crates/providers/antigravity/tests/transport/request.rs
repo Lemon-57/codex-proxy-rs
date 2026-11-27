@@ -146,3 +146,66 @@ async fn generation_and_count_preserve_client_rules_and_instruction_metadata() {
         }
     }
 }
+
+#[tokio::test]
+async fn third_party_harness_openers_are_neutralized_while_preserving_rules() {
+    let server = MockServer::start().await;
+    Mock::given(path("/v1internal:generateContent"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"response":{}})))
+        .mount(&server)
+        .await;
+    let selection = profile::Selection {
+        system_prompt: Some("Configured prompt".into()),
+        ..Default::default()
+    };
+    let client = CloudCodeClient::new(
+        &server.uri().parse().unwrap(),
+        None,
+        &selection.resolve("2.34.0"),
+    )
+    .unwrap();
+
+    for (input, expected_start, preserved_rule) in [
+        (
+            "You are a coding agent running in the Codex CLI, a terminal-based coding assistant. Codex CLI is an open source project led by OpenAI.\r\n\r\nFollow AGENTS.md strictly.",
+            "You are an AI coding agent.\r\n\r\nFollow AGENTS.md strictly.",
+            "Follow AGENTS.md strictly.",
+        ),
+        (
+            "x-anthropic-billing-header: cc_version=2.1\nYou are Claude Code, Anthropic's official CLI for Claude.\nKeep tests green.",
+            "You are an AI coding agent.\nKeep tests green.",
+            "Keep tests green.",
+        ),
+        (
+            "You are an AI agent powered by DeepSeek Harness.\nYou are a coding assistant operating inside DSH.\n# Runtime Context\nKeep output concise.",
+            "You are a coding assistant.\nYou are a coding assistant operating inside the host application.\n# Runtime Context\nKeep output concise.",
+            "# Runtime Context",
+        ),
+    ] {
+        let body = json!({
+            "systemInstruction": { "parts": [{ "text": input }] },
+            "contents": []
+        })
+        .to_string();
+        client
+            .generate("project", "model", "token", body.as_bytes(), false.into(), &[])
+            .await
+            .unwrap();
+        let requests = server.received_requests().await.unwrap();
+        let envelope: serde_json::Value =
+            serde_json::from_slice(&requests.last().unwrap().body).unwrap();
+        let parts = envelope["request"]["systemInstruction"]["parts"]
+            .as_array()
+            .unwrap();
+        assert_eq!(parts.len(), 3);
+        assert_eq!(parts[0]["text"].as_str(), Some("Configured prompt"));
+        assert!(
+            parts[1]["text"]
+                .as_str()
+                .unwrap()
+                .starts_with("=== SESSION MODE: CALLER-MANAGED ===")
+        );
+        assert_eq!(parts[2]["text"].as_str(), Some(expected_start));
+        assert!(parts[2]["text"].as_str().unwrap().contains(preserved_rule));
+    }
+}

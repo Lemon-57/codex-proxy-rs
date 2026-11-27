@@ -76,8 +76,13 @@ impl ProviderAdmin for AntigravityAdmin {
             ..Default::default()
         }
     }
-    fn plan_type_display(&self, _plan: &str) -> Option<String> {
-        None
+    fn plan_type_display(&self, plan: &str) -> Option<String> {
+        match plan {
+            "g1-pro-tier" => Some("Google AI Pro".to_owned()),
+            "g1-ultra-tier" => Some("Google AI Ultra".to_owned()),
+            "free-tier" => Some("Antigravity".to_owned()),
+            _ => None,
+        }
     }
     fn supported_pricing_bands(&self) -> &'static [&'static str] {
         crate::billing::SUPPORTED_PRICING_BANDS

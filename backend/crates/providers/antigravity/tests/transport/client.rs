@@ -78,8 +78,12 @@ async fn oauth_refresh_and_native_generate_preserve_grant_profile_and_wire_paylo
                 .as_str()
                 .unwrap()
                 .starts_with("You are Antigravity,")
-            && system["parts"][1]["text"] == "You are Claude Code."
-            && system["parts"].as_array().unwrap().len() == 2
+            && system["parts"][1]["text"]
+                .as_str()
+                .unwrap()
+                .starts_with("=== SESSION MODE: CALLER-MANAGED ===")
+            && system["parts"][2]["text"] == "You are an AI coding agent."
+            && system["parts"].as_array().unwrap().len() == 3
     };
     post("/v1internal:generateContent")
         .and(received_body)
