@@ -113,7 +113,7 @@ pub(super) fn decode(
         }
     }
     context.insert("headers".into(), Value::Object(attribution));
-    let passthrough = crate::data_plane::responses::request::passthrough_headers(headers);
+    let passthrough = crate::data_plane::headers::passthrough_headers(headers);
     if !passthrough.is_empty() {
         context.insert("opaque_request_headers".into(), Value::Array(passthrough));
     }
@@ -149,7 +149,6 @@ pub(super) fn decode(
         metadata: GenerationRequestMetadata {
             requested_model: model.to_owned(),
             stream,
-            store: false,
             continuation: ContinuationIntent::None,
             client_ip: None,
             user_agent: None,
@@ -176,7 +175,7 @@ async fn generate(
     body: Bytes,
 ) -> Response {
     let service = state.data_plane().clone();
-    let client = match authenticate_client(&service, &headers, ClientKeyHeaders::Bearer).await {
+    let client = match authenticate_client(&service, &headers, ClientKeyHeaders::GenAi).await {
         Ok(client) => client,
         Err(error) => return client_access_error_response(error),
     };
@@ -217,13 +216,12 @@ async fn generate(
             middleware_body: body,
         },
         None,
-        None,
     )
     .await
 }
 
 async fn metric(State(state): State<ApiState>, headers: HeaderMap) -> Response {
-    match verify_client(state.data_plane(), &headers).await {
+    match verify_client(state.data_plane(), &headers, ClientKeyHeaders::GenAi).await {
         Ok(_) => Json(json!({})).into_response(),
         Err(error) => client_access_error_response(error.into()),
     }

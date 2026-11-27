@@ -124,9 +124,6 @@ pub struct ProviderSessionState {
     payload: Map<String, Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     extension_owner: Option<Box<ExtensionSessionOwner>>,
-    // 仅供本次终态交付后处置客户端连接，不持久化或传给外部适配器
-    #[serde(skip)]
-    reconnect_websocket: bool,
 }
 
 /// 受管扩展会话的宿主归属，不能把插件私有状态交给原生 Provider 解码
@@ -159,7 +156,6 @@ impl ProviderSessionState {
             provider,
             payload,
             extension_owner: None,
-            reconnect_websocket: false,
         })
     }
 
@@ -171,18 +167,6 @@ impl ProviderSessionState {
     #[must_use]
     pub const fn payload(&self) -> &Map<String, Value> {
         &self.payload
-    }
-
-    /// 提示能重连重放的客户端在本次成功交付后重建连接
-    #[must_use]
-    pub const fn with_websocket_reconnect(mut self) -> Self {
-        self.reconnect_websocket = true;
-        self
-    }
-
-    #[must_use]
-    pub const fn prefers_websocket_reconnect(&self) -> bool {
-        self.reconnect_websocket
     }
 
     #[must_use]
@@ -440,6 +424,7 @@ pub struct GenerateRequest {
 
 #[derive(Clone, PartialEq)]
 struct GeneratePayload {
+    source_protocol: Option<String>,
     requires_native_protocol: bool,
     source_image_generation: bool,
     wire_facts: RequestFacts,
@@ -477,6 +462,15 @@ impl ClientTurn {
 }
 
 impl GenerateRequest {
+    /// 返回可信入口协议，直接转换只能更新当前 wire，不能改写请求来源
+    #[must_use]
+    pub fn source_protocol(&self) -> &str {
+        self.payload
+            .source_protocol
+            .as_deref()
+            .unwrap_or_else(|| self.payload.protocol_payload.protocol())
+    }
+
     /// 创建携带协议不透明正文的生成请求
     ///
     /// 完整请求以原始 wire object 保存，协议层提取路由与权限所需的纯事实
@@ -485,6 +479,7 @@ impl GenerateRequest {
     pub fn from_protocol_payload(protocol_payload: ProtocolPayload) -> Self {
         Self {
             payload: Arc::new(GeneratePayload {
+                source_protocol: None,
                 requires_native_protocol: false,
                 source_image_generation: false,
                 wire_facts: request_facts(protocol_payload.protocol(), protocol_payload.body()),
@@ -933,8 +928,11 @@ impl Operation {
     pub fn requires_web_search(&self) -> bool {
         matches!(self, Self::Generate(request) if {
             let payload = request.protocol_payload();
-            payload.protocol() == gateway_protocol::openai::OPENAI_PROTOCOL &&
-                gateway_protocol::openai::web_search::is_required(payload.body())
+            match payload.protocol() {
+                gateway_protocol::openai::OPENAI_PROTOCOL => gateway_protocol::openai::web_search::is_required(payload.body()),
+                gateway_protocol::chat_completions::CHAT_PROTOCOL => payload.body().get("web_search_options").is_some_and(serde_json::Value::is_object),
+                _ => false,
+            }
         })
     }
 
@@ -1107,6 +1105,7 @@ impl Operation {
                             }
                         })?;
                     if let Some(protocol) = target_protocol {
+                        payload.source_protocol = Some(payload.protocol_payload.protocol.clone());
                         payload.protocol_payload.protocol = protocol;
                     }
                     payload.wire_facts =

@@ -38,8 +38,19 @@ export function useSettingsForm() {
     quotaResetWindowWeights: undefined as ResetWindowWeights | undefined,
     providerRequestProfiles: {} as ProviderRequestProfiles,
     codexPrivacyPolicy: { enabled: false, onError: 'skip_rule', rules: [] } as CodexPrivacyPolicy,
-    openaiOauthGuardianReviewModel: true,
-    openaiRequestCountry: { mode: 'follow_location' } as OpenAiRequestCountry,
+    openaiWebsocketPool: {
+      maxAgeMs: null as number | null,
+      maxConnecting: null as number | null,
+      fastPathBudgetMs: null as number | null,
+      idleTimeoutMs: null as number | null,
+      streamIdleTimeoutMs: null as number | null,
+    },
+    openaiRequestSettings: {
+      requestCountry: { mode: 'follow_location' } as OpenAiRequestCountry,
+      oauthGuardianReviewModel: true,
+      residency: '',
+      accountRoutingOverride: '',
+    },
     requestLocationEnabled: false,
     requestLocation: {
       country: '',
@@ -141,8 +152,12 @@ export function useSettingsForm() {
   function applySettings(data: Awaited<ReturnType<typeof getSettings>>) {
     form.codexPrivacyPolicy = cloneDeep(data.codexPrivacyPolicy)
     form.configRevision = data.configRevision
-    form.openaiOauthGuardianReviewModel = data.openaiOauthGuardianReviewModel
-    form.openaiRequestCountry = data.openaiRequestCountry
+    form.openaiWebsocketPool = { ...data.openaiWebsocketPool }
+    form.openaiRequestSettings = {
+      ...cloneDeep(data.openaiRequestSettings),
+      residency: data.openaiRequestSettings.residency ?? '',
+      accountRoutingOverride: data.openaiRequestSettings.accountRoutingOverride ?? '',
+    }
     form.requestLocationEnabled = data.requestLocationEnabled
     form.requestLocation = { ...data.requestLocation }
     form.refreshMarginSeconds = data.refreshMarginSeconds
@@ -278,15 +293,27 @@ export function useSettingsForm() {
           form.providerRequestProfiles,
         ),
         codexPrivacyPolicy: cloneDeep(form.codexPrivacyPolicy),
-        openaiRequestCountry: form.openaiRequestCountry.mode === 'custom'
-          ? {
-              mode: 'custom',
-              country: form.openaiRequestCountry.country.trim().toUpperCase(),
-            }
-          : { mode: form.openaiRequestCountry.mode },
+        openaiWebsocketPool: {
+          maxAgeMs: form.openaiWebsocketPool.maxAgeMs ?? 0,
+          maxConnecting: form.openaiWebsocketPool.maxConnecting ?? 0,
+          fastPathBudgetMs: form.openaiWebsocketPool.fastPathBudgetMs ?? 0,
+          idleTimeoutMs: form.openaiWebsocketPool.idleTimeoutMs ?? 0,
+          streamIdleTimeoutMs: form.openaiWebsocketPool.streamIdleTimeoutMs ?? 0,
+        },
+        openaiRequestSettings: {
+          oauthGuardianReviewModel: form.openaiRequestSettings.oauthGuardianReviewModel,
+          requestCountry: form.openaiRequestSettings.requestCountry.mode === 'custom'
+            ? {
+                mode: 'custom',
+                country: form.openaiRequestSettings.requestCountry.country.trim().toUpperCase(),
+              }
+            : { mode: form.openaiRequestSettings.requestCountry.mode },
+
+          residency: form.openaiRequestSettings.residency || null,
+          accountRoutingOverride: form.openaiRequestSettings.accountRoutingOverride || null,
+        },
         requestLocationEnabled: form.requestLocationEnabled,
         requestLocation,
-        openaiOauthGuardianReviewModel: form.openaiOauthGuardianReviewModel,
         modelMappings: Object.fromEntries(mappings.value.map(row => [
           row.requestedModel.trim(),
           row.upstreamModel.trim(),

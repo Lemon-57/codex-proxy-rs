@@ -19,46 +19,37 @@ pub struct ReasoningModelVariant {
     pub accounts: BTreeSet<ProviderAccountId>,
 }
 
-/// 具体型号在单个账号目录中声明的能力与说明
+/// 上游账号的聊天菜单声明，未声明时仍可按模型 ID 发现
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum AgentModelListing {
+    #[default]
+    Unspecified,
+    Hidden,
+    Listed {
+        order: usize,
+        display_name: String,
+    },
+}
+
+/// 具体型号在单个账号目录中声明的展示和输出限制
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct AccountModelMetadata {
-    pub description: Option<String>,
-    pub context_window_tokens: Option<u64>,
-    pub max_context_window_tokens: Option<u64>,
-    pub image_input: bool,
+    pub agent_listing: AgentModelListing,
     pub max_output_tokens: Option<u64>,
 }
 
-impl ModelPresentation {
-    /// 分组向客户端承诺的能力必须覆盖每个可选档位和账号
-    pub(super) fn apply_member_metadata<'a>(
-        &mut self,
-        mut members: impl Iterator<Item = Option<&'a AccountModelMetadata>>,
-    ) {
-        let Some(first) = members.next() else {
-            return;
-        };
-        let mut has_metadata = first.is_some();
-        let mut description = first.and_then(|m| m.description.as_deref());
-        let mut window = first.and_then(|m| m.context_window_tokens);
-        let mut max_window = first.and_then(|m| m.max_context_window_tokens);
-        let mut images = first.is_some_and(|m| m.image_input);
-        for member in members {
-            has_metadata |= member.is_some();
-            if description != member.and_then(|m| m.description.as_deref()) {
-                description = None;
-            }
-            window = window.min(member.and_then(|m| m.context_window_tokens));
-            max_window = max_window.min(member.and_then(|m| m.max_context_window_tokens));
-            images &= member.is_some_and(|m| m.image_input);
-        }
-        if has_metadata {
-            self.description = description.map(str::to_owned);
-            self.context_window_tokens = window;
-            self.max_context_window_tokens = max_window;
-            self.image_input = images;
-        }
-    }
+/// 可执行公开模型及当前账号范围内的目录来源，不应用客户端展示规则
+#[derive(Debug)]
+pub struct ExecutableModelMetadata<'a> {
+    pub model: PublicModelId,
+    pub sources: Vec<ModelMetadataSource<'a>>,
+}
+
+/// 来源只暴露目标型号与元数据，不暴露账号身份；未声明账号级元数据时为 None
+#[derive(Debug)]
+pub struct ModelMetadataSource<'a> {
+    pub target: &'a UpstreamModelId,
+    pub metadata: Option<&'a AccountModelMetadata>,
 }
 
 /// 扩展集合持有的直接模型别名；执行与元数据仍归属内置 Provider
@@ -74,6 +65,7 @@ pub struct ContributedModelAlias {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ContributedModel {
     pub owner: String,
+    pub protocol: String,
     pub id: PublicModelId,
     pub provider: ProviderKind,
     pub accounts: BTreeSet<ProviderAccountId>,
@@ -108,6 +100,16 @@ pub enum PublicModelDescriptor {
         payload: RawJsonPayload,
     },
     Adapted(PublicModelProfile),
+}
+
+impl PublicModelDescriptor {
+    #[must_use]
+    pub fn into_model(self) -> PublicModelId {
+        match self {
+            Self::Native { model, .. } => model,
+            Self::Adapted(profile) => profile.model,
+        }
+    }
 }
 
 impl ProviderModelContent {

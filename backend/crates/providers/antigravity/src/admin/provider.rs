@@ -72,17 +72,12 @@ impl ProviderAdmin for AntigravityAdmin {
             credential_export: oauth,
             quota: oauth,
             quota_refresh: oauth,
+            quota_credits: oauth,
             ..Default::default()
         }
     }
-    fn plan_type_display(&self, plan: &str) -> String {
-        match plan {
-            "g1-pro-tier" => "Google AI Pro",
-            "g1-ultra-tier" => "Google AI Ultra",
-            "free-tier" => "Antigravity",
-            _ => plan,
-        }
-        .to_owned()
+    fn plan_type_display(&self, _plan: &str) -> Option<String> {
+        None
     }
     fn supported_pricing_bands(&self) -> &'static [&'static str] {
         crate::billing::SUPPORTED_PRICING_BANDS

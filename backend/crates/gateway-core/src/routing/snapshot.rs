@@ -735,9 +735,11 @@ impl RuntimeSnapshot {
         &self,
         provider: &ProviderKind,
         scope: &FrozenAccountScope,
+        protocol: Option<&str>,
     ) -> impl Iterator<Item = &super::ContributedModel> {
         self.contributed_models().iter().filter(move |model| {
             &model.provider == provider
+                && protocol.is_none_or(|protocol| model.protocol == protocol)
                 && model.accounts.iter().any(|account| {
                     scope.account_provider(account) == Some(provider)
                         && scope.allows_model(account, &self.mapped_model(model.id.as_str()))
@@ -1114,6 +1116,58 @@ impl RuntimeSnapshot {
             .collect()
     }
 
+    /// 复用执行计划筛选目录来源，保留元数据供客户端投影，不按展示状态裁剪模型
+    #[must_use]
+    pub fn model_metadata_for_operation(
+        &self,
+        scope: &Arc<FrozenAccountScope>,
+        operation: &Operation,
+    ) -> Vec<super::ExecutableModelMetadata<'_>> {
+        let mut entries = Vec::new();
+        for model in self.public_models_for_scope(scope) {
+            let Ok(plan) = self.plan(
+                &model,
+                operation,
+                Arc::clone(scope),
+                &RoutingContext::default(),
+            ) else {
+                continue;
+            };
+            let mut sources = Vec::new();
+            for candidate in plan.candidates() {
+                let Some((target, capabilities)) = candidate.upstream_model().and_then(|target| {
+                    self.provider_models
+                        .get(candidate.provider())?
+                        .get_key_value(target)
+                }) else {
+                    continue;
+                };
+                if capabilities.account_metadata.is_empty() {
+                    sources.push(super::ModelMetadataSource {
+                        target,
+                        metadata: None,
+                    });
+                } else {
+                    sources.extend(capabilities.account_metadata.iter().filter_map(
+                        |(account, metadata)| {
+                            candidate
+                                .account_scope()
+                                .allows_model(account, target.as_str())
+                                .then_some(super::ModelMetadataSource {
+                                    target,
+                                    metadata: Some(metadata),
+                                })
+                        },
+                    ));
+                }
+            }
+            if !sources.is_empty() {
+                entries.push(super::ExecutableModelMetadata { model, sources });
+            }
+        }
+        entries
+    }
+
     /// 合并冻结账号范围内实际存在 Provider 的公开模型画像
     #[must_use]
     pub fn public_model_profiles_for_scope(
@@ -1122,7 +1176,7 @@ impl RuntimeSnapshot {
     ) -> Vec<super::PublicModelProfile> {
         let mut profiles = BTreeMap::new();
         for provider in scope.provider_kinds() {
-            for profile in self.profiles_for_provider_scope(provider, scope) {
+            for profile in self.profiles_for_provider_scope(provider, scope, None) {
                 profiles
                     .entry(profile.model().clone())
                     .or_insert_with(|| profile.presentation().clone());
@@ -1138,36 +1192,23 @@ impl RuntimeSnapshot {
         &self,
         provider: &ProviderKind,
         scope: &FrozenAccountScope,
+        protocol: Option<&str>,
     ) -> Vec<super::PublicModelProfile> {
         let mut profiles = self.public_model_profiles_for_provider(provider);
-        profiles.retain_mut(|profile| {
-            let target = self.mapped_model(profile.model.as_str());
-            let Some(group) = self.model_group(provider, &target) else {
-                return self.native_catalog_model_allowed_for_scope(
-                    provider,
-                    profile.model(),
-                    scope,
-                );
-            };
-            let models = &self.provider_models[provider];
-            let mut members = group
-                .reasoning_variants
-                .values()
-                .flat_map(|variant| {
-                    let model = models.get(&variant.model);
-                    Self::variant_accounts(provider, variant, scope)
-                        .map(move |id| model.and_then(|m| m.account_metadata.get(id)))
+        profiles.retain(|profile| {
+            self.native_catalog_model_allowed_for_scope(provider, profile.model(), scope)
+                && protocol.is_none_or(|protocol| {
+                    self.provider_models
+                        .get(provider)
+                        .and_then(|models| {
+                            models.get(self.mapped_model(profile.model().as_str()).as_str())
+                        })
+                        .is_some_and(|model| model.supports_generation_protocol(protocol))
                 })
-                .peekable();
-            if members.peek().is_none() {
-                return false;
-            }
-            profile.presentation.apply_member_metadata(members);
-            true
         });
         // Provider 画像按公开 ID 排序，追加的插件画像保留注册顺序，不参与二分查找
         let provider_count = profiles.len();
-        for model in self.contributed_models_for_scope(provider, scope) {
+        for model in self.contributed_models_for_scope(provider, scope, protocol) {
             match profiles[..provider_count]
                 .binary_search_by(|profile| profile.model().cmp(&model.id))
             {
@@ -1668,8 +1709,11 @@ impl RuntimeSnapshot {
                 .and_then(|models| models.get(upstream_model));
             // 原生入口不能借同名模型、发现型目录的匿名透传或插件声明跨协议分派
             if operation.requires_native_protocol()
-                && capabilities.and_then(|model| model.generation_protocol)
-                    != Some(operation.protocol())
+                && !capabilities.is_some_and(|model| {
+                    model
+                        .native_generation_protocols
+                        .contains(operation.protocol())
+                })
             {
                 continue;
             }
@@ -1710,10 +1754,11 @@ impl RuntimeSnapshot {
                 let capable_accounts: BTreeSet<_> = contributions
                     .iter()
                     .filter(|model| {
-                        model
-                            .capabilities
-                            .match_operation(operation, &requirements)
-                            .is_some()
+                        model.protocol == operation.protocol()
+                            && model
+                                .capabilities
+                                .match_operation(operation, &requirements)
+                                .is_some()
                     })
                     .flat_map(|model| model.accounts.iter())
                     .filter(|account| {
@@ -1874,7 +1919,8 @@ impl RuntimeSnapshot {
             )),
             config_revision: self.revision,
             pricing: Arc::clone(&self.settings.values.pricing),
-            openai_request_country: self.settings.values.openai_request_country().clone(),
+            openai_websocket_pool: *self.settings.values.openai_websocket_pool(),
+            openai_request_settings: self.settings.values.openai_request_settings().clone(),
             request_location: self.settings.request_location.clone(),
             privacy: self.settings.privacy.clone(),
             account_error_protection: Arc::clone(&self.settings.account_error_protection),
@@ -1965,7 +2011,8 @@ impl RuntimeSnapshot {
             )),
             config_revision: self.revision,
             pricing: Arc::clone(&self.settings.values.pricing),
-            openai_request_country: self.settings.values.openai_request_country().clone(),
+            openai_websocket_pool: *self.settings.values.openai_websocket_pool(),
+            openai_request_settings: self.settings.values.openai_request_settings().clone(),
             request_location: self.settings.request_location.clone(),
             privacy: self.settings.privacy.clone(),
             account_error_protection: Arc::clone(&self.settings.account_error_protection),

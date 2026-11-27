@@ -20,7 +20,7 @@ use crate::model::provider_credentials::{
     ProviderExport, ProviderExportCredentialInput, ProviderModelCatalogDocument, ProviderModels,
     ProviderProfileAvatar, ProviderProfileStatistics, ProviderQuota, ProviderQuotaReadRequest,
     ProviderQuotaRequest, ProviderResetCreditResult, ProviderResetCredits, ProviderSubscription,
-    explicit_plan_type,
+    explicit_plan_type, resolve_observed_plan,
 };
 use crate::model::{
     provider_credentials::{ProviderDocument, ProviderQuotaWindow},
@@ -280,9 +280,9 @@ pub trait ProviderAdmin: Send + Sync {
         Ok(update.map_or_else(|| current.cloned(), Clone::clone))
     }
 
-    /// 提供最终套餐展示名称；未覆盖时采用通用的大驼峰格式
-    fn plan_type_display(&self, plan_type: &str) -> String {
-        default_plan_type_display(plan_type)
+    /// 仅根据 ID 能确定的展示名称；依赖上游描述的 Provider 返回空值
+    fn plan_type_display(&self, plan_type: &str) -> Option<String> {
+        Some(default_plan_type_display(plan_type))
     }
 
     /// 账号已经由控制面提交为不可调度状态，释放 Provider 持有的账号级运行时资源
@@ -569,8 +569,14 @@ impl ProviderAdminRegistry {
         plan_type: &mut Option<String>,
         quota: Option<&ProviderQuota>,
     ) -> Option<String> {
-        if let Some(quota) = quota {
-            quota.fill_missing_plan_type(plan_type);
+        if let Some(quota) = quota
+            && let Some(display) = resolve_observed_plan(
+                plan_type,
+                quota.plan_type.as_deref(),
+                quota.plan_type_display.as_deref(),
+            )
+        {
+            return Some(display.to_owned());
         }
         self.plan_type_display(provider_kind, plan_type.as_deref())
     }
@@ -585,10 +591,10 @@ impl ProviderAdminRegistry {
         let provider = ProviderKind::new(provider_kind.to_owned())
             .ok()
             .and_then(|kind| self.require(&kind).ok());
-        Some(provider.map_or_else(
-            || default_plan_type_display(plan_type),
+        provider.map_or_else(
+            || Some(default_plan_type_display(plan_type)),
             |provider| provider.plan_type_display(plan_type),
-        ))
+        )
     }
 
     /// 返回所有已注册 Provider 的 Dashboard 上游身份画像
