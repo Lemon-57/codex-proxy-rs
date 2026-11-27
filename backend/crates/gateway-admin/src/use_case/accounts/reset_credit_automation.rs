@@ -499,6 +499,36 @@ impl DefaultAccountsService {
             .map_err(|error| map_provider_error(error, "reset-credit weekly quota"))
     }
 
+    async fn reset_credit_quota_with_refresh(
+        &self,
+        context: &MutationContext,
+        account_id: &ProviderAccountId,
+        refresh: bool,
+    ) -> Result<ProviderQuota, AdminError> {
+        let (_, provider) = self.provider_for_account(account_id).await?;
+        let request = ProviderQuotaRequest {
+            account_id: account_id.clone(),
+            refresh,
+            rolling_usage: None,
+        };
+        match provider.quota(request.clone()).await {
+            Ok(quota) => Ok(quota),
+            Err(error)
+                if refresh
+                    && error.kind()
+                        == crate::ports::provider::ProviderAdminErrorKind::CredentialRefreshRequired =>
+            {
+                self.refresh(context, account_id.clone()).await?;
+                let (_, provider) = self.provider_for_account(account_id).await?;
+                provider
+                    .quota(request)
+                    .await
+                    .map_err(|err| map_provider_error(err, "reset-credit weekly quota"))
+            }
+            Err(error) => Err(map_provider_error(error, "reset-credit weekly quota")),
+        }
+    }
+
     pub(super) async fn reconcile_automation(
         &self,
         account_id: &ProviderAccountId,
@@ -577,24 +607,40 @@ impl DefaultAccountsService {
             .next_quota_check_at
             .is_none_or(|due| due <= now);
         let mut weekly_exhausted = false;
+        let mut weekly_check_error = None;
         if weekly_check_due && record.state.pending.is_none() {
             record.state.next_quota_check_at =
                 Some(now + chrono::Duration::seconds(300 + i64::from(OsRng.next_u32() % 60)));
             reschedule(&mut record, trigger, now);
             self.save_automation(&mut record, None).await?;
-            match self.quota(account_id, true).await {
-                Ok(item) => {
-                    weekly_exhausted = item
-                        .quota
-                        .usage_windows()
-                        .find(|(_, period)| *period == AccountUsagePeriod::Weekly)
-                        .and_then(|(window, _)| window.used_percent)
-                        .is_some_and(|used| used.is_finite() && used >= 100.0)
+            match self
+                .reset_credit_quota_with_refresh(&context, account_id, true)
+                .await
+            {
+                Ok(quota) => {
+                    if record.state.last_result.as_deref() == Some("weekly_quota_unavailable") {
+                        record.state.last_result = None;
+                    }
+                    if let Some(limit) = trigger.weekly_trigger() {
+                        observe_weekly_recovery(&mut record.state, &quota, limit);
+                        weekly_exhausted = record
+                            .state
+                            .awaiting_weekly_recovery_since
+                            .is_none()
+                            && weekly_remaining(&quota)
+                                .is_some_and(|remaining| trigger.eligible(remaining, limit));
+                    } else {
+                        weekly_exhausted = quota
+                            .usage_windows()
+                            .find(|(_, period)| *period == AccountUsagePeriod::Weekly)
+                            .and_then(|(window, _)| window.used_percent)
+                            .is_some_and(|used| used.is_finite() && used >= 100.0);
+                    }
                 }
                 Err(error) => {
                     record.state.last_result = Some("weekly_quota_unavailable".to_owned());
                     self.save_automation(&mut record, None).await?;
-                    return Err(error);
+                    weekly_check_error = Some(error);
                 }
             }
         }
@@ -607,7 +653,7 @@ impl DefaultAccountsService {
         let early_limit = trigger.weekly_trigger();
         // 错峰读取本地快照，等待恢复期间不因卡片用完而漏过下一轮额度
         record.state.next_weekly_check_at = early_limit
-            .map(|_| now + chrono::Duration::seconds(60 + i64::from(OsRng.next_u32() % 30)));
+            .map(|_| now + chrono::Duration::seconds(30 + i64::from(OsRng.next_u32() % 15)));
         let mut early_due = false;
         if let Some(limit) = early_limit
             && record.state.pending.is_none()
@@ -630,6 +676,15 @@ impl DefaultAccountsService {
                     );
                 }
             }
+        }
+        if !due_credit
+            && !early_due
+            && record.state.pending.is_none()
+            && record.state.next_discovery_at > now
+            && record.state.retry_at.is_none()
+            && let Some(error) = weekly_check_error
+        {
+            return Err(error);
         }
         if record.state.pending.is_none()
             && (due_credit
@@ -673,7 +728,10 @@ impl DefaultAccountsService {
             {
                 if let Some(limit) = trigger.quota_limit() {
                     // 缓存只能唤醒检查，实际选中的卡片与额度都要重新核实
-                    let quota = match self.reset_credit_quota(account_id, true).await {
+                    let quota = match self
+                        .reset_credit_quota_with_refresh(&context, account_id, true)
+                        .await
+                    {
                         Ok(quota) => quota,
                         Err(error) => {
                             self.defer_automation(&mut record, trigger, "weekly_quota_unavailable")

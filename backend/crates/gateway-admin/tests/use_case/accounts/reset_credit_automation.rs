@@ -1639,3 +1639,72 @@ async fn weekly_recovery_is_observed_without_cards_after_a_failed_quota_readback
     assert_eq!(commands.len(), 2);
     assert_eq!(commands[1].credit_id.as_deref(), Some("next"));
 }
+
+#[tokio::test]
+async fn weekly_quota_check_refreshes_expired_token_and_clears_stale_unavailable() {
+    let events = events();
+    let provider = FakeProviderAdmin::new("openai", events.clone());
+    enable_capability(&provider);
+    provider.set_quota(weekly_quota(100.0));
+    let expiry = Utc::now() + TimeDelta::days(30);
+    provider.reset_credits.lock().unwrap().push(card(expiry));
+    *provider.quota_failure.lock().unwrap() =
+        Some(ProviderAdminErrorKind::CredentialRefreshRequired);
+    let store = FakeAccountStore::new("openai", events.clone());
+    let mut record = plan(expiry);
+    record.state.credits.clear();
+    record.state.next_quota_check_at = None;
+    record.state.last_result = Some("weekly_quota_unavailable".into());
+    store
+        .automations
+        .lock()
+        .unwrap()
+        .insert("acct_test".into(), record);
+    let services = threshold_services(provider.clone(), store.clone(), Some(0), true).await;
+    services
+        .accounts()
+        .reconcile_reset_credit_automation(ProviderAccountId::new("acct_test").unwrap())
+        .await
+        .unwrap();
+    assert!(recorded(&events).contains(&"provider.prepare_refresh"));
+    assert_eq!(provider.reset_credit_commands().len(), 1);
+    let saved = store
+        .reset_credit_automation("acct_test")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(saved.state.last_result.as_deref(), Some("reset"));
+}
+
+#[tokio::test]
+async fn weekly_quota_check_failure_does_not_block_early_use_on_known_card() {
+    let events = events();
+    let provider = FakeProviderAdmin::new("openai", events.clone());
+    enable_capability(&provider);
+    provider.set_quota(weekly_quota(100.0));
+    let expiry = Utc::now() + TimeDelta::days(30);
+    provider.reset_credits.lock().unwrap().push(card(expiry));
+    // 仅首次周额度刷新失败；后续本地快照与消费前实时复核成功
+    *provider.quota_failure.lock().unwrap() = Some(ProviderAdminErrorKind::Unavailable);
+    let store = FakeAccountStore::new("openai", events.clone());
+    let mut record = plan(expiry);
+    record.state.next_quota_check_at = None;
+    store
+        .automations
+        .lock()
+        .unwrap()
+        .insert("acct_test".into(), record);
+    let services = threshold_services(provider.clone(), store.clone(), Some(0), true).await;
+    services
+        .accounts()
+        .reconcile_reset_credit_automation(ProviderAccountId::new("acct_test").unwrap())
+        .await
+        .unwrap();
+    assert_eq!(provider.reset_credit_commands().len(), 1);
+    let saved = store
+        .reset_credit_automation("acct_test")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(saved.state.last_result.as_deref(), Some("reset"));
+}

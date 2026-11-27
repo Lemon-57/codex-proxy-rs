@@ -187,7 +187,7 @@ pub(super) fn map_quota_error(error: CodexCredentialQuotaError) -> ProviderAdmin
         Error::InvalidCredentialData => (Kind::Invalid, "凭据或额度数据无效", None),
         Error::NotFound => (Kind::NotFound, "账号不存在", None),
         Error::RevisionConflict => (Kind::Conflict, "凭据已更新，请刷新账号列表", None),
-        Error::CredentialRefreshRequired => (Kind::Unavailable, "请先刷新令牌", None),
+        Error::CredentialRefreshRequired => (Kind::CredentialRefreshRequired, "请先刷新令牌", None),
         Error::Repository(_) | Error::Store { .. } => (Kind::Unavailable, "额度查询暂不可用", None),
         Error::Upstream {
             status,
