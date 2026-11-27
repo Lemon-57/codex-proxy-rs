@@ -4,7 +4,6 @@ use super::{AntigravityProvider, candidates::Project};
 use crate::transport::unsent;
 use futures::StreamExt;
 use gateway_core::{
-    account::AccountHistorySnapshot,
     engine::{
         AttemptContext,
         provider::{
@@ -24,14 +23,15 @@ impl AntigravityProvider {
         request: ProviderRequest,
         ctx: AttemptContext,
     ) -> Result<ProviderStream, ProviderError> {
-        if !matches!(
-            request.operation().protocol(),
-            GENAI_PROTOCOL
-                | "token-count"
-                | gateway_protocol::openai::OPENAI_PROTOCOL
-                | gateway_protocol::anthropic::ANTHROPIC_PROTOCOL
-        ) {
-            return Err(unsent(Kind::Unsupported));
+        match request.operation() {
+            Operation::Generate(_)
+                if matches!(
+                    request.operation().protocol(),
+                    GENAI_PROTOCOL | gateway_protocol::chat_completions::CHAT_PROTOCOL
+                ) => {}
+            Operation::CountTokens(count)
+                if matches!(count.payload().protocol(), GENAI_PROTOCOL | "token-count") => {}
+            _ => return Err(unsent(Kind::Unsupported)),
         }
         let model = request
             .candidate()
@@ -67,9 +67,7 @@ impl AntigravityProvider {
         )
         .with_credential_revision(selected.account.revision())
         .with_selection_observation(selection)
-        .with_account_snapshot(Some(AccountHistorySnapshot::from_account(
-            &selected.account,
-        )));
+        .with_account_snapshot(Some(selected.snapshot));
         let cancellation = ctx.cancellation().clone();
         let deadline = ctx.deadline();
         let started_at = ctx.timing_started_at();
@@ -84,6 +82,7 @@ impl AntigravityProvider {
                 .get(self.kind.as_str())
                 .and_then(|models| models.get(model.as_str())),
         );
+        let terminal_context = ctx.clone();
         ctx.execute_middleware(
             request.operation().clone(),
             self.kind.clone(),
@@ -93,7 +92,13 @@ impl AntigravityProvider {
                 if operation.requires_web_search() != search {
                     return Err(ProviderError::invalid_request("Middleware changed the required web search after model selection."));
                 }
-                let (operation, translator) = super::translation::prepare(operation)?;
+                let (operation, translator, count_translator) = if matches!(operation, Operation::CountTokens(_)) {
+                    let (operation, translator) = super::count::prepare(operation)?;
+                    (operation, None, translator)
+                } else {
+                    let (operation, translator) = super::chat::prepare(operation, &terminal_context, affinity.as_ref())?;
+                    (operation, translator, None)
+                };
                 let headers = crate::transport::request_headers(&operation, headers, selected.account_switch);
                 if operation.protocol() != GENAI_PROTOCOL {
                     return Err(unsent(Kind::Unsupported));
@@ -150,14 +155,19 @@ impl AntigravityProvider {
                         Box::pin(crate::transport::events(response, context))
                     };
                     while let Some(event) = events.next().await {
-                        match event {
-                            Ok(event) => yield event,
+                        let event = match event {
+                            Ok(event) => event,
                             Err(error) => Err(record_failure(error).await)?,
-                        }
+                        };
+                        yield event;
                     }
                 };
                 let stream = ProviderStream::new(metadata, Box::pin(events), selected.lease);
                 let stream = match translator {
+                    Some(translator) => stream.with_native_response_translator(translator),
+                    None => stream,
+                };
+                let stream = match count_translator {
                     Some(translator) => stream.with_native_response_translator(translator),
                     None => stream,
                 };

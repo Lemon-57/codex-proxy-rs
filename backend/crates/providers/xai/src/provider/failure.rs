@@ -3,18 +3,6 @@
 use super::*;
 use gateway_core::error::ProviderDiagnostic;
 
-pub(super) fn is_invalid_encrypted_content_failure(error: &GrokInferenceTransportError) -> bool {
-    error.kind() == GrokInferenceTransportErrorKind::InvalidRequest
-        && error.status() == Some(400)
-        && (error.diagnostic().and_then(ProviderDiagnostic::code)
-            == Some(REASONING_DECODE_FAILED_CODE)
-            || error.upstream_code().is_some_and(|code| {
-                [REASONING_DECODE_FAILED_CODE, "invalid_encrypted_content"]
-                    .iter()
-                    .any(|known| code.as_str().trim().eq_ignore_ascii_case(known))
-            }))
-}
-
 pub(super) enum InferenceBoundary {
     Response(Result<crate::transport::GrokInferenceResponse, GrokInferenceTransportError>),
     Cancelled,
@@ -380,9 +368,12 @@ pub(super) fn ensure_sent_context(context: &AttemptContext) -> Result<(), Provid
 
 pub(super) fn map_request_error(error: GrokRequestEncodeError) -> ProviderError {
     let kind = match error {
-        GrokRequestEncodeError::InvalidProtocolPayload
-        | GrokRequestEncodeError::InvalidRequestNormalization
-        | GrokRequestEncodeError::InvalidRequestField { .. } => ProviderErrorKind::InvalidRequest,
+        GrokRequestEncodeError::Chat(error) => {
+            return ProviderError::invalid_request(error.safe_message())
+                .with_request_details(error.code(), error.parameter())
+                .with_source(error);
+        }
+        GrokRequestEncodeError::InvalidProtocolPayload => ProviderErrorKind::InvalidRequest,
         GrokRequestEncodeError::UnsupportedPrewarm => ProviderErrorKind::Unsupported,
         GrokRequestEncodeError::Serialization => ProviderErrorKind::Protocol,
     };

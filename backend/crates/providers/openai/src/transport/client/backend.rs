@@ -759,7 +759,18 @@ impl CodexBackendClient {
         }
     }
 
-    /// 为 Responses WebSocket 请求启用连接池
+    /// 冻结本轮参数，共享原有连接与回收任务
+    pub(crate) fn with_websocket_settings(
+        mut self,
+        settings: gateway_core::settings::OpenAiWebSocketPoolSettings,
+    ) -> Self {
+        self.websocket_pool = self
+            .websocket_pool
+            .map(|pool| Arc::new(pool.with_settings(settings)));
+        self
+    }
+
+    /// 绑定 Responses WebSocket 请求使用的共享连接池
     pub fn with_websocket_pool(mut self, pool: Arc<CodexWebSocketPool>) -> Self {
         self.websocket_pool = Some(pool);
         self
@@ -984,7 +995,7 @@ pub(in crate::transport) fn retry_after_seconds(
     headers
         .get(RETRY_AFTER)
         .and_then(|value| value.to_str().ok())
-        .and_then(gateway_protocol::openai::parse_retry_after_seconds)
+        .and_then(gateway_protocol::http::parse_retry_after_seconds)
         .or_else(|| body.and_then(retry_after_seconds_from_body))
 }
 

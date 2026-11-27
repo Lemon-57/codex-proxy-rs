@@ -1,4 +1,4 @@
-//! Responses 内置搜索声明与强制工具选择，共用同一协议判定
+//! Responses 内置搜索声明与强制搜索事实
 
 use serde_json::{Map, Value};
 

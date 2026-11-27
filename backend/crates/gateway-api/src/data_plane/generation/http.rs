@@ -32,9 +32,7 @@ use gateway_core::engine::{
 use gateway_core::error::{GatewayError, GatewayErrorKind};
 use gateway_core::event::{ProviderEvent, ProviderResponseHeader};
 use gateway_core::lifecycle::{CancellationToken, ConnectionGuard};
-use gateway_protocol::openai::OPENAI_PROTOCOL;
 use gateway_protocol::openai::sse::response_failed_sse_event_with_id;
-use serde_json::Value;
 use tokio::time::Instant;
 
 use crate::data_plane::error::{
@@ -69,19 +67,12 @@ pub(crate) struct GenerationHttpRequest {
     pub middleware_body: Bytes,
 }
 
-/// 下游协议只投影出口字节 执行会话和计量仍归原 owner
-pub(crate) struct HttpResponseAdapter {
-    pub endpoint: &'static str,
-    pub wrap: Box<dyn FnOnce(MiddlewareResponse) -> MiddlewareResponse + Send>,
-    pub stream_error: fn(&Value) -> Bytes,
-}
-
 impl GenerationEndpoint {
     fn expected_http_body(self, stream: bool) -> ExpectedBody {
         if stream {
             // 原生 GenAI 客户端会将网关插入的 SSE 注释解析为无效帧
             ExpectedBody::Sse {
-                keep_alive: matches!(self, Self::Responses | Self::Messages),
+                keep_alive: matches!(self, Self::Chat | Self::Responses | Self::Messages),
             }
         } else {
             ExpectedBody::SingleJson
@@ -94,7 +85,6 @@ pub(crate) async fn execute_prepared_generation(
     prepared: PreparedRootExecution,
     request: GenerationHttpRequest,
     authorization: Option<Arc<dyn ResponseAuthorization>>,
-    adapter: Option<HttpResponseAdapter>,
 ) -> Response {
     let GenerationHttpRequest {
         peer_address,
@@ -128,13 +118,8 @@ pub(crate) async fn execute_prepared_generation(
     // 中间件正文已经由入口按上限解压；传输编码和旧长度不能与改写后的正文混用
     middleware_headers.remove(CONTENT_ENCODING);
     middleware_headers.remove(CONTENT_LENGTH);
-    let endpoint = adapter
-        .as_ref()
-        .map_or(protocol.path(), |adapter| adapter.endpoint);
-    let stream_error = adapter
-        .as_ref()
-        .map(|adapter| adapter.stream_error)
-        .or_else(|| protocol.stream_error_encoder());
+    let endpoint = protocol.path();
+    let stream_error = protocol.stream_error_encoder();
     let input = RequestInput {
         endpoint: endpoint.to_owned(),
         protocol: protocol.wire().to_owned(),
@@ -231,21 +216,20 @@ pub(crate) async fn execute_prepared_generation(
                 };
                 let response =
                     validated_middleware_response(response, validation, stream, protocol);
-                let response = match adapter {
-                    Some(adapter) => (adapter.wrap)(response),
-                    None => response,
-                };
                 into_http_response(response, expected, protocol.wire()).await
             }
             Err(error) => error_response(error),
         }
     };
     let response = if let Some(keepalive) = keepalive {
-        super::keepalive::response_with_encoder(
+        super::keepalive::response(
             response,
             keepalive,
             stream_error,
-            protocol == GenerationEndpoint::Responses,
+            matches!(
+                protocol,
+                GenerationEndpoint::Responses | GenerationEndpoint::Chat
+            ),
         )
         .await
     } else {
@@ -487,55 +471,6 @@ async fn streaming_execution_middleware_response(
     ))
 }
 
-/// 直接驱动测试 session 的非流式交付；生产入口通过同一 MiddlewareResponse 路径
-pub async fn collect_execution_response(session: Box<dyn ExecutionSession>) -> Response {
-    match buffered_execution_middleware_response(
-        session,
-        GenerationValidationFacts::new(GenerationEndpoint::Responses),
-        GenerationEndpoint::Responses,
-    )
-    .await
-    {
-        Ok(response) => {
-            into_http_response(response, ExpectedBody::SingleJson, OPENAI_PROTOCOL).await
-        }
-        Err(error) => error_response(error),
-    }
-}
-
-/// 直接驱动测试 session 的 SSE 交付；生产入口通过同一 MiddlewareResponse 路径
-pub async fn stream_execution_response(
-    session: Box<dyn ExecutionSession>,
-    connection_guard: Option<Box<dyn ConnectionGuard>>,
-) -> Response {
-    let (admitted, keepalive) = tokio::sync::oneshot::channel();
-    let _ = admitted.send(session.response_commit());
-    super::keepalive::response(
-        async move {
-            match streaming_execution_middleware_response(
-                session,
-                connection_guard,
-                GenerationValidationFacts::new(GenerationEndpoint::Responses),
-                GenerationEndpoint::Responses,
-            )
-            .await
-            {
-                Ok(response) => {
-                    into_http_response(
-                        response,
-                        GenerationEndpoint::Responses.expected_http_body(true),
-                        OPENAI_PROTOCOL,
-                    )
-                    .await
-                }
-                Err(error) => error_response(error),
-            }
-        },
-        keepalive,
-    )
-    .await
-}
-
 fn validated_middleware_response(
     response: MiddlewareResponse,
     facts: GenerationValidationFacts,
@@ -748,9 +683,9 @@ fn apply_provider_response_headers(
     response_headers: &[ProviderResponseHeader],
 ) -> Response {
     let connection_options =
-        crate::data_plane::responses::response_connection_options(response_headers);
+        crate::data_plane::headers::response_connection_options(response_headers);
     for header in response_headers {
-        if !crate::data_plane::responses::response_header_is_forwardable(
+        if !crate::data_plane::headers::response_header_is_forwardable(
             header.name(),
             &connection_options,
         ) {
@@ -772,7 +707,7 @@ fn response_headers(
     streaming: bool,
 ) -> Vec<MiddlewareHeader> {
     let connection_options =
-        crate::data_plane::responses::response_connection_options(provider_headers);
+        crate::data_plane::headers::response_connection_options(provider_headers);
     let mut headers = Vec::new();
     headers.push(MiddlewareHeader::new(
         CONTENT_TYPE.as_str(),
@@ -783,7 +718,7 @@ fn response_headers(
         }),
     ));
     for header in provider_headers {
-        if !crate::data_plane::responses::response_header_is_forwardable(
+        if !crate::data_plane::headers::response_header_is_forwardable(
             header.name(),
             &connection_options,
         ) || header.name().eq_ignore_ascii_case(CONTENT_TYPE.as_str())
@@ -1014,6 +949,25 @@ impl MiddlewareBody for StreamingExecutionBody {
                 .map_err(MiddlewareError::Engine)?;
             self.committed = true;
             self.batch_pending = false;
+            if self.protocol == GenerationEndpoint::Chat && self.awaiting_terminal_eof {
+                match self.verify_terminal_eof().await {
+                    Ok(()) => {
+                        self.pending.push_back(done_frame(self.protocol));
+                        self.output_finished = true;
+                    }
+                    Err(error) => {
+                        self.pending.clear();
+                        let error = match error {
+                            MiddlewareError::Engine(error) => gateway_error_from_engine(&error),
+                            _ => GatewayError::new(
+                                GatewayErrorKind::UpstreamUnavailable,
+                                "The Chat response could not be finalized.",
+                            ),
+                        };
+                        self.push_stream_error(error);
+                    }
+                }
+            }
             Ok(())
         })
     }

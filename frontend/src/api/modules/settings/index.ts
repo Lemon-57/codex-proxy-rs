@@ -44,7 +44,16 @@ export type OpenAiRequestCountry
   = | { mode: 'default' | 'passthrough' | 'follow_location' }
     | { mode: 'custom', country: string }
 
+export interface OpenAiWebSocketPoolSettings {
+  maxAgeMs: number
+  maxConnecting: number
+  fastPathBudgetMs: number
+  idleTimeoutMs: number
+  streamIdleTimeoutMs: number
+}
+
 export interface RuntimeSettings {
+  openaiWebsocketPool: OpenAiWebSocketPoolSettings
   configRevision: number
   smartScheduling: SmartSchedulingConfig
   smartSchedulingDefaults: SmartSchedulingConfig
@@ -53,10 +62,14 @@ export interface RuntimeSettings {
   providerRequestProfiles: ProviderRequestProfiles
 
   codexPrivacyPolicy: CodexPrivacyPolicy
-  openaiRequestCountry: OpenAiRequestCountry
+  openaiRequestSettings: {
+    requestCountry: OpenAiRequestCountry
+    oauthGuardianReviewModel: boolean
+    residency: string | null
+    accountRoutingOverride: string | null
+  }
   requestLocationEnabled: boolean
   requestLocation: RequestLocation
-  openaiOauthGuardianReviewModel: boolean
   modelMappings: Record<string, string>
   refreshMarginSeconds: number
   refreshConcurrency: number

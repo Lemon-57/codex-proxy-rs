@@ -128,11 +128,6 @@ impl DefaultObservabilityService {
             .await;
         self.enrich_dashboard_quotas(&mut observation.account_usage)
             .await;
-        for account in &mut observation.account_usage {
-            account.plan_type_display = self
-                .providers
-                .plan_type_display(&account.provider_kind, account.plan_type.as_deref());
-        }
         let today = dashboard_period_metrics(
             observation
                 .trend
@@ -385,11 +380,10 @@ impl ObservabilityService for DefaultObservabilityService {
                     key: item.key,
                     name: item.name,
                     account_authentication_kind: item.account_authentication_kind,
-                    account_plan_type_display: item.account_provider_kind.as_deref().and_then(
-                        |provider| {
-                            self.providers
-                                .plan_type_display(provider, item.account_plan_type.as_deref())
-                        },
+                    account_plan_type_display: self.historical_plan_display(
+                        item.account_plan_type_display,
+                        item.account_provider_kind.as_deref(),
+                        item.account_plan_type.as_deref(),
                     ),
                     account_plan_type: item.account_plan_type,
                     request_count: item.request_count,
@@ -427,17 +421,26 @@ impl ObservabilityService for DefaultObservabilityService {
             .await
             .map_err(|error| map_store_error(error, "operations errors"))?;
         for error in &mut page.items {
-            error.provider_account_plan_type_display =
-                error.provider_kind.as_deref().and_then(|provider| {
-                    self.providers
-                        .plan_type_display(provider, error.provider_account_plan_type.as_deref())
-                });
+            error.provider_account_plan_type_display = self.historical_plan_display(
+                error.provider_account_plan_type_display.take(),
+                error.provider_kind.as_deref(),
+                error.provider_account_plan_type.as_deref(),
+            );
         }
         Ok(page)
     }
 }
 
 impl DefaultObservabilityService {
+    fn historical_plan_display(
+        &self,
+        display: Option<String>,
+        provider: Option<&str>,
+        plan_type: Option<&str>,
+    ) -> Option<String> {
+        display.or_else(|| self.providers.plan_type_display(provider?, plan_type))
+    }
+
     async fn current_upstream_peers<'a>(
         &self,
         ids: impl Iterator<Item = &'a str>,
@@ -513,8 +516,12 @@ impl DefaultObservabilityService {
         });
         let quotas = futures::future::join_all(quota_reads).await;
         for (account, quota) in accounts.iter_mut().zip(quotas) {
+            account.plan_type_display = self.providers.resolve_account_plan(
+                &account.provider_kind,
+                &mut account.plan_type,
+                quota.as_ref(),
+            );
             if let Some(mut quota) = quota {
-                quota.fill_missing_plan_type(&mut account.plan_type);
                 quota.apply_limit_reached_display();
                 account.quota_used_percent = quota.representative_used_percent();
                 account.quota_window = quota.representative_window().cloned();
@@ -541,11 +548,11 @@ impl DefaultObservabilityService {
                 .provider_account_ref
                 .as_ref()
                 .and_then(|id| peers.get(id).copied());
-            record.provider_account_plan_type_display =
-                record.provider_kind.as_deref().and_then(|provider| {
-                    self.providers
-                        .plan_type_display(provider, record.provider_account_plan_type.as_deref())
-                });
+            record.provider_account_plan_type_display = self.historical_plan_display(
+                record.provider_account_plan_type_display.take(),
+                record.provider_kind.as_deref(),
+                record.provider_account_plan_type.as_deref(),
+            );
             let Some(UsageBilling::Total { source, total }) = record.billing.as_ref() else {
                 continue;
             };
