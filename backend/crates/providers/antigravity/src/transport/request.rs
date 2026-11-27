@@ -67,12 +67,140 @@ pub(super) fn request_body(
                     )
                     .map(Edit::Replace);
                 }
+                if name == "tools"
+                    && value.get().starts_with('[')
+                    && let Some(cleaned) = sanitize_recursive_tool_schemas(value)?
+                {
+                    return Ok(Edit::Replace(cleaned));
+                }
                 Ok(Edit::Keep)
             },
             Some(("systemInstruction", &instruction)),
         )
     };
     rewrite().map_err(|error| unsent(ProviderErrorKind::InvalidRequest).with_source(error))
+}
+
+/// 仅当 `tools[].functionDeclarations[]` 中存在 `$defs`/`definitions` 与 `$ref` 时，
+/// 展开有限层 `$ref` 并剪断循环引用，避免 Google Cloud Code 以
+/// `ref loop of required fields was found at $defs...` 返回 HTTP 400。
+/// 不含 `$ref`/`$defs` 的普通工具定义零改动原样透传。
+fn sanitize_recursive_tool_schemas(
+    raw_tools: &RawValue,
+) -> Result<Option<Box<RawValue>>, serde_json::Error> {
+    let text = raw_tools.get();
+    if !text.contains("$ref") && !text.contains("$defs") && !text.contains("\"definitions\"") {
+        return Ok(None);
+    }
+    let mut tools: serde_json::Value = serde_json::from_str(text)?;
+    let Some(entries) = tools.as_array_mut() else {
+        return Ok(None);
+    };
+    let mut changed = false;
+    for entry in entries {
+        let Some(obj) = entry.as_object_mut() else {
+            continue;
+        };
+        for key in ["functionDeclarations", "function_declarations"] {
+            let Some(decls) = obj.get_mut(key).and_then(serde_json::Value::as_array_mut) else {
+                continue;
+            };
+            for decl in decls {
+                let Some(decl_obj) = decl.as_object_mut() else {
+                    continue;
+                };
+                for schema_key in [
+                    "parametersJsonSchema",
+                    "parameters_json_schema",
+                    "parameters",
+                ] {
+                    if let Some(schema) = decl_obj.get_mut(schema_key) {
+                        changed |= flatten_recursive_json_schema(schema);
+                    }
+                }
+            }
+        }
+    }
+    if !changed {
+        return Ok(None);
+    }
+    serde_json::value::to_raw_value(&tools).map(Some)
+}
+
+fn flatten_recursive_json_schema(root: &mut serde_json::Value) -> bool {
+    let Some(obj) = root.as_object_mut() else {
+        return false;
+    };
+    let mut defs = serde_json::Map::new();
+    let mut has_defs = false;
+    for key in ["$defs", "definitions"] {
+        if let Some(serde_json::Value::Object(map)) = obj.remove(key) {
+            has_defs = true;
+            for (k, v) in map {
+                defs.insert(k, v);
+            }
+        }
+    }
+    let mut stack = Vec::new();
+    let resolved = resolve_schema_refs(root, &defs, &mut stack, 0);
+    has_defs || resolved
+}
+
+fn resolve_schema_refs(
+    node: &mut serde_json::Value,
+    defs: &serde_json::Map<String, serde_json::Value>,
+    stack: &mut Vec<String>,
+    depth: usize,
+) -> bool {
+    const MAX_REF_DEPTH: usize = 6;
+    let mut changed = false;
+    match node {
+        serde_json::Value::Object(map) => {
+            if let Some(ref_str) = map
+                .get("$ref")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned)
+            {
+                map.remove("$ref");
+                changed = true;
+                let def_name = ref_str.rsplit('/').next().unwrap_or(&ref_str);
+                let is_cycle = stack.iter().any(|active| active == def_name);
+                if is_cycle || depth >= MAX_REF_DEPTH {
+                    // 打断循环引用为宽松占位，避免触发上游 ref loop 400
+                    if !map.contains_key("type")
+                        && !map.contains_key("anyOf")
+                        && !map.contains_key("oneOf")
+                    {
+                        map.insert("type".to_owned(), serde_json::Value::String("object".to_owned()));
+                    }
+                    return true;
+                }
+                if let Some(serde_json::Value::Object(target)) = defs.get(def_name) {
+                    for (k, v) in target {
+                        if !map.contains_key(k) {
+                            map.insert(k.clone(), v.clone());
+                        }
+                    }
+                    stack.push(def_name.to_owned());
+                    changed |= resolve_schema_refs(node, defs, stack, depth + 1);
+                    stack.pop();
+                    return changed;
+                }
+            }
+            if let Some(obj) = node.as_object_mut() {
+                for (_, value) in obj.iter_mut() {
+                    changed |= resolve_schema_refs(value, defs, stack, depth);
+                }
+            }
+        }
+        serde_json::Value::Array(items) => {
+            for item in items.iter_mut() {
+                changed |= resolve_schema_refs(item, defs, stack, depth);
+            }
+        }
+        _ => {}
+    }
+    changed
 }
 
 fn prepend_system_prompt(

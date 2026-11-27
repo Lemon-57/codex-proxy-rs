@@ -209,3 +209,65 @@ async fn third_party_harness_openers_are_neutralized_while_preserving_rules() {
         assert!(parts[2]["text"].as_str().unwrap().contains(preserved_rule));
     }
 }
+
+#[tokio::test]
+async fn recursive_tool_schema_defs_and_refs_are_flattened_without_loops() {
+    let server = MockServer::start().await;
+    Mock::given(path("/v1internal:generateContent"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"response":{}})))
+        .mount(&server)
+        .await;
+    let selection = profile::Selection {
+        system_prompt: Some("Configured prompt".into()),
+        ..Default::default()
+    };
+    let client = CloudCodeClient::new(
+        &server.uri().parse().unwrap(),
+        None,
+        &selection.resolve("2.34.0"),
+    )
+    .unwrap();
+
+    let body = json!({
+        "tools": [{
+            "functionDeclarations": [{
+                "name": "mcp_recursive_tool",
+                "description": "Tool with recursive $defs schema",
+                "parametersJsonSchema": {
+                    "$defs": {
+                        "__schema0": {
+                            "anyOf": [
+                                { "type": "string" },
+                                { "type": "number" },
+                                { "type": "integer" },
+                                { "type": "boolean" },
+                                { "type": "array", "items": { "$ref": "#/$defs/__schema0" } },
+                                { "type": "object", "additionalProperties": { "$ref": "#/$defs/__schema0" } }
+                            ]
+                        }
+                    },
+                    "type": "object",
+                    "properties": {
+                        "payload": { "$ref": "#/$defs/__schema0" }
+                    },
+                    "required": ["payload"]
+                }
+            }]
+        }],
+        "contents": []
+    })
+    .to_string();
+
+    client
+        .generate("project", "model", "token", body.as_bytes(), false.into(), &[])
+        .await
+        .unwrap();
+    let requests = server.received_requests().await.unwrap();
+    let raw = std::str::from_utf8(&requests.last().unwrap().body).unwrap();
+    assert!(!raw.contains("\"$defs\""), "should strip $defs: {raw}");
+    assert!(!raw.contains("\"$ref\""), "should resolve/break $ref: {raw}");
+    let envelope: serde_json::Value = serde_json::from_str(raw).unwrap();
+    let schema = &envelope["request"]["tools"][0]["functionDeclarations"][0]["parametersJsonSchema"];
+    assert_eq!(schema["type"].as_str(), Some("object"));
+    assert!(schema["properties"]["payload"]["anyOf"].is_array());
+}
