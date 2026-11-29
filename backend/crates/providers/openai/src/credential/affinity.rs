@@ -190,6 +190,51 @@ pub(crate) fn derive_messages_session_affinity(
     )
 }
 
+pub(crate) fn derive_chat_session_affinity(
+    payload: &ProtocolPayload,
+    client_api_key_id: &ClientApiKeyId,
+) -> Option<CodexSessionAffinity> {
+    if payload.protocol() != gateway_protocol::chat_completions::CHAT_PROTOCOL {
+        return None;
+    }
+    let session_id = crate::request_identity::account_session_with_headers(
+        payload.body(),
+        payload.context(),
+        &[],
+    );
+    let follow_only = crate::request_identity::follows_session_with_headers(
+        payload.body(),
+        payload.context(),
+        &[],
+    );
+    root_session_affinity(session_id.as_deref(), client_api_key_id)
+        .map(|affinity| affinity.with_follow_only(follow_only))
+}
+
+pub(crate) fn derive_chat_cyber_policy_session_key(
+    payload: &ProtocolPayload,
+    client_api_key_id: &ClientApiKeyId,
+) -> Option<ProviderSessionAffinityKey> {
+    if payload.protocol() != gateway_protocol::chat_completions::CHAT_PROTOCOL {
+        return None;
+    }
+    let session_id = gateway_protocol::openai::codex_session_id(payload.body(), payload.context())
+        .or_else(|| {
+            payload
+                .body()
+                .get("prompt_cache_key")
+                .and_then(Value::as_str)
+                .and_then(|value| non_empty(Some(value)))
+                .map(str::to_owned)
+        })?;
+    let mut hasher = Sha256::new();
+    hasher.update(b"cyber-policy-session\0");
+    hasher.update(client_api_key_id.as_str().as_bytes());
+    hasher.update(b"\0");
+    hasher.update(session_id.as_bytes());
+    ProviderSessionAffinityKey::try_new(hex::encode(hasher.finalize())).ok()
+}
+
 /// 仅供选号使用。缓存键与输入正文均不作为会话、轮次或传输身份。
 pub(crate) fn derive_cache_preference(
     request: &CodexResponsesRequest,

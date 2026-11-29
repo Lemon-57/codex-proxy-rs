@@ -96,11 +96,11 @@ impl ReleaseCache {
         config: &SystemUpdateConfig,
         channel: Channel,
     ) -> SystemUpdateDetail {
-        if let Some(reason) = config.update_support_error() {
+        if let Some(reason) = config.check_support_error() {
             return base_update_detail(config, channel, Some(reason), None);
         }
         let Some(index) = self.index.cached(NORMAL).await else {
-            return base_update_detail(config, channel, None, None);
+            return base_update_detail(config, channel, config.update_support_error(), None);
         };
         let summary = index.and_then(|index| candidate(config, channel, &index));
         match summary {
@@ -120,15 +120,29 @@ impl ReleaseCache {
                     match checked {
                         Some(Ok(Some(_))) => {}
                         Some(Err(error)) => {
-                            return base_update_detail(config, channel, None, Some(&error));
+                            return base_update_detail(
+                                config,
+                                channel,
+                                config.update_support_error(),
+                                Some(&error),
+                            );
                         }
-                        _ => return base_update_detail(config, channel, None, None),
+                        _ => {
+                            return base_update_detail(
+                                config,
+                                channel,
+                                config.update_support_error(),
+                                None,
+                            );
+                        }
                     }
                 }
                 detail.cached = true;
                 detail
             }
-            Err(error) => base_update_detail(config, channel, None, Some(&error)),
+            Err(error) => {
+                base_update_detail(config, channel, config.update_support_error(), Some(&error))
+            }
         }
     }
 
@@ -139,7 +153,7 @@ impl ReleaseCache {
         check: Check,
         diagnostics: &Diagnostics,
     ) -> Result<SystemUpdateDetail, OperationError> {
-        if let Some(reason) = config.update_support_error() {
+        if let Some(reason) = config.check_support_error() {
             return Ok(base_update_detail(config, channel, Some(reason), None));
         }
         let age = if check == Check::Refresh {
@@ -230,7 +244,7 @@ fn candidate(
     let current = Version::parse(config.version.trim_start_matches('v'))
         .map_err(|_| conflict("当前版本号无效"))?;
     let target = published_version(index, &current, channel)?;
-    let mut detail = base_update_detail(config, channel, None, None);
+    let mut detail = base_update_detail(config, channel, config.update_support_error(), None);
     if update_target_allowed(&current, &target, channel) {
         detail.latest_version = target.to_string();
         detail.has_update = true;

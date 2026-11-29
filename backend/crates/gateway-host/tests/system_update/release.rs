@@ -48,9 +48,11 @@ async fn update_detail_should_reject_untrusted_github_api_base() {
 }
 
 #[tokio::test]
-async fn update_detail_should_withhold_updates_for_source_builds() {
+async fn update_detail_should_detect_updates_while_disabling_online_install_for_source_builds() {
     let server = MockServer::start().await;
     let fixture = Fixture::new();
+    mount_index(&server, fixture_index(TARGET_VERSION)).await;
+    fixture.mount_release_once(&server, TARGET_VERSION).await;
     let mut config = fixture.config(&format!("{}/repos", server.uri()));
     config.build_type = "source".to_owned();
     let service = ProcessSystemOperations::new(CancellationToken::new(), config);
@@ -59,20 +61,22 @@ async fn update_detail_should_withhold_updates_for_source_builds() {
         .update_detail(SystemUpdateCheck::Refresh, None)
         .await
         .expect("detail");
-    assert_eq!(detail.latest_version, "1.0.0");
+    assert_eq!(detail.latest_version, TARGET_VERSION);
     assert!(!detail.update_supported);
     assert!(detail.unsupported_reason.is_some());
-    assert!(!detail.has_update);
-    assert!(detail.notes.is_none());
-    assert!(detail.release_url.is_none());
-    assert!(!service.version().await.expect("version").has_update);
-    assert!(
-        server
-            .received_requests()
-            .await
-            .expect("requests")
-            .is_empty()
-    );
+    assert!(detail.has_update);
+    assert!(detail.notes.is_some());
+    assert!(detail.release_url.is_some());
+    assert!(service.version().await.expect("version").has_update);
+    let err = service
+        .perform_update(
+            Some(TARGET_VERSION.to_owned()),
+            None,
+            Arc::new(AllowingUpdatePreflight),
+        )
+        .await
+        .expect_err("source builds must still reject online install");
+    assert_eq!(err.kind(), SystemOperationErrorKind::Conflict);
 }
 
 #[tokio::test]

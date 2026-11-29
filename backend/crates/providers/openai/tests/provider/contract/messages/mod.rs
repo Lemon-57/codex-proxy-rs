@@ -391,21 +391,42 @@ async fn chat_service_tiers_follow_the_selected_responses_upstream() {
 
 #[tokio::test]
 async fn custom_messages_count_locally_without_billable_usage() {
-    for (target, source) in [
-        (ApiKeyProtocol::Messages, "anthropic"),
-        (ApiKeyProtocol::Messages, "token-count"),
+    let rules = gateway_core::settings::prompt_rewrite::CompiledPromptRewrite::new(
+        serde_json::from_value(
+            json!([{"name":"客户端规则","matchMode":"regex", "pattern":r"repeated\s+prefix", "replacement":""}]),
+        )
+        .unwrap(),
+    )
+    .unwrap()
+    .for_provider(&ProviderKind::new("openai").unwrap());
+    let mut baseline = None;
+    for (source, configured, system) in [
+        ("anthropic", None, "rule"),
+        ("anthropic", rules.clone(), "repeated prefixrule"),
+        ("token-count", rules, "repeated prefixrule"),
     ] {
         let server = MockServer::start().await;
         let store = Arc::new(MemoryAccountStore::default());
-        seed(&store, &server, target).await;
-        let body = Bytes::from_static(br#"{"messages":[{"role":"user","content":"hello world"}]}"#);
+        seed(&store, &server, ApiKeyProtocol::Messages).await;
+        let body = serde_json::to_vec(
+            &json!({"system":system,"messages":[{"role":"user","content":"hello world"}]}),
+        )
+        .unwrap()
+        .into();
         let operation = Operation::CountTokens(TokenCountRequest::from_raw_json(
             RawJsonPayload::new(source, body).unwrap(),
         ));
         let mut stream = provider(&store)
             .execute(
                 planned_request("openai", operation),
-                context("req_messages_count", CancellationToken::new()),
+                context_for_request(
+                    RequestAttemptContext::new(
+                        ModelRequestId::new("req_messages_count").unwrap(),
+                        ClientApiKeyId::new("key_openai_contract").unwrap(),
+                    )
+                    .with_prompt_rewrite_rules(configured),
+                    CancellationToken::new(),
+                ),
             )
             .await
             .unwrap();
@@ -422,7 +443,9 @@ async fn custom_messages_count_locally_without_billable_usage() {
                 count = body.get("input_tokens").and_then(Value::as_u64);
             }
         }
-        assert!(count.is_some_and(|count| count > 0));
+        let count = count.unwrap();
+        assert!(count > 0);
+        assert_eq!(count, *baseline.get_or_insert(count));
         assert!(server.received_requests().await.unwrap().is_empty());
     }
 }
@@ -897,4 +920,96 @@ async fn native_generation_and_counts_cannot_select_another_protocol_with_the_sa
         assert_eq!(error.send_state(), UpstreamSendState::NotSent);
         assert!(server.received_requests().await.unwrap().is_empty());
     }
+}
+
+#[tokio::test]
+async fn chat_completions_with_session_and_prompt_cache_key_reuses_bound_account_without_session_bound_error() {
+    let server = MockServer::start().await;
+    let store = Arc::new(MemoryAccountStore::default());
+    create_account(&store, "acct_provider_contract").await;
+    create_account(&store, "acct_provider_contract_b").await;
+    let provider_kind = ProviderKind::new("openai").expect("provider");
+    let upstream_model = UpstreamModelId::new("gpt-5.4").expect("upstream model");
+    let public_model = PublicModelId::new("gpt-5.4").expect("public model");
+    let account_scope = Arc::new(FrozenAccountScope::new(
+        Arc::new(RuntimeAccountDirectory::new(BTreeMap::from([
+            (
+                ProviderAccountId::new("acct_provider_contract").expect("account"),
+                RuntimeAccount::new(provider_kind.clone(), BTreeSet::new()),
+            ),
+            (
+                ProviderAccountId::new("acct_provider_contract_b").expect("account"),
+                RuntimeAccount::new(provider_kind.clone(), BTreeSet::new()),
+            ),
+        ]))),
+        ClientRoutingScope::all_accounts(),
+    ));
+    let catalog_model = ProviderModel::new(
+        provider_kind.clone(),
+        upstream_model,
+        ModelCapabilities::new(BTreeSet::from([OperationKind::Generate]), Some(32_000))
+            .with_upstream_feature_validation(),
+    );
+    let snapshot = RuntimeSnapshot::new(
+        ConfigRevision::new(1).expect("revision"),
+        gateway_core::settings::SettingsValues::new(2, "smart", Default::default(), None, None),
+        vec![provider_kind],
+        vec![catalog_model],
+        Vec::new(),
+    )
+    .expect("snapshot");
+    Mock::given(method("POST"))
+        .and(path("/codex/responses"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_raw(CAPTURE_COMPLETED_SSE, "text/event-stream"),
+        )
+        .expect(4)
+        .mount(&server)
+        .await;
+    let provider = provider_with_base_url(&store, server.uri());
+    for turn in 0..4 {
+        let body = json!({
+            "model": "gpt-5.4",
+            "stream": true,
+            "prompt_cache_key": "chat-cache-key-001",
+            "messages": [{"role": "user", "content": format!("hello turn {turn}")}]
+        });
+        let operation = Operation::Generate(GenerateRequest::from_protocol_payload(
+            ProtocolPayload::json_object("chat_completions", body.as_object().unwrap().clone())
+                .unwrap()
+                .with_context(Map::from_iter([
+                    ("use_websocket".to_owned(), json!(false)),
+                    ("session_id".to_owned(), json!("chat-session-001")),
+                ])),
+        ));
+        let plan = snapshot
+            .plan(
+                &public_model,
+                &operation,
+                Arc::clone(&account_scope),
+                &RoutingContext::default(),
+            )
+            .expect("routing plan");
+        let mut stream = Arc::clone(&provider)
+            .execute(
+                ProviderRequest::new(operation, plan.candidates()[0].clone()),
+                context(&format!("req_chat_affinity_{turn}"), CancellationToken::new()),
+            )
+            .await
+            .expect("chat completions turn with session_id/prompt_cache_key should not fail with SessionBound");
+        while let Some(event) = stream.next().await {
+            event.unwrap();
+        }
+    }
+    let requests = server.received_requests().await.unwrap();
+    assert_eq!(requests.len(), 4);
+    let first_auth = requests[0].headers["authorization"].to_str().unwrap().to_owned();
+    for req in &requests[1..] {
+        assert_eq!(
+            req.headers["authorization"].to_str().unwrap(),
+            first_auth,
+            "subsequent chat completions turns with the same session_id should stick to the bound account"
+        );
+    }
+    server.verify().await;
 }

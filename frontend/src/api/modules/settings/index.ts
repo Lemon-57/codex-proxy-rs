@@ -59,6 +59,28 @@ export interface OpenAiWebSocketPoolSettings {
   streamIdleTimeoutMs: number
 }
 
+export interface PromptRewriteRule {
+  name: string
+  providers: string[]
+  matchMode: 'prefix' | 'regex'
+  pattern: string
+  replacement: string
+}
+
+export interface PromptRewritePreviewResult {
+  matched: boolean
+  output: string
+}
+
+export function previewPromptRewrite(rule: PromptRewriteRule, text: string, options: RequestOptions = {}) {
+  return request<PromptRewritePreviewResult>({
+    url: '/api/admin/settings/prompt-rewrite/preview',
+    method: 'POST',
+    data: { rule, text },
+    ...options,
+  })
+}
+
 export interface RuntimeSettings {
   openaiWebsocketPool: OpenAiWebSocketPoolSettings
   configRevision: number
@@ -99,6 +121,7 @@ export interface RuntimeSettings {
   usageRetentionDays: number
   opsEventRetentionDays: number
   auditRetentionDays: number
+  promptRewriteRules: PromptRewriteRule[]
   accountErrorProtection: AccountErrorProtection
   accountWarmupEnabled: boolean
   accountWarmupCron: string

@@ -73,16 +73,57 @@ fn attach_body(error: ProviderError, body: &str, token: &str) -> ProviderError {
     error.with_raw_upstream_error(RawUpstreamError::new(text))
 }
 
+const MAX_QUOTA_RESET_COOLDOWN: Duration = Duration::from_secs(300);
+
 fn retry_info(body: &str) -> Option<Duration> {
     let document: serde_json::Value = serde_json::from_str(body).ok()?;
     let error = document
         .get("error")
         .or_else(|| document.pointer("/response/error"))?;
-    let detail = error.get("details")?.as_array()?.iter().find(|detail| {
-        detail.get("@type").and_then(serde_json::Value::as_str)
-            == Some("type.googleapis.com/google.rpc.RetryInfo")
-    })?;
-    let delay = detail.get("retryDelay")?.as_str()?.strip_suffix('s')?;
+    let details = error.get("details")?.as_array()?;
+    if let Some(delay) = details
+        .iter()
+        .find(|detail| {
+            detail.get("@type").and_then(serde_json::Value::as_str)
+                == Some("type.googleapis.com/google.rpc.RetryInfo")
+        })
+        .and_then(|detail| detail.get("retryDelay"))
+        .and_then(serde_json::Value::as_str)
+        .and_then(parse_google_seconds)
+    {
+        return Some(delay);
+    }
+    let metadata = details
+        .iter()
+        .find(|detail| {
+            detail.get("@type").and_then(serde_json::Value::as_str)
+                == Some("type.googleapis.com/google.rpc.ErrorInfo")
+        })
+        .and_then(|detail| detail.get("metadata"))?;
+    if let Some(delay) = metadata
+        .get("quotaResetDelay")
+        .and_then(serde_json::Value::as_str)
+        .and_then(parse_go_duration)
+    {
+        return Some(delay.min(MAX_QUOTA_RESET_COOLDOWN));
+    }
+    if let Some(ts) = metadata
+        .get("quotaResetTimeStamp")
+        .and_then(serde_json::Value::as_str)
+        .and_then(|raw| chrono::DateTime::parse_from_rfc3339(raw).ok())
+    {
+        let until: SystemTime = ts.into();
+        if let Ok(delay) = until.duration_since(SystemTime::now())
+            && !delay.is_zero()
+        {
+            return Some(delay.min(MAX_QUOTA_RESET_COOLDOWN));
+        }
+    }
+    None
+}
+
+fn parse_google_seconds(raw: &str) -> Option<Duration> {
+    let delay = raw.strip_suffix('s')?;
     let (seconds, fraction) = delay.split_once('.').unwrap_or((delay, ""));
     if seconds.is_empty()
         || !seconds.bytes().all(|byte| byte.is_ascii_digit())
@@ -100,6 +141,56 @@ fn retry_info(body: &str) -> Option<Duration> {
             .checked_mul(10_u32.pow(9 - u32::try_from(fraction.len()).ok()?))?
     };
     Some(Duration::new(seconds.parse().ok()?, nanos))
+}
+
+fn parse_go_duration(raw: &str) -> Option<Duration> {
+    let mut rest = raw.trim();
+    if rest.is_empty() || rest.starts_with('-') {
+        return None;
+    }
+    let mut total_nanos: u128 = 0;
+    while !rest.is_empty() {
+        let num_end = rest
+            .find(|c: char| !c.is_ascii_digit() && c != '.')
+            .unwrap_or(rest.len());
+        if num_end == 0 {
+            return None;
+        }
+        let (num_str, after_num) = rest.split_at(num_end);
+        let unit_end = after_num
+            .find(|c: char| c.is_ascii_digit() || c == '.')
+            .unwrap_or(after_num.len());
+        let (unit, next) = after_num.split_at(unit_end);
+        let factor_nanos: u128 = match unit {
+            "h" => 3_600_000_000_000,
+            "m" => 60_000_000_000,
+            "s" => 1_000_000_000,
+            "ms" => 1_000_000,
+            "us" | "µs" => 1_000,
+            "ns" => 1,
+            _ => return None,
+        };
+        let (int_part, frac_part) = num_str.split_once('.').unwrap_or((num_str, ""));
+        if int_part.is_empty() && frac_part.is_empty() {
+            return None;
+        }
+        let whole: u128 = if int_part.is_empty() {
+            0
+        } else {
+            int_part.parse().ok()?
+        };
+        total_nanos = total_nanos.checked_add(whole.checked_mul(factor_nanos)?)?;
+        if !frac_part.is_empty() {
+            let frac_val: u128 = frac_part.parse().ok()?;
+            let denom = 10_u128.checked_pow(u32::try_from(frac_part.len()).ok()?)?;
+            total_nanos = total_nanos.checked_add(frac_val.checked_mul(factor_nanos)? / denom)?;
+        }
+        rest = next;
+    }
+    let secs = u64::try_from(total_nanos / 1_000_000_000).ok()?;
+    let nanos = u32::try_from(total_nanos % 1_000_000_000).ok()?;
+    let duration = Duration::new(secs, nanos);
+    (!duration.is_zero()).then_some(duration)
 }
 
 fn retry_after(value: &str) -> Option<Duration> {

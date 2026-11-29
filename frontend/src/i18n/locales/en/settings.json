@@ -1,9 +1,39 @@
 {
   "settings": {
+    "promptRewrite": {
+      "addRule": "Add rule",
+      "editRule": "Edit rule",
+      "editNamedRule": "Edit rule {name}",
+      "deleteRule": "Delete rule {name}",
+      "ruleName": "Rule name",
+      "namePlaceholder": "e.g. DSH prompt adaptation",
+      "nameRequired": "Enter a rule name",
+      "title": "Prompt rewriting",
+      "description": "The first rule that matches the start of the system instructions wins",
+      "empty": "No rewrite rules",
+      "providers": "Upstream platforms",
+      "matchPrefix": "Match prefix",
+      "replacement": "Replacement text",
+      "required": "Enter a pattern",
+      "matchMode": "Match mode",
+      "prefixMode": "Text prefix",
+      "regexMode": "Regular expression",
+      "regexPattern": "Pattern",
+      "regexHelp": "Case-sensitive at the start of the text, (?i) ignores case and (?s) lets the dot match line breaks",
+      "sample": "Test text",
+      "test": "Test match",
+      "matched": "Matched",
+      "unmatched": "No match, text unchanged",
+      "result": "Replacement result",
+      "matchHelp": "Match mode help",
+      "prefixHelp": "Matches text exactly, including case, spaces and line breaks and inserts the replacement literally",
+      "replacementHelp": "An empty replacement removes the match",
+      "captureHelp": "Use $1 for the first capture group and $$ for a literal dollar sign",
+      "regexLimits": "Look-around and backreferences are unsupported",
+      "testHelp": "The preview tests this rule only",
+      "testRule": "Test rule"
+    },
     "clientProfile": {
-      "systemPrompt": "System prompt",
-      "systemPromptHint": "Prepended to client system instructions · Default from {source}",
-      "restoreSystemPrompt": "Restore default",
       "userAgent": "User agent",
       "clientIdentitySource": "Client identity source",
       "globalConfiguration": "Global configuration",
@@ -407,7 +437,6 @@
       "quotaResetPrioritySettings": "Quota scheduling settings"
     },
     "access": {
-      "accessRestrictions": "Access restrictions",
       "deleteAdminApiKey": "Delete Admin API key",
       "deleteKeyDescription": "External systems will lose admin API access through this key",
       "areYouSureYouWantToDelete": "Are you sure you want to delete the current administrator API key? This operation will take effect immediately"

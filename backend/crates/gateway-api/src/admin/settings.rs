@@ -64,6 +64,7 @@ pub struct RuntimeSettingsFields {
     pub usage_retention_days: u64,
     pub ops_event_retention_days: u64,
     pub audit_retention_days: u64,
+    pub prompt_rewrite_rules: Vec<gateway_core::settings::prompt_rewrite::PromptRewriteRule>,
     pub account_error_protection: gateway_core::account::AccountErrorProtection,
     pub account_warmup_enabled: bool,
     pub account_warmup_cron: String,
@@ -287,6 +288,10 @@ where
             post(preview_privacy::<S>),
         )
         .route("/api/admin/settings/update", post(update_settings::<S>))
+        .route(
+            "/api/admin/settings/prompt-rewrite/preview",
+            post(preview_prompt_rewrite::<S>),
+        )
         .route(
             "/api/admin/settings/client-downloads/codex-desktop/windows",
             get(codex_desktop_windows_downloads::<S>),
@@ -752,6 +757,7 @@ impl RuntimeSettingsFields {
                 .map_err(|_| WireValidationError::new("settingsOpsRetentionOverflow"))?,
             audit_retention_days: u32::try_from(self.audit_retention_days)
                 .map_err(|_| WireValidationError::new("settingsAuditRetentionOverflow"))?,
+            prompt_rewrite_rules: self.prompt_rewrite_rules,
             account_error_protection: self.account_error_protection,
             account_warmup_enabled: self.account_warmup_enabled,
             account_warmup_cron: self.account_warmup_cron,
@@ -797,6 +803,7 @@ impl From<gateway_admin::model::settings::RuntimeSettingsValues> for RuntimeSett
             usage_retention_days: u64::from(settings.usage_retention_days),
             ops_event_retention_days: u64::from(settings.ops_event_retention_days),
             audit_retention_days: u64::from(settings.audit_retention_days),
+            prompt_rewrite_rules: settings.prompt_rewrite_rules,
             account_error_protection: settings.account_error_protection,
             account_warmup_enabled: settings.account_warmup_enabled,
             account_warmup_cron: settings.account_warmup_cron,
@@ -812,6 +819,7 @@ impl From<gateway_admin::model::settings::RuntimeSettingsValues> for RuntimeSett
 
 fn settings_validation_error(field: &'static str) -> WireValidationError {
     WireValidationError::new(match field {
+        "prompt_rewrite_rules" => "promptRewriteRules",
         "account_error_protection" => "accountErrorProtection",
         "account_warmup_enabled" => "accountWarmupEnabled",
         "account_warmup_model" => "accountWarmupModel",
@@ -864,6 +872,28 @@ where
         .admin_services()
         .settings()
         .preview_privacy_policy(request)
+        .await
+        .map_err(map_service_error)?;
+    Ok(AdminResponse::new(
+        StatusCode::OK,
+        AdminEnvelope::ok(result),
+    ))
+}
+
+async fn preview_prompt_rewrite<S>(
+    State(state): State<S>,
+    _auth: AdminAuth,
+    AdminJson(request): AdminJson<
+        gateway_core::settings::prompt_rewrite::PromptRewritePreviewRequest,
+    >,
+) -> Result<impl IntoResponse, AdminError>
+where
+    S: SessionState + Send + Sync,
+{
+    let result = state
+        .admin_services()
+        .settings()
+        .preview_prompt_rewrite(request)
         .await
         .map_err(map_service_error)?;
     Ok(AdminResponse::new(

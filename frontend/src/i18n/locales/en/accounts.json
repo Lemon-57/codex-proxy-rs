@@ -190,7 +190,7 @@
       "title": "Edit account",
       "transportLabel": "Upstream transport",
       "loadError": "Could not load upstream settings",
-      "notesHelp": "Up to 500 characters, leave blank to clear notes",
+      "notesHelp": "Up to 2000 characters, leave blank to clear notes",
       "oauthUnavailable": "This account has no OAuth upstream settings",
       "apiKeyUnavailable": "This account has no upstream API key settings",
       "saved": "Account updated"
@@ -240,9 +240,9 @@
       "cleanupRemove": "Remove",
       "cleanupSelected": "Remove ({count})"
     },
-    "notes": {
-      "viewAccountNotes": "View account notes",
-      "title": "Account notes"
+    "identity": {
+      "notes": "Account notes",
+      "email": "Account email"
     },
     "overview": {
       "totalAccounts": "Total accounts",
@@ -353,8 +353,8 @@
       "batchImport": "Batch",
       "selectAccountPlatform": "Select account platform",
       "accountPlatform": "Account platform",
-      "maximumWordsOptional": "Maximum 500 words, optional",
-      "namePlaceholder": "Optional, applies only when importing one account",
+      "notesPlaceholder": "Up to 500 characters",
+      "namePlaceholder": "Leave blank to keep the original name. Applies to single-account imports.",
       "copyAccount": "Copy account",
       "accountCopied": "Account copied",
       "howToAddAccount": "How to add an account",
@@ -678,7 +678,6 @@
       "startsOnNextUse": "Starts on next use",
       "link": "CPR Link",
       "observedAt": "Updated {time}",
-      "stale": "Data expired",
       "unauthorized": "Upstream access denied",
       "sharingDisabled": "Upstream sharing is disabled",
       "unsupported": "Upstream does not support CPR Link",

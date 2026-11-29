@@ -68,7 +68,7 @@ impl ReplaceAccountRtRequest {
 
 fn validate_account_notes(notes: Option<&str>) -> Result<(), WireValidationError> {
     if notes.is_some_and(|notes| {
-        notes.chars().count() > 500
+        notes.chars().count() > 2000
             || notes
                 .chars()
                 .any(|ch| ch.is_control() && !matches!(ch, '\n' | '\r' | '\t'))

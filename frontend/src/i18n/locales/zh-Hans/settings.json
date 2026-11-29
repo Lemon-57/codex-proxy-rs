@@ -1,9 +1,39 @@
 {
   "settings": {
+    "promptRewrite": {
+      "addRule": "添加规则",
+      "editRule": "编辑规则",
+      "editNamedRule": "编辑规则 {name}",
+      "deleteRule": "删除规则 {name}",
+      "ruleName": "规则名称",
+      "namePlaceholder": "例如 DSH 提示词适配",
+      "nameRequired": "请输入规则名称",
+      "title": "提示词改写",
+      "description": "按顺序匹配系统指令开头，首条命中即停止",
+      "empty": "暂无改写规则",
+      "providers": "适用上游",
+      "matchPrefix": "匹配前缀",
+      "replacement": "替换文本",
+      "required": "请输入匹配内容",
+      "matchMode": "匹配方式",
+      "prefixMode": "文本前缀",
+      "regexMode": "正则表达式",
+      "regexPattern": "匹配表达式",
+      "regexHelp": "从开头匹配，(?i) 忽略大小写，(?s) 允许点号匹配换行",
+      "sample": "测试文本",
+      "test": "测试匹配",
+      "matched": "已匹配",
+      "unmatched": "未匹配，保留原文",
+      "result": "替换结果",
+      "matchHelp": "匹配方式说明",
+      "prefixHelp": "逐字匹配开头，区分大小写、空格和换行，替换文本按字面插入",
+      "replacementHelp": "替换文本留空即删除匹配内容",
+      "captureHelp": "替换文本用 $1 引用第一个捕获组，用 $$ 插入美元符",
+      "regexLimits": "不支持前后查找和反向引用",
+      "testHelp": "预览只测试当前规则",
+      "testRule": "测试规则"
+    },
     "clientProfile": {
-      "systemPrompt": "系统提示词",
-      "systemPromptHint": "前置系统提示，保留客户端指令，默认来自 {source}",
-      "restoreSystemPrompt": "恢复默认",
       "userAgent": "用户代理",
       "clientIdentitySource": "客户端身份来源",
       "globalConfiguration": "全局配置",
@@ -407,7 +437,6 @@
       "quotaResetPrioritySettings": "额度调度设置"
     },
     "access": {
-      "accessRestrictions": "访问限制",
       "deleteAdminApiKey": "删除管理员 API密钥",
       "deleteKeyDescription": "删除后外部系统将无法继续使用该 API密钥调用管理接口",
       "areYouSureYouWantToDelete": "确定要删除当前管理员 API密钥吗？此操作会立即生效"

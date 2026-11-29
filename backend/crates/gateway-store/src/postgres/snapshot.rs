@@ -150,6 +150,7 @@ impl SnapshotStorePort for PgRuntimeSnapshotRepository {
                     )
                     .with_name_snapshot(key.name_snapshot)
                     .with_request_profiles(key.request_profiles)
+                    .with_validity(key.validity)
                     .with_peer_sharing(key.peer_sharing)
                 })
                 .collect();
@@ -222,6 +223,8 @@ struct SnapshotSettingsRow {
     pricing_overrides_json: sqlx::types::Json<gateway_core::metering::PricingOverrides>,
     config_revision: i64,
     account_error_protection_revision: i64,
+    prompt_rewrite_rules_json:
+        sqlx::types::Json<Vec<gateway_core::settings::prompt_rewrite::PromptRewriteRule>>,
     account_error_protection_json: sqlx::types::Json<gateway_core::account::AccountErrorProtection>,
     max_concurrent_per_account: i64,
     default_concurrency_rules_json:
@@ -258,7 +261,7 @@ async fn load_settings(
     transaction: &mut Transaction<'_, Postgres>,
 ) -> StoreResult<(Revision, SettingsValues)> {
     let row = sqlx::query_as::<_, SnapshotSettingsRow>(
-        "select config_revision, account_error_protection_revision, account_error_protection_json, max_concurrent_per_account, default_concurrency_rules_json, rotation_strategy, smart_scheduling_json, quota_reset_window_weights_json, model_mappings_json, min_codex_desktop_version, min_codex_cli_version, max_waiting_per_key, max_waiting_per_account, concurrency_wait_timeout_seconds AS key_queue_timeout_seconds, account_queue_timeout_seconds, switch_account_on_queue_failure, max_retry_after_seconds, openai_guardian_reserved_concurrency, openai_request_settings_json, openai_websocket_pool_json, account_affinity, max_account_rotations, session_affinity_ttl_hours, request_location_json, request_location_enabled, codex_privacy_policy_json, responses_max_decompressed_body_bytes, provider_request_profiles_json, pricing_overrides_json, pricing_synced_json from runtime_settings where id = 1",
+        "select config_revision, prompt_rewrite_rules_json, account_error_protection_revision, account_error_protection_json, max_concurrent_per_account, default_concurrency_rules_json, rotation_strategy, smart_scheduling_json, quota_reset_window_weights_json, model_mappings_json, min_codex_desktop_version, min_codex_cli_version, max_waiting_per_key, max_waiting_per_account, concurrency_wait_timeout_seconds AS key_queue_timeout_seconds, account_queue_timeout_seconds, switch_account_on_queue_failure, max_retry_after_seconds, openai_guardian_reserved_concurrency, openai_request_settings_json, openai_websocket_pool_json, account_affinity, max_account_rotations, session_affinity_ttl_hours, request_location_json, request_location_enabled, codex_privacy_policy_json, responses_max_decompressed_body_bytes, provider_request_profiles_json, pricing_overrides_json, pricing_synced_json from runtime_settings where id = 1",
     )
     .fetch_optional(&mut **transaction)
     .await
@@ -313,6 +316,7 @@ async fn load_settings(
         })
         .with_request_location(row.request_location_json.0, row.request_location_enabled)
         .with_codex_privacy_policy(row.codex_privacy_policy_json.0)
+        .with_prompt_rewrite_rules(row.prompt_rewrite_rules_json.0)
         .with_account_error_protection(row.account_error_protection_json.0)
         .with_account_error_protection_revision(to_u64(row.account_error_protection_revision)?)
         .with_concurrency_queues(
@@ -339,12 +343,14 @@ async fn load_client_keys(
             sqlx::types::Json<BTreeMap<String, serde_json::Map<String, serde_json::Value>>>,
             String,
             sqlx::types::Json<gateway_core::policy::ClientPeerSharing>,
+            Option<chrono::DateTime<chrono::Utc>>,
+            Option<chrono::DateTime<chrono::Utc>>,
         ),
     >(
         "select k.id, k.key,
                 coalesce(array_agg(kg.account_group_id order by kg.account_group_id)
                   filter (where kg.account_group_id is not null), '{}') as group_ids,
-                k.max_concurrency, k.requests_per_minute, k.provider_request_profiles_json, k.name, k.peer_sharing_json
+                k.max_concurrency, k.requests_per_minute, k.provider_request_profiles_json, k.name, k.peer_sharing_json, k.starts_at, k.expires_at
          from client_api_keys k
          left join client_api_key_groups kg on kg.client_api_key_id = k.id
          where k.enabled
@@ -360,6 +366,10 @@ async fn load_client_keys(
             key.request_profiles = decode_request_profiles(row.5.0)?;
             key.name_snapshot = Some(row.6);
             key.peer_sharing = row.7.0;
+            key.validity = gateway_core::policy::ClientKeyValidity {
+                starts_at: row.8,
+                expires_at: row.9,
+            };
             Ok(key)
         })
         .collect()

@@ -52,7 +52,8 @@ const creditsOpen = shallowRef(false)
 const profileOpen = shallowRef(false)
 const forecastOpen = shallowRef(false)
 const hasPlanBadge = computed(() => Boolean(props.account.planType) || props.account.authenticationKind === 'api_key')
-const hasForecast = computed(() => props.account.authenticationKind !== 'api_key')
+// Antigravity 的额度按模型组返回，不能用于整号周/月预测。
+const hasForecast = computed(() => props.account.provider !== 'antigravity' && props.account.authenticationKind !== 'api_key')
 const hasPersonalInfo = computed(() => props.account.capabilities.profile || props.account.capabilities.subscription)
 const needsPeerDiscovery = computed(() => props.account.upstream?.discovered === false)
 const canRefresh = computed(() => props.account.capabilities.quotaRefresh || props.account.upstream != null)
@@ -68,8 +69,8 @@ const lastRefreshed = computed(() => {
       })
     : undefined
 })
-const refreshTitle = computed(() => props.account.upstream?.stale && props.account.upstream.observedAt
-  ? `${props.account.upstream.observedAtDisplay} · ${t('accounts.upstream.stale')}`
+const refreshTitle = computed(() => props.account.upstream?.observedAt
+  ? props.account.upstream.observedAtDisplay
   : lastRefreshed.value)
 watch(hasPersonalInfo, (available) => {
   if (!available)

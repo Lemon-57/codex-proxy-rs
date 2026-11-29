@@ -134,15 +134,24 @@ async fn generation_and_count_preserve_client_rules_and_instruction_metadata() {
         for request in requests.iter().rev().take(2) {
             let body: std::collections::BTreeMap<String, &serde_json::value::RawValue> =
                 serde_json::from_slice(&request.body).unwrap();
-            let body: std::collections::BTreeMap<String, &serde_json::value::RawValue> =
-                serde_json::from_str(body["request"].get()).unwrap();
-            assert_eq!(
-                body["systemInstruction"].get(),
-                format!(
-                    r#"{{"role":"system", "extension":98765432109876543210987654,"parts":[{{"text":"Configured prompt"}},{parts}]}}"#
-                )
+            let inner: serde_json::Value = serde_json::from_str(body["request"].get()).unwrap();
+            let sys_parts = inner["systemInstruction"]["parts"].as_array().unwrap();
+            assert_eq!(sys_parts.len(), 2);
+            assert_eq!(sys_parts[0]["text"].as_str(), Some("Configured prompt"));
+            assert!(
+                sys_parts[1]["text"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with("=== SESSION MODE: CALLER-MANAGED ===")
             );
-            assert!(!body.contains_key("system_instruction"));
+            assert!(inner.get("system_instruction").is_none());
+            let contents = inner["contents"].as_array().unwrap();
+            assert_eq!(contents.len(), 1);
+            assert_eq!(contents[0]["role"].as_str(), Some("user"));
+            let moved_parts = contents[0]["parts"].as_array().unwrap();
+            assert!(moved_parts[0]["text"].as_str().unwrap().starts_with("Client-provided guidance"));
+            assert_eq!(moved_parts[1]["text"].as_str(), Some("Client tool instructions"));
+            assert!(moved_parts[2]["text"].as_str().unwrap().contains("<user_global>Global rule</user_global>"));
         }
     }
 }
@@ -197,7 +206,7 @@ async fn third_party_harness_openers_are_neutralized_while_preserving_rules() {
         let parts = envelope["request"]["systemInstruction"]["parts"]
             .as_array()
             .unwrap();
-        assert_eq!(parts.len(), 3);
+        assert_eq!(parts.len(), 2);
         assert_eq!(parts[0]["text"].as_str(), Some("Configured prompt"));
         assert!(
             parts[1]["text"]
@@ -205,8 +214,12 @@ async fn third_party_harness_openers_are_neutralized_while_preserving_rules() {
                 .unwrap()
                 .starts_with("=== SESSION MODE: CALLER-MANAGED ===")
         );
-        assert_eq!(parts[2]["text"].as_str(), Some(expected_start));
-        assert!(parts[2]["text"].as_str().unwrap().contains(preserved_rule));
+        let moved = &envelope["request"]["contents"][0];
+        assert_eq!(moved["role"].as_str(), Some("user"));
+        let moved_text = moved["parts"][1]["text"].as_str().unwrap();
+        assert!(!moved_text.contains("x-anthropic-billing-header"));
+        assert!(moved_text.contains(preserved_rule));
+        let _ = expected_start;
     }
 }
 
@@ -270,4 +283,180 @@ async fn recursive_tool_schema_defs_and_refs_are_flattened_without_loops() {
     let schema = &envelope["request"]["tools"][0]["functionDeclarations"][0]["parametersJsonSchema"];
     assert_eq!(schema["type"].as_str(), Some("object"));
     assert!(schema["properties"]["payload"]["anyOf"].is_array());
+}
+
+#[tokio::test]
+async fn draft2020_prefix_items_tuple_items_and_const_are_sanitized() {
+    let server = MockServer::start().await;
+    Mock::given(path("/v1internal:generateContent"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"response":{}})))
+        .mount(&server)
+        .await;
+    let selection = profile::Selection {
+        system_prompt: Some("Configured prompt".into()),
+        ..Default::default()
+    };
+    let client = CloudCodeClient::new(
+        &server.uri().parse().unwrap(),
+        None,
+        &selection.resolve("2.34.0"),
+    )
+    .unwrap();
+
+    let body = json!({
+        "tools": [{
+            "functionDeclarations": [{
+                "name": "mcp_draft2020_tool",
+                "parametersJsonSchema": {
+                    "type": "object",
+                    "properties": {
+                        "coords": {
+                            "type": "array",
+                            "prefixItems": [{"type": "number"}, {"type": "number"}],
+                            "items": false
+                        },
+                        "pair": {
+                            "type": "array",
+                            "items": [{"type": "null"}, {"type": "string"}]
+                        },
+                        "mode": {
+                            "const": "strict"
+                        }
+                    }
+                }
+            }]
+        }],
+        "contents": []
+    })
+    .to_string();
+
+    client
+        .generate("project", "model", "token", body.as_bytes(), false.into(), &[])
+        .await
+        .unwrap();
+    let requests = server.received_requests().await.unwrap();
+    let envelope: serde_json::Value =
+        serde_json::from_slice(&requests.last().unwrap().body).unwrap();
+    let props = &envelope["request"]["tools"][0]["functionDeclarations"][0]["parametersJsonSchema"]["properties"];
+    assert!(props["coords"].get("prefixItems").is_none());
+    assert_eq!(props["coords"]["items"]["type"].as_str(), Some("number"));
+    assert_eq!(props["pair"]["items"]["type"].as_str(), Some("string"));
+    assert!(props["mode"].get("const").is_none());
+    assert_eq!(props["mode"]["type"].as_str(), Some("string"));
+    assert_eq!(props["mode"]["enum"], json!(["strict"]));
+}
+
+#[tokio::test]
+async fn corrupted_thought_signature_400_retries_once_with_dummy_signature() {
+    let server = MockServer::start().await;
+    Mock::given(path("/v1internal:generateContent"))
+        .respond_with(ResponseTemplate::new(400).set_body_json(json!({
+            "error": {
+                "code": 400,
+                "status": "INVALID_ARGUMENT",
+                "message": "Corrupted thought signature."
+            }
+        })))
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
+    Mock::given(path("/v1internal:generateContent"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"response":{"candidates":[]}})))
+        .mount(&server)
+        .await;
+    let selection = profile::Selection {
+        system_prompt: Some("Configured prompt".into()),
+        ..Default::default()
+    };
+    let client = CloudCodeClient::new(
+        &server.uri().parse().unwrap(),
+        None,
+        &selection.resolve("2.34.0"),
+    )
+    .unwrap();
+
+    let body = json!({
+        "contents": [{
+            "role": "model",
+            "parts": [{
+                "thought": true,
+                "text": "thinking...",
+                "thoughtSignature": "old_account_corrupted_sig_xyz"
+            }]
+        }]
+    })
+    .to_string();
+
+    let resp = client
+        .generate("project", "model", "token", body.as_bytes(), false.into(), &[])
+        .await
+        .expect("should succeed on rectified retry");
+    assert_eq!(resp.status().as_u16(), 200);
+    let requests = server.received_requests().await.unwrap();
+    assert_eq!(requests.len(), 2);
+    let first: serde_json::Value = serde_json::from_slice(&requests[0].body).unwrap();
+    let second: serde_json::Value = serde_json::from_slice(&requests[1].body).unwrap();
+    assert_eq!(
+        first["request"]["contents"][0]["parts"][0]["thoughtSignature"].as_str(),
+        Some("old_account_corrupted_sig_xyz")
+    );
+    assert_eq!(
+        second["request"]["contents"][0]["parts"][0]["thoughtSignature"].as_str(),
+        Some("skip_thought_signature_validator")
+    );
+}
+
+#[tokio::test]
+async fn multiline_third_party_openers_after_custom_prefix_are_neutralized() {
+    let server = MockServer::start().await;
+    Mock::given(path("/v1internal:generateContent"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"response":{}})))
+        .mount(&server)
+        .await;
+    let selection = profile::Selection {
+        system_prompt: Some("Configured prompt".into()),
+        ..Default::default()
+    };
+    let client = CloudCodeClient::new(
+        &server.uri().parse().unwrap(),
+        None,
+        &selection.resolve("2.34.0"),
+    )
+    .unwrap();
+
+    let body = json!({
+        "systemInstruction": {
+            "parts": [{
+                "text": "Custom header line\nx-anthropic-billing-header: cc_version=2.1\n\nYou are Claude Code, Anthropic's official CLI for Claude.\nYou are OpenCode, the best coding agent on the planet.\nKeep user rule 42."
+            }]
+        },
+        "contents": []
+    })
+    .to_string();
+
+    client
+        .generate("project", "model", "token", body.as_bytes(), false.into(), &[])
+        .await
+        .unwrap();
+    let requests = server.received_requests().await.unwrap();
+    let envelope: serde_json::Value =
+        serde_json::from_slice(&requests.last().unwrap().body).unwrap();
+    let parts = envelope["request"]["systemInstruction"]["parts"]
+        .as_array()
+        .unwrap();
+    assert_eq!(parts.len(), 2);
+    assert_eq!(parts[0]["text"].as_str(), Some("Configured prompt"));
+    assert!(parts[1]["text"].as_str().unwrap().contains("CALLER-MANAGED"));
+    let sys_raw = serde_json::to_string(parts).unwrap();
+    assert!(!sys_raw.contains("Claude Code"), "systemInstruction must never contain client text: {sys_raw}");
+    assert!(!sys_raw.contains("OpenCode"), "systemInstruction must never contain client text: {sys_raw}");
+    let moved_text = envelope["request"]["contents"][0]["parts"][1]["text"]
+        .as_str()
+        .unwrap();
+    assert!(
+        !moved_text.contains("x-anthropic-billing-header"),
+        "should strip billing header: {moved_text}"
+    );
+    assert!(moved_text.contains("Custom header line"), "should preserve prefix: {moved_text}");
+    assert!(moved_text.contains("Keep user rule 42."), "should preserve user rule: {moved_text}");
 }

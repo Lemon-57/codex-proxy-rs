@@ -437,7 +437,7 @@ const {
       :error="importTaskError"
       @select="importTasks.select"
       @stop="importTasks.stop"
-      @after-leave="importTasks.refresh(true)"
+      @closed="importTasks.refresh(true)"
       @view-accounts="showImportTasks = false; reloadAccountsAndSuppliers()"
     />
 
@@ -453,7 +453,7 @@ const {
       :saving="creatingAccount"
       @create="handleCreate"
       @generate-oauth="handleAuthorizeOAuth"
-      @after-leave="clearCreate"
+      @closed="clearCreate"
     />
 
     <AccountEditModal

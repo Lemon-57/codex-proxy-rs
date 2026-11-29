@@ -150,7 +150,9 @@ impl AntigravityProvider {
             });
         }
         if candidates.is_empty() && model_exhausted {
-            return Err(unsent(Kind::QuotaExhausted));
+            return Err(unsent(Kind::AccountPoolQuotaExhausted).with_diagnostic(
+                gateway_core::error::ProviderDiagnostic::new("网关可选账号对此模型的额度均已用完"),
+            ));
         }
         let selection = AccountSelectionContext {
             policy: ctx.account_selection_policy(),
@@ -183,8 +185,7 @@ impl AntigravityProvider {
         for (observations, catalog) in self.catalog.catalogs().await? {
             let supports = if search {
                 catalog
-                    .web_search_models
-                    .first()
+                    .web_search_model()
                     .is_some_and(|id| id == model.as_str())
             } else {
                 catalog.models.contains_key(model.as_str())

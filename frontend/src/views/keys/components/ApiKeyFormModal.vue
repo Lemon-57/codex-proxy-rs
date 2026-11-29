@@ -6,7 +6,7 @@ import type { BuiltinProvider } from '@/providers/catalog'
 import { ZButton, ZDialog, ZForm, ZFormItem, ZInput } from '@codex-proxy/ui'
 import { KeyRound } from '@lucide/vue'
 
-import { computed, nextTick, shallowRef, useTemplateRef, watch } from 'vue'
+import { computed, nextTick, shallowRef, useTemplateRef } from 'vue'
 import { useI18n } from 'vue-i18n'
 import AccountGroupCheckboxGrid from '@/components/AccountGroupCheckboxGrid.vue'
 import ProviderSettingsSection from '@/components/ProviderSettingsSection.vue'
@@ -17,6 +17,7 @@ import InstallationSeedField from '@/providers/openai/request-profile/Installati
 import { useApiKeyFormRules } from '../composables/useApiKeyFormRules'
 import ApiKeyLimitFields from './ApiKeyLimitFields.vue'
 import ApiKeyPeerSharingField from './ApiKeyPeerSharingField.vue'
+import ApiKeyValidityFields from './ApiKeyValidityFields.vue'
 
 const props = defineProps<{
   groups: AccountGroupRef[]
@@ -27,7 +28,7 @@ const props = defineProps<{
 
 const emit = defineEmits<{
   save: []
-  afterLeave: []
+  closed: []
 }>()
 
 const { t } = useI18n({ useScope: 'global' })
@@ -46,11 +47,10 @@ const installationSeedError = computed(() => isValidInstallationSeed(form.value.
   ? ''
   : t('settings.clientProfile.invalidInstallationSeed'))
 
-watch(open, (visible) => {
+function initializeForm() {
+  provider.value = 'openai'
   formRef.value?.clearValidate()
-  if (visible)
-    provider.value = 'openai'
-})
+}
 
 async function requestSave() {
   if (props.saving)
@@ -81,12 +81,14 @@ function updatePeerSharing(key: keyof ApiKeyPeerSharing, value: boolean) {
 <template>
   <ZDialog
     v-model="open"
+    destroy-on-close
     :title="title"
     :description="t('keys.editor.description')"
     type="info"
     width="48rem"
     :show-close="!saving" :close-on-click-modal="!saving" :close-on-press-escape="!saving"
-    @closed="emit('afterLeave')"
+    @open="initializeForm"
+    @closed="emit('closed')"
   >
     <template #icon>
       <KeyRound class="text-z-text" :size="20" aria-hidden="true" />
@@ -102,26 +104,31 @@ function updatePeerSharing(key: keyof ApiKeyPeerSharing, value: boolean) {
             @update:model-value="updateForm('name', $event)"
           />
         </ZFormItem>
-        <ZFormItem :label="t('keys.editor.labelOptional')">
+        <ZFormItem :label="t('keys.editor.label')">
           <ZInput
-            :model-value="form.label" :aria-label="t('keys.editor.labelOptional')"
+            :model-value="form.label" :aria-label="t('keys.editor.label')"
             :placeholder="t('keys.editor.forExampleBackendService')"
             :disabled="saving"
             @update:model-value="updateForm('label', $event)"
           />
         </ZFormItem>
+        <ApiKeyValidityFields
+          class="col-span-full min-w-0"
+          :model-value="form.validity" :disabled="saving"
+          @update:model-value="updateForm('validity', $event)"
+        />
       </div>
 
       <ZFormItem
         v-if="!editing"
         prop="customKey"
-        :label="t('keys.editor.customKeyOptional')"
+        :label="t('keys.editor.customKey')"
       >
         <ZInput
           :model-value="form.customKey" type="password"
           autocomplete="new-password"
           :spellcheck="false"
-          :aria-label="t('keys.editor.customKeyOptional')"
+          :aria-label="t('keys.editor.customKey')"
           :placeholder="t('keys.editor.keyPlaceholder')"
           :disabled="saving"
           @update:model-value="updateForm('customKey', $event)"

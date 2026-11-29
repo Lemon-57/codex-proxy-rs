@@ -95,7 +95,7 @@ const selectedGroupIds = defineModel<string[]>('selectedGroupIds', { required: t
     </ZFormItem>
     <AccountProxyField v-model:mode="proxyMode" v-model:proxy-id="proxyId" form-prop="proxyId" :preserve="preserveProxy" :current-proxy-id="currentProxyId" :endpoint="endpoint" :account-id="accountId" :disabled="disabled" />
     <ZFormItem v-if="notes !== undefined" :label="t('common.fields.notes')">
-      <ZTextarea v-model="notes" :rows="3" :maxlength="500" :placeholder="notesPlaceholder ?? t('accounts.editor.notesHelp')" :disabled="disabled" />
+      <ZTextarea v-model="notes" :rows="3" :maxlength="2000" :placeholder="notesPlaceholder ?? t('accounts.editor.notesHelp')" :disabled="disabled" />
     </ZFormItem>
   </div>
 </template>

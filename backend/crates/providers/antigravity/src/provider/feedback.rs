@@ -10,6 +10,8 @@ use gateway_core::{
 };
 use std::time::{Duration, SystemTime};
 
+const BARE_429_COOLDOWN: Duration = Duration::from_secs(5);
+
 impl AntigravityProvider {
     pub(super) async fn record_failure(
         &self,
@@ -18,8 +20,10 @@ impl AntigravityProvider {
         records_account_feedback: bool,
         error: ProviderError,
     ) -> ProviderError {
+        let is_retryable_503 =
+            error.kind() == Kind::Unavailable && error.upstream_status() == Some(503);
         if error.send_state() != UpstreamSendState::Sent
-            || !matches!(error.kind(), Kind::Unauthorized | Kind::RateLimited)
+            || !(matches!(error.kind(), Kind::Unauthorized | Kind::RateLimited) || is_retryable_503)
         {
             return error;
         }
@@ -38,9 +42,8 @@ impl AntigravityProvider {
                         .map_err(|_| ())?;
                 }
                 Kind::RateLimited => {
-                    if let Some(until) = error
-                        .retry_after()
-                        .and_then(|delay| SystemTime::now().checked_add(delay))
+                    let delay = error.retry_after().unwrap_or(BARE_429_COOLDOWN);
+                    if let Some(until) = SystemTime::now().checked_add(delay)
                     {
                         self.cooldowns
                             .put_scoped_if_later(ProviderScopedCooldown::new(

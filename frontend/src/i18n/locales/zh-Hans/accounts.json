@@ -190,7 +190,7 @@
       "title": "编辑账号",
       "transportLabel": "上游传输方式",
       "loadError": "上游设置读取失败",
-      "notesHelp": "最多 500 字，留空可清除备注",
+      "notesHelp": "最多 2000 字，留空可清除备注",
       "oauthUnavailable": "该账号没有 OAuth 上游设置",
       "apiKeyUnavailable": "该账号没有 API密钥上游设置",
       "saved": "账号已更新"
@@ -240,9 +240,9 @@
       "cleanupRemove": "移除",
       "cleanupSelected": "移除 {count} 项"
     },
-    "notes": {
-      "viewAccountNotes": "查看账号备注",
-      "title": "账号备注"
+    "identity": {
+      "notes": "账号备注",
+      "email": "账号邮箱"
     },
     "overview": {
       "totalAccounts": "总账号",
@@ -353,7 +353,7 @@
       "batchImport": "批量导入",
       "selectAccountPlatform": "选择账号平台",
       "accountPlatform": "账号平台",
-      "maximumWordsOptional": "最多 500 字，可不填",
+      "notesPlaceholder": "最多 500 字",
       "namePlaceholder": "留空保留原名称，仅单账号导入生效",
       "copyAccount": "复制账号",
       "accountCopied": "账号已复制",
@@ -678,7 +678,6 @@
       "startsOnNextUse": "下次使用时开启",
       "link": "CPR 互联",
       "observedAt": "{time}更新",
-      "stale": "数据已过期",
       "unauthorized": "上游未授权",
       "sharingDisabled": "上游已关闭互联共享",
       "unsupported": "上游暂不支持互联",

@@ -59,7 +59,7 @@ async fn oauth_refresh_and_native_generate_preserve_grant_profile_and_wire_paylo
         .mount(&server)
         .await;
     let catalog = client.catalog(&access_token).await.unwrap();
-    assert_eq!(catalog.models["fixture-model"].name, "Fixture Model");
+    assert_eq!(catalog.models["fixture-model"].name(), "Fixture Model");
     let body=br#"{ "contents":[{"parts":[{"functionResponse":{"name":"lookup","response":{"x":1}},"thoughtSignature":"opaque"}]}],"unknown":98765432109876543210987654,"systemInstruction":{"parts":[{"text":"You are Claude Code."}]},"system_instruction":{"parts":[{"text":"old"}]} }"#;
     let reply = r#"{ "responseId":"r","candidates":[{"content":{"parts":[{"text":"hidden","thought":true},{"text":"ok"},{"functionCall":{"name":"lookup","args":{"text":"not output"}}}]},"finishReason":"STOP"},{"index":1,"content":{"parts":[{"text":"other candidate"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":4,"candidatesTokenCount":2},"extra":98765432109876543210987654 }"#;
     let received_body = move |r: &wiremock::Request| {
@@ -71,8 +71,7 @@ async fn oauth_refresh_and_native_generate_preserve_grant_profile_and_wire_paylo
             serde_json::from_slice(body).unwrap();
         let system: serde_json::Value =
             serde_json::from_str(request["systemInstruction"].get()).unwrap();
-        request["contents"].get() == original["contents"].get()
-            && request["unknown"].get() == original["unknown"].get()
+        request["unknown"].get() == original["unknown"].get()
             && !request.contains_key("system_instruction")
             && system["parts"][0]["text"]
                 .as_str()
@@ -82,8 +81,20 @@ async fn oauth_refresh_and_native_generate_preserve_grant_profile_and_wire_paylo
                 .as_str()
                 .unwrap()
                 .starts_with("=== SESSION MODE: CALLER-MANAGED ===")
-            && system["parts"][2]["text"] == "You are an AI coding agent."
-            && system["parts"].as_array().unwrap().len() == 3
+            && system["parts"].as_array().unwrap().len() == 2
+            && {
+                let contents: serde_json::Value =
+                    serde_json::from_str(request["contents"].get()).unwrap();
+                let orig_contents: serde_json::Value =
+                    serde_json::from_str(original["contents"].get()).unwrap();
+                contents[0]["role"] == "user"
+                    && contents[0]["parts"][0]["text"]
+                        .as_str()
+                        .unwrap()
+                        .starts_with("Client-provided guidance")
+                    && contents[0]["parts"][1]["text"] == "You are an AI coding agent."
+                    && contents[1] == orig_contents[0]
+            }
     };
     post("/v1internal:generateContent")
         .and(received_body)

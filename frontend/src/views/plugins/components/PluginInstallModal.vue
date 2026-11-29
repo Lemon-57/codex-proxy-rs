@@ -441,15 +441,6 @@ function githubQueryKey() {
   })
 }
 
-watch(open, (isOpen) => {
-  if (isOpen) {
-    reset()
-  }
-  else {
-    rememberDraft()
-  }
-})
-
 function clearCredentials() {
   credentialDraft.value = null
 }
@@ -493,10 +484,13 @@ watch(
 <template>
   <ZDialog
     v-model="open"
+    destroy-on-close
     :title="updateSource ? t('plugins.installation.updatePlugin') : t('plugins.installation.installPlugin')"
     :description="acceptanceArtifact ? t('plugins.installation.installDescription') : updateSource ? t('plugins.installation.switchDescription') : t('plugins.installation.sourceHelp')"
     width="36rem"
     :show-close="!busy" :close-on-click-modal="!busy" :close-on-press-escape="!busy"
+    @open="reset"
+    @close="rememberDraft"
     @closed="clearCredentials"
   >
     <ZSegmented
@@ -583,7 +577,7 @@ watch(
                 {{ t('plugins.installation.digestHelp') }}
               </PluginHelpPopover>
             </template>
-            <ZInput v-model="connectionForm.sha256" :disabled="busy" maxlength="64" :aria-label="t('plugins.installation.shaChecksum')" :placeholder="t('plugins.installation.optionalSha')" class="font-mono [&_input::placeholder]:font-normal" />
+            <ZInput v-model="connectionForm.sha256" :disabled="busy" maxlength="64" :aria-label="t('plugins.installation.shaChecksum')" :placeholder="t('plugins.installation.digestPlaceholder')" class="font-mono [&_input::placeholder]:font-normal" />
           </ZFormItem>
           <PluginSourceProxyField v-model="connectionForm.outboundProxyId" :disabled="busy" />
         </div>

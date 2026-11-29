@@ -215,8 +215,10 @@ async fn catalog_metadata_and_groups_preserve_declared_members_for_generation() 
             "models": {
                 "gemini-4-hydrogen-medium": {"displayName":"Hydrogen Medium","maxTokens":1048576,"maxOutputTokens":65536,"supportsImages":true,"tagDescription":"Leaving on Nov 30."},
                 "gemini-4-hydrogen-high": {"displayName":"Hydrogen High","maxTokens":900000,"maxOutputTokens":262144,"supportsImages":true,"tagDescription":"Leaving on Nov 30."},
-                "gemini-4-hydrogen-sonar": {"displayName":"Hydrogen Sonar"}
+                "gemini-4-hydrogen-sonar": {"displayName":"Hydrogen Sonar"},
+                "gemini-3.1-flash-image": {"displayName":"Image"}
             },
+            "imageGenerationModelIds": ["gemini-3.1-flash-image"],
             "agentModelSorts": [{"groups": [
                 {"modelIds":["gemini-4-hydrogen-medium"]},
                 {"modelIds":["gemini-4-hydrogen-high","gemini-4-hydrogen-medium","absent"]}
@@ -239,7 +241,7 @@ async fn catalog_metadata_and_groups_preserve_declared_members_for_generation() 
         .unwrap();
     let kind = ProviderKind::new("antigravity").unwrap();
     let models = fixture.provider.query_model_capabilities().await.unwrap();
-    assert_eq!(models.len(), 4);
+    assert_eq!(models.len(), 5);
     let group = models
         .iter()
         .find(|model| model.upstream_model().as_str() == "gemini-4-hydrogen")
@@ -278,6 +280,13 @@ async fn catalog_metadata_and_groups_preserve_declared_members_for_generation() 
             ))
             .collect::<Vec<_>>(),
         [
+            (
+                "gemini-3.1-flash-image",
+                &AgentModelListing::Listed {
+                    order: 3,
+                    display_name: "Image".into(),
+                }
+            ),
             (
                 "gemini-4-hydrogen-high",
                 &AgentModelListing::Listed {
@@ -685,7 +694,6 @@ async fn chat_direct_genai_keeps_json_sse_usage_and_releases_the_native_lease() 
     };
     let upstream = MockServer::start().await;
     Mock::given(method("POST")).and(path("/v1internal:streamGenerateContent"))
-        .and(body_partial_json(json!({"request":{"contents":[{"role":"user","parts":[{"text":"hello"}]}]}})))
         .respond_with(ResponseTemplate::new(200).set_body_raw(concat!(
             "data: {\"response\":{\"responseId\":\"r\",\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"ok\"}]},\"finishReason\":\"STOP\"}]}}\n\n",
             "data: {\"response\":{\"usageMetadata\":{\"promptTokenCount\":7,\"candidatesTokenCount\":2}}}\n\n"
@@ -708,13 +716,31 @@ async fn chat_direct_genai_keeps_json_sse_usage_and_releases_the_native_lease() 
             ProtocolPayload::json_object("chat_completions", body.as_object().unwrap().clone())
                 .unwrap(),
         ));
-        let mut profile = crate::profile::ClientProfile::from_frozen(&frozen_profile()).unwrap();
-        profile.system_prompt = "Frozen AGY prompt".into();
+        let selection = Selection {
+            system_prompt: Some("Frozen AGY prompt".into()),
+            ..Default::default()
+        };
+        let profile = fixture
+            .provider
+            .resolve_request_profile(&selection.configuration())
+            .unwrap();
         let request_context = RequestAttemptContext::new(
             ModelRequestId::new("req_chat").unwrap(),
             ClientApiKeyId::new("key_fixture").unwrap(),
         )
-        .with_request_profile(Some(profile.frozen()))
+        .with_request_profile(Some(profile))
+        .with_prompt_rewrite_rules(if streaming {
+            gateway_core::settings::prompt_rewrite::CompiledPromptRewrite::new(
+                serde_json::from_value(
+                    json!([{"name":"客户端规则","matchMode":"regex", "pattern":"(?i)Preserve","replacement":"Apply"}]),
+                )
+                .unwrap(),
+            )
+            .unwrap()
+            .for_provider(&ProviderKind::new("antigravity").unwrap())
+        } else {
+            None
+        })
         .with_middleware(
             None,
             Default::default(),
@@ -781,8 +807,12 @@ async fn chat_direct_genai_keeps_json_sse_usage_and_releases_the_native_lease() 
             "Frozen AGY prompt"
         );
         assert_eq!(
-            body["request"]["systemInstruction"]["parts"][1]["text"],
-            "Preserve the caller's project rules."
+            body["request"]["contents"][0]["parts"][1]["text"],
+            if streaming {
+                "Apply the caller's project rules."
+            } else {
+                "Preserve the caller's project rules."
+            }
         );
         assert_eq!(body["request"]["generationConfig"]["maxOutputTokens"], 100);
         assert_eq!(
@@ -951,7 +981,7 @@ async fn search_snapshot(fixture: &Fixture) -> gateway_core::routing::RuntimeSna
 }
 
 #[tokio::test]
-async fn native_search_resolves_groups_and_preserves_explicit_models_and_grounding() {
+async fn native_search_routes_the_client_helper_and_groups_and_preserves_grounding() {
     use gateway_core::{
         engine::provider::ProviderRequest,
         operation::{GenerateRequest, Operation, ProtocolPayload},
@@ -986,22 +1016,38 @@ async fn native_search_resolves_groups_and_preserves_explicit_models_and_groundi
     };
     let grounded = json!({"candidates":[{"content":{"parts":[{"text":"Found"}]},"finishReason":"STOP",
         "groundingMetadata":{"groundingChunks":[{"web":{"uri":"https://example.org/source"}}]}}]});
-    for (requested, target, kind) in [
-        ("family", "search-only", "web_search"),
-        ("family-low", "family-low", "agent"),
+    let cli_body = json!({
+        "contents": body["contents"],
+        "systemInstruction":{"parts":[{"text":"Search the web"}]},
+        "generationConfig":{}, "tools":[{"googleSearch":{}}]
+    });
+    for (requested, target, kind, body) in [
+        (
+            "gemini-3.1-flash-lite-preview",
+            "search-only",
+            "web_search",
+            &cli_body,
+        ),
+        ("family", "search-only", "web_search", &body),
+        ("family-low", "family-low", "agent", &body),
     ] {
-        let op = operation(&body, false);
+        let op = operation(body, false);
         let route = plan(requested, &op).unwrap();
         let [candidate] = route.candidates() else {
             panic!("one eligible target")
         };
-        Mock::given(path("/v1internal:generateContent"))
+        let expected_request = if body.get("systemInstruction").is_some() {
+            json!({"tools":body["tools"],"generationConfig":body["generationConfig"]})
+        } else {
+            json!({"contents":body["contents"],"tools":body["tools"],"generationConfig":body["generationConfig"]})
+        };
+        let _upstream = Mock::given(path("/v1internal:generateContent"))
             .and(body_partial_json(
-                json!({"model":target,"requestType":kind,"request":body}),
+                json!({"model":target,"requestType":kind,"request":expected_request}),
             ))
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({"response":grounded})))
             .expect(1)
-            .mount(&server)
+            .mount_as_scoped(&server)
             .await;
         let events = fixture
             .provider
@@ -1034,13 +1080,42 @@ async fn native_search_resolves_groups_and_preserves_explicit_models_and_groundi
     explicit["generationConfig"]["thinkingConfig"] = json!({"thinkingLevel":"UNSUPPORTED"});
     for op in [
         operation(&body, true),
+        operation(&json!({"contents":body["contents"]}), false),
         operation(&mixed, false),
         operation(&explicit, false),
     ] {
         assert!(matches!(
+            plan("gemini-3.1-flash-lite-preview", &op),
+            Err(RoutingError::ModelNotFound { .. })
+        ));
+        assert!(matches!(
             plan("family", &op),
             Err(RoutingError::InvalidReasoningVariant)
         ));
+    }
+    let helper = PublicModelId::new("gemini-3.1-flash-lite-preview").unwrap();
+    let op = operation(&body, false);
+    for target in ["family-low", "missing-mapped-model"] {
+        let settings = snapshot
+            .settings()
+            .clone()
+            .with_model_mappings([(helper.as_str().to_owned(), target.to_owned())].into());
+        let result = snapshot.with_settings(&settings).unwrap().plan(
+            &helper,
+            &op,
+            fixture.store.account_scope(),
+            &RoutingContext::default(),
+        );
+        if target == "family-low" {
+            let route = result.unwrap();
+            assert_eq!(
+                route.candidates()[0].upstream_model().unwrap().as_str(),
+                target
+            );
+            assert!(!route.candidates()[0].uses_dedicated_web_search());
+        } else {
+            assert!(matches!(result, Err(RoutingError::ModelNotFound { .. })));
+        }
     }
     server.verify().await;
 }

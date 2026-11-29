@@ -4,7 +4,7 @@ import { ZPopover, ZScrollbar } from '@codex-proxy/ui'
 import { CheckCheck, CircleHelp, Network, Server, Unplug } from '@lucide/vue'
 import { computed } from 'vue'
 import { useI18n } from 'vue-i18n'
-import { usageErrorOrigin, usageErrorReason, usageErrorTitle } from './errors'
+import { usageErrorOrigin, usageErrorSummary, usageErrorTitle } from './errors'
 
 const props = defineProps<{ record: UsageListRecord }>()
 
@@ -20,14 +20,7 @@ const code = computed(() => props.record.errorCode || props.record.errorKind)
 const errorType = computed(() => props.record.errorKind || props.record.errorCode)
 const origin = computed(() => usageErrorOrigin(props.record))
 const outcome = computed(() => usageErrorTitle(props.record))
-const summary = computed(() => {
-  const reason = usageErrorReason(code.value) || props.record.errorMessage || code.value
-  if (reason)
-    return reason
-  return props.record.websocketCloseCode != null
-    ? `WS ${props.record.websocketCloseCode}`
-    : t('usage.error.noDetails')
-})
+const summary = computed(() => usageErrorSummary(props.record))
 </script>
 
 <template>

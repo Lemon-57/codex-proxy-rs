@@ -80,11 +80,10 @@ pub(crate) fn detail_from_release(
     let unsupported_reason = config.update_support_error();
     let latest_version = normalize_version(&release.tag_name);
     let has_update = validate_update_target(&config.version, &latest_version, channel).is_ok();
-    if unsupported_reason.is_some()
-        || (!has_update && latest_version != normalize_version(&config.version))
-    {
+    if !has_update && latest_version != normalize_version(&config.version) {
         return base_update_detail(config, channel, unsupported_reason, None);
     }
+    let update_supported = unsupported_reason.is_none();
     SystemUpdateDetail {
         policy: update_policy(config, channel),
         current_version: config.version.clone(),
@@ -95,8 +94,8 @@ pub(crate) fn detail_from_release(
         release_url: release.html_url.clone(),
         notes: release.body.clone().or_else(|| release.name.clone()),
         cached: false,
-        update_supported: true,
-        unsupported_reason: None,
+        update_supported,
+        unsupported_reason,
         warning: None,
         retry_at: None,
     }
@@ -314,10 +313,7 @@ fn url_host_is_loopback(url: &reqwest::Url) -> bool {
 }
 
 impl SystemUpdateConfig {
-    pub(super) fn update_support_error(&self) -> Option<String> {
-        if !matches!(self.build_type.as_str(), "release" | "experimental") {
-            return Some("在线更新需要官方发布构建".to_owned());
-        }
+    pub(super) fn check_support_error(&self) -> Option<String> {
         let Some(channel) = version_channel(&self.version) else {
             return Some("当前版本不符合发行命名规范，无法确定更新通道".to_owned());
         };
@@ -331,6 +327,16 @@ impl SystemUpdateConfig {
             return Some(error.message().to_owned());
         }
         if let Err(error) = validate_api_base(&self.github_api_base) {
+            return Some(error);
+        }
+        None
+    }
+
+    pub(super) fn update_support_error(&self) -> Option<String> {
+        if !matches!(self.build_type.as_str(), "release" | "experimental") {
+            return Some("在线更新需要官方发布构建".to_owned());
+        }
+        if let Some(error) = self.check_support_error() {
             return Some(error);
         }
         if let Err(error) = self.web_dist_dir() {

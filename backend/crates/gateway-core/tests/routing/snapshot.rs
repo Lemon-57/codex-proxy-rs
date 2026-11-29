@@ -27,6 +27,144 @@ use gateway_core::routing::{
 use gateway_core::settings::SettingsValues;
 
 #[test]
+fn native_search_helper_routes_only_to_each_authorized_accounts_own_target() {
+    use gateway_core::{
+        account::{AccountModelAccess, AccountModelAccessMode, ProviderAccountId},
+        operation::{GenerateRequest, Operation, ProtocolPayload},
+        routing::{
+            AccountGroupId, ClientRoutingScope, FrozenAccountScope, ProviderModel, RoutingContext,
+            RoutingGroupSnapshot, RuntimeAccount, RuntimeAccountDirectory, RuntimeSnapshot,
+        },
+        validation::RoutingError,
+    };
+    let provider = ProviderKind::new("alpha").unwrap();
+    let helper = PublicModelId::new("search-helper").unwrap();
+    let group = AccountGroupId::new(format!("grp_{:032x}", 1)).unwrap();
+    let allow = |ids: &[&str]| {
+        AccountModelAccess::new(
+            AccountModelAccessMode::Allowlist,
+            ids.iter().map(|id| (*id).to_owned()).collect(),
+        )
+        .unwrap()
+    };
+    let mut accounts = BTreeMap::new();
+    let mut targets = BTreeMap::new();
+    for (id, declared, allowed) in [
+        ("acct_first", "search-a", "search-a"),
+        ("acct_second", "search-b", "search-b"),
+        ("acct_filtered", "search-a", "search-b"),
+        ("acct_unlisted", "search-c", "search-c"),
+    ] {
+        let id = ProviderAccountId::new(id).unwrap();
+        accounts.insert(
+            id.clone(),
+            RuntimeAccount::new(provider.clone(), [group.clone()].into())
+                .with_model_access(allow(&[allowed])),
+        );
+        targets.insert(id, UpstreamModelId::new(declared).unwrap());
+    }
+    let scope = Arc::new(FrozenAccountScope::new(
+        Arc::new(
+            RuntimeAccountDirectory::new(accounts).with_group_model_access(
+                [(group.clone(), allow(&["search-a", "search-b"]))].into(),
+            ),
+        ),
+        ClientRoutingScope::restricted(
+            vec![RoutingGroupSnapshot::new(group.clone(), "Group".into())],
+            [group].into(),
+            [provider.clone()].into(),
+        )
+        .unwrap(),
+    ));
+    let operation = Operation::Generate(
+        GenerateRequest::from_protocol_payload(
+            ProtocolPayload::json_object(
+                "genai",
+                serde_json::json!({"tools":[{"googleSearch":{}}]})
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+            )
+            .unwrap()
+            .with_context(
+                serde_json::json!({"stream":false})
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+            ),
+        )
+        .requiring_native_protocol(),
+    );
+    let route = |same_name_protocol, targets, scope| {
+        let caps = || {
+            ModelCapabilities::new([OperationKind::Generate].into(), None)
+                .with_upstream_feature_validation()
+        };
+        let snapshot = RuntimeSnapshot::new(
+            revision(1),
+            SettingsValues::new(1, "smart", BTreeMap::new(), None, None),
+            vec![provider.clone()],
+            vec![
+                ProviderModel::new(
+                    provider.clone(),
+                    UpstreamModelId::new("main").unwrap(),
+                    caps()
+                        .with_generation_protocol("genai")
+                        .with_native_web_search_helper("search-helper", targets),
+                ),
+                ProviderModel::new(
+                    provider.clone(),
+                    UpstreamModelId::new("search-helper").unwrap(),
+                    caps().with_generation_protocol(same_name_protocol),
+                ),
+            ],
+            vec![],
+        )
+        .unwrap();
+        snapshot.plan(&helper, &operation, scope, &RoutingContext::default())
+    };
+    let plan = route("openai", targets.clone(), scope.clone()).unwrap();
+    let assignments: Vec<_> = plan
+        .candidates()
+        .iter()
+        .map(|candidate| {
+            assert!(candidate.uses_dedicated_web_search());
+            (
+                candidate.upstream_model().unwrap().as_str(),
+                candidate
+                    .account_scope()
+                    .allowed_account_ids()
+                    .map(ProviderAccountId::as_str)
+                    .collect::<Vec<_>>(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        assignments,
+        [
+            ("search-a", vec!["acct_first"]),
+            ("search-b", vec!["acct_second"])
+        ]
+    );
+    let denied = Arc::new(scope.restricted_to(
+        &Default::default(),
+        &[ProviderAccountId::new("acct_unlisted").unwrap()].into(),
+    ));
+    assert!(matches!(
+        route("openai", targets.clone(), denied),
+        Err(RoutingError::GroupModelDenied)
+    ));
+    assert!(matches!(
+        route("openai", BTreeMap::new(), scope.clone()),
+        Err(RoutingError::WebSearchUnavailable)
+    ));
+    assert!(matches!(
+        route("genai", targets, scope),
+        Err(RoutingError::GroupModelDenied)
+    ));
+}
+
+#[test]
 fn reasoning_groups_resolve_before_account_and_group_model_policies() {
     use gateway_core::{
         account::{AccountModelAccess, AccountModelAccessMode, ProviderAccountId},
@@ -1677,6 +1815,77 @@ fn withdrawn_provider_keeps_accounts_without_becoming_a_route_or_expanding_group
             Err(RoutingError::NoCapableProviderEndpoint { .. })
         ));
     }
+}
+
+#[test]
+fn prompt_rules_are_selected_once_by_upstream_and_keep_global_order() {
+    let snapshot = super::snapshot();
+    let plan_for = |rules| {
+        let configured = snapshot
+            .with_settings(&snapshot.settings().clone().with_prompt_rewrite_rules(rules))
+            .unwrap();
+        configured
+            .plan(
+                &PublicModelId::new("gpt-5.4").unwrap(),
+                &super::operation(),
+                configured.all_account_scope(),
+                &Default::default(),
+            )
+            .unwrap()
+    };
+    let openai = ProviderKind::new("openai").unwrap();
+    let agy = ProviderKind::new("antigravity").unwrap();
+    let xai = ProviderKind::new("xai").unwrap();
+    let scoped = |targets, prefix| {
+        serde_json::from_value(
+            serde_json::json!({"name": "客户端身份", "providers": targets, "matchMode":"prefix", "pattern": prefix, "replacement": ""}),
+        )
+        .unwrap()
+    };
+    let only_agy = plan_for(vec![scoped(vec!["antigravity"], "example"); 20]);
+    assert!(only_agy.prompt_rewrite_rules(&openai).is_none());
+    let selected = only_agy.prompt_rewrite_rules(&agy).unwrap();
+    assert_eq!(
+        selected.replace_prefix("example suffix").as_deref(),
+        Some(" suffix")
+    );
+    assert!(Arc::ptr_eq(
+        &selected,
+        &only_agy.prompt_rewrite_rules(&agy).unwrap()
+    ));
+
+    let mixed = plan_for(vec![
+        scoped(vec![], "shared first"),
+        scoped(vec!["xai", "antigravity"], "shared"),
+        scoped(vec![], "sh"),
+    ]);
+    for provider in [&agy, &xai] {
+        let rules = mixed.prompt_rewrite_rules(provider).unwrap();
+        assert_eq!(rules.replace_prefix("shared first!").as_deref(), Some("!"));
+        assert_eq!(
+            rules.replace_prefix("shared second").as_deref(),
+            Some(" second")
+        );
+    }
+    let global = mixed.prompt_rewrite_rules(&openai).unwrap();
+    assert_eq!(
+        global.replace_prefix("shared second").as_deref(),
+        Some("ared second")
+    );
+}
+
+#[test]
+fn prompt_rewrite_invalid_regex_cannot_replace_a_working_snapshot() {
+    let snapshot = super::snapshot();
+    let rules = serde_json::from_value(serde_json::json!([{
+        "name":"DSH", "matchMode":"regex", "pattern":"[", "replacement":""
+    }]))
+    .unwrap();
+    assert!(
+        snapshot
+            .with_settings(&snapshot.settings().clone().with_prompt_rewrite_rules(rules))
+            .is_err()
+    );
 }
 
 #[test]

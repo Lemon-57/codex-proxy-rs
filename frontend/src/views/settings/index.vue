@@ -14,6 +14,7 @@ import { isBuiltinProvider, PROVIDER_IDS } from '@/providers/catalog'
 import AccountAffinityCard from './components/AccountAffinityCard.vue'
 import AccountWarmupCard from './components/AccountWarmupCard.vue'
 import SettingsBackupSection from './components/backup/index.vue'
+import ClientVersionSettings from './components/client-version/index.vue'
 import ConcurrencyPolicyCard from './components/ConcurrencyPolicyCard.vue'
 import AccountErrorProtectionCard from './components/error-protection/index.vue'
 import GuardianReviewCard from './components/GuardianReviewCard.vue'
@@ -21,10 +22,12 @@ import ModelAliasesCard from './components/ModelAliasesCard.vue'
 import OpenAiRequestCard from './components/OpenAiRequestCard.vue'
 import PricingSection from './components/pricing/index.vue'
 import PrivacyPolicyCard from './components/privacy/index.vue'
+import PromptRewriteRulesCard from './components/prompt-rewrite/index.vue'
 import RequestHistoryCard from './components/RequestHistoryCard.vue'
 import RequestLocationCard from './components/RequestLocationCard.vue'
 import RequestProfileCard from './components/RequestProfileCard.vue'
 import ResetCreditCard from './components/ResetCreditCard.vue'
+import ResponseBodyLimitCard from './components/ResponseBodyLimitCard.vue'
 import RetryPolicyCard from './components/RetryPolicyCard.vue'
 import RotationStrategyCard from './components/RotationStrategyCard.vue'
 import SettingsAccessSection from './components/settings-access/index.vue'
@@ -159,7 +162,7 @@ function resetForm() {
 }
 const backupSection = useTemplateRef<InstanceType<typeof SettingsBackupSection>>('backupSection')
 const hasUnsavedChanges = computed(() => hasChanges.value || !!backupSection.value?.hasChanges)
-const { showLeaveConfirm, confirmLeave } = useSettingsLeaveGuard(hasUnsavedChanges)
+const { showLeaveConfirm, confirmLeave, finishLeave } = useSettingsLeaveGuard(hasUnsavedChanges)
 
 watch(section, (value) => {
   visited.add(value)
@@ -252,14 +255,17 @@ watch(() => !loading.value && route.hash === '#reset-credits', async (ready) => 
             />
             <TokenRefreshCard v-model:refresh-margin-seconds="refreshMarginSecondsValue" v-model:refresh-concurrency="refreshConcurrencyValue" />
             <AccountErrorProtectionCard v-model="form.accountErrorProtection" class="col-span-full" :disabled="disabled" />
+            <PromptRewriteRulesCard v-model="form.promptRewriteRules" :ready="!loading && !error" :disabled="disabled" class="col-span-full" />
             <ModelAliasesCard
               :mappings="mappings"
               :loading="loading"
+              class="col-span-full"
               @add-mapping="addMapping"
               @update-mapping="updateMapping"
               @remove-mapping="removeMapping"
             />
             <RequestHistoryCard v-model="usageRetentionDaysValue" />
+            <ResponseBodyLimitCard v-model="responsesMaxDecompressedBodyMiBValue" />
           </div>
         </div>
 
@@ -312,7 +318,11 @@ watch(() => !loading.value && route.hash === '#reset-credits', async (ready) => 
                   v-model:enabled="form.accountWarmupEnabled"
                   v-model:cron="form.accountWarmupCron"
                   v-model:model="form.accountWarmupModel"
-                  class="col-span-full"
+                />
+                <ClientVersionSettings
+                  v-model:min-codex-desktop-version="form.minCodexDesktopVersion"
+                  v-model:min-codex-cli-version="form.minCodexCliVersion"
+                  :loading="loading"
                 />
                 <div class="col-span-full min-w-0">
                   <PrivacyPolicyCard v-model="form.codexPrivacyPolicy" :disabled="disabled" />
@@ -325,12 +335,7 @@ watch(() => !loading.value && route.hash === '#reset-credits', async (ready) => 
       <SettingsAccessSection
         v-if="visited.has('runtime')"
         v-show="section === 'runtime'"
-        v-model:min-codex-desktop-version="form.minCodexDesktopVersion"
-        v-model:min-codex-cli-version="form.minCodexCliVersion"
-        v-model:responses-max-decompressed-body-mi-b="responsesMaxDecompressedBodyMiBValue"
         data-settings-section="runtime"
-        :disabled="disabled"
-        :loading="loading"
       />
     </ZForm>
 
@@ -342,7 +347,8 @@ watch(() => !loading.value && route.hash === '#reset-credits', async (ready) => 
       :description="t('settings.page.unsavedChanges.description')"
       :confirm-text="t('settings.page.unsavedChanges.leave')"
       :cancel-text="t('settings.page.unsavedChanges.stay')"
-      @confirm="confirmLeave()"
+      @confirm="confirmLeave"
+      @closed="finishLeave"
     />
   </div>
 </template>

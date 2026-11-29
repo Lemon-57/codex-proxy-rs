@@ -166,7 +166,12 @@ impl TokenResponse {
             })
             .or_else(|| previous.map(|p| p.scopes.clone()))
             .ok_or_else(invalid)?;
-        if !required_scopes.iter().all(|s| scopes.contains(s)) {
+        let optional_scope = "https://www.googleapis.com/auth/aicode";
+        if !required_scopes
+            .iter()
+            .filter(|s| s.as_str() != optional_scope)
+            .all(|s| scopes.contains(s))
+        {
             return Err(error(if previous.is_some() {
                 ProviderAdminErrorKind::CredentialRefreshRequired
             } else {

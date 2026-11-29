@@ -25,50 +25,74 @@ const MAX_CONTROL_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
 #[derive(Serialize, Deserialize)]
 pub(crate) struct Catalog {
     pub(crate) project: String,
-    #[serde(
-        rename = "agentModelOrder",
-        default,
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub(crate) agent_model_order: Option<BTreeMap<String, usize>>,
-    #[serde(rename = "webSearchModelIds", default)]
-    pub(crate) web_search_models: Vec<String>,
     pub(crate) models: BTreeMap<String, Model>,
-    #[serde(rename = "groupedModels", default)]
-    pub(crate) grouped_models: serde_json::Value,
+    #[serde(flatten)]
+    pub(crate) metadata: serde_json::Map<String, serde_json::Value>,
 }
 
-#[derive(Deserialize)]
-struct AgentModelSort {
-    #[serde(default)]
-    groups: Vec<AgentModelSortGroup>,
-}
-
-#[derive(Deserialize)]
-struct AgentModelSortGroup {
-    #[serde(rename = "modelIds", default)]
-    model_ids: Vec<String>,
-}
-
-fn agent_model_order(sorts: Vec<AgentModelSort>) -> BTreeMap<String, usize> {
-    let mut order = BTreeMap::new();
-    for group in sorts.into_iter().flat_map(|sort| sort.groups) {
-        for id in group.model_ids {
+impl Catalog {
+    pub(crate) fn discovery_order(&self) -> Option<BTreeMap<String, usize>> {
+        let sorts = self.metadata.get("agentModelSorts")?.as_array()?;
+        let mut order = BTreeMap::new();
+        for id in sorts
+            .iter()
+            .filter_map(|sort| sort.get("groups")?.as_array())
+            .flatten()
+            .filter_map(|group| group.get("modelIds")?.as_array())
+            .flatten()
+            .chain(
+                self.metadata
+                    .get("imageGenerationModelIds")
+                    .and_then(serde_json::Value::as_array)
+                    .into_iter()
+                    .flatten(),
+            )
+            .filter_map(serde_json::Value::as_str)
+        {
+            // AGY 用同一次发现获取聊天和生图模型，不能把生图入口按聊天菜单隐藏
             let index = order.len();
-            order.entry(id).or_insert(index);
+            order.entry(id.to_owned()).or_insert(index);
         }
+        Some(order)
     }
-    order
+
+    pub(crate) fn web_search_model(&self) -> Option<&str> {
+        self.metadata
+            .get("webSearchModelIds")?
+            .as_array()?
+            .first()?
+            .as_str()
+    }
 }
 
+/// 模型对象完整保存，业务读取必要事实时不改变目录正文
 #[derive(Serialize, Deserialize)]
-pub(crate) struct Model {
-    #[serde(rename = "displayName", default)]
-    pub(crate) name: String,
-    #[serde(rename = "quotaInfo", default)]
-    pub(crate) quota: Option<super::account::ModelQuota>,
-    #[serde(rename = "maxOutputTokens", default)]
-    pub(crate) max_output_tokens: Option<u64>,
+#[serde(transparent)]
+pub(crate) struct Model(pub(crate) serde_json::Map<String, serde_json::Value>);
+
+impl Model {
+    pub(crate) fn name(&self) -> &str {
+        self.0
+            .get("displayName")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn max_output_tokens(&self) -> Option<u64> {
+        self.0
+            .get("maxOutputTokens")
+            .and_then(serde_json::Value::as_u64)
+            .filter(|n| *n > 0)
+    }
+
+    pub(crate) fn quota(&self) -> Result<Option<super::account::ModelQuota>, serde_json::Error> {
+        self.0
+            .get("quotaInfo")
+            .filter(|value| !value.is_null())
+            .cloned()
+            .map(serde_json::from_value)
+            .transpose()
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -76,6 +100,7 @@ pub(crate) enum GenerateMode {
     Json,
     Stream,
     WebSearch,
+    Chat { stream: bool },
 }
 
 impl From<bool> for GenerateMode {
@@ -159,13 +184,9 @@ impl CloudCodeClient {
     ) -> Result<Catalog, ProviderError> {
         #[derive(Deserialize)]
         struct Models {
-            #[serde(rename = "agentModelSorts", default)]
-            agent_model_sorts: Option<Vec<AgentModelSort>>,
-            #[serde(rename = "webSearchModelIds", default)]
-            web_search_models: Vec<String>,
             models: BTreeMap<String, Model>,
-            #[serde(rename = "groupedModels", default)]
-            grouped_models: serde_json::Value,
+            #[serde(flatten)]
+            metadata: serde_json::Map<String, serde_json::Value>,
         }
         let models: Models = control(
             self.post("fetchAvailableModels", token)
@@ -183,10 +204,8 @@ impl CloudCodeClient {
         }
         Ok(Catalog {
             project,
-            agent_model_order: models.agent_model_sorts.map(agent_model_order),
             models: models.models,
-            grouped_models: models.grouped_models,
-            web_search_models: models.web_search_models,
+            metadata: models.metadata,
         })
     }
 
@@ -211,45 +230,65 @@ impl CloudCodeClient {
             enabled_credit_types: Option<[&'static str; 1]>,
             request: &'a RawValue,
         }
-        let instruction = if mode == GenerateMode::WebSearch {
-            *SEARCH_INSTRUCTION
-        } else {
-            &self.system_instruction
+        let instruction = match mode {
+            GenerateMode::WebSearch => Some(*SEARCH_INSTRUCTION),
+            GenerateMode::Chat { .. } | GenerateMode::Json | GenerateMode::Stream => {
+                Some(self.system_instruction.as_ref())
+            }
         };
         let request = super::request::request_body(body, instruction, false)?;
-        let (send, media) = if mode == GenerateMode::Stream {
-            (
-                self.post("streamGenerateContent", token)
-                    .query(&[("alt", "sse")]),
-                "text/event-stream",
-            )
-        } else {
-            (
-                self.post("generateContent", token)
-                    .timeout(GENERATION_TIMEOUT),
-                "application/json",
+        let send_once = |payload: &RawValue| {
+            let (send, media) = if matches!(
+                mode,
+                GenerateMode::Stream | GenerateMode::Chat { stream: true }
+            ) {
+                (
+                    self.post("streamGenerateContent", token)
+                        .query(&[("alt", "sse")]),
+                    "text/event-stream",
+                )
+            } else {
+                (
+                    self.post("generateContent", token)
+                        .timeout(GENERATION_TIMEOUT),
+                    "application/json",
+                )
+            };
+            self.send(
+                send.json(&Envelope {
+                    project,
+                    model,
+                    user_agent: "antigravity",
+                    request_type: if mode == GenerateMode::WebSearch {
+                        "web_search"
+                    } else {
+                        "agent"
+                    },
+                    enabled_credit_types: self
+                        .use_quota_credits
+                        .then_some([super::account::GOOGLE_ONE_AI]),
+                    request: payload,
+                }),
+                token,
+                headers,
+                media,
             )
         };
-        self.send(
-            send.json(&Envelope {
-                project,
-                model,
-                user_agent: "antigravity",
-                request_type: if mode == GenerateMode::WebSearch {
-                    "web_search"
+        match send_once(&request).await {
+            Ok(response) => Ok(response),
+            Err(error) if is_signature_related_400(&error) => {
+                if let Some(rectified) = super::request::rectify_thought_signatures(&request) {
+                    tracing::warn!(
+                        model = %model,
+                        "Antigravity upstream rejected thought signature with HTTP 400; retrying once with rectified dummy signatures"
+                    );
+                    send_once(&rectified).await
                 } else {
-                    "agent"
-                },
-                enabled_credit_types: self
-                    .use_quota_credits
-                    .then_some([super::account::GOOGLE_ONE_AI]),
-                request: &request,
-            }),
-            token,
-            headers,
-            media,
-        )
-        .await
+                    Err(error)
+                }
+            }
+            Err(error) => Err(error),
+        }
     }
 
     pub(crate) async fn count_tokens(
@@ -259,7 +298,7 @@ impl CloudCodeClient {
         headers: &[MiddlewareHeader],
     ) -> Result<Response, ProviderError> {
         // Desktop 的计数封套只接受 Vertex CountTokensRequest，没有项目和生成控制字段
-        let request = super::request::request_body(body, &self.system_instruction, true)?;
+        let request = super::request::request_body(body, Some(&self.system_instruction), true)?;
         #[derive(Serialize)]
         struct Envelope<'a> {
             request: &'a RawValue,
@@ -350,4 +389,19 @@ pub(crate) fn unwrap_frame(data: &str) -> Result<Bytes, ProviderError> {
         }
         _ => Err(sent(Kind::Protocol)),
     }
+}
+
+fn is_signature_related_400(error: &ProviderError) -> bool {
+    if error.upstream_status() != Some(400) {
+        return false;
+    }
+    let Some(raw) = error.raw_upstream_error().map(|e| e.as_str()) else {
+        return false;
+    };
+    let lower = raw.to_ascii_lowercase();
+    lower.contains("thought_signature")
+        || lower.contains("thoughtsignature")
+        || lower.contains("corrupted thought signature")
+        || lower.contains("invalid signature")
+        || (lower.contains("signature") && lower.contains("thought"))
 }
