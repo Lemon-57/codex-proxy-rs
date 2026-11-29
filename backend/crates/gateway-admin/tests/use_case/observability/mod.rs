@@ -456,6 +456,7 @@ fn total_record(
     now: DateTime<Utc>,
 ) -> UsageListRecord {
     UsageListRecord {
+        platform_icon: None,
         provider_account_upstream_peer: None,
         has_upstream_error: false,
         error_code: None,
@@ -547,7 +548,8 @@ fn diagnostic(name: &str, request_count: u64) -> DiagnosticObservation {
         caller_error_count: 0,
         retry_count: 0,
         retried_request_count: 0,
-        account_provider_kind: None,
+        providers: vec![],
+        platform_icon: None,
         account_authentication_kind: None,
         account_plan_type: None,
         account_plan_type_display: None,

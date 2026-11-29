@@ -748,7 +748,8 @@ async fn diagnostics_should_keep_stable_key_and_display_name_contract() {
             total_request_count: 4,
             items: vec![DiagnosticObservation {
                 key: "acct_diag".to_owned(),
-                account_provider_kind: Some("openai".to_owned()),
+                providers: vec!["openai".to_owned()],
+                platform_icon: Some("Adobe".to_owned()),
                 account_authentication_kind: authentication_kind.map(str::to_owned),
                 account_plan_type: plan_type.map(str::to_owned),
                 account_plan_type_display: None,
@@ -791,6 +792,8 @@ async fn diagnostics_should_keep_stable_key_and_display_name_contract() {
             value["data"]["items"][0]["accountUpstreamPeer"],
             json!(peer.map(|(d, o)| d && o))
         );
+        assert_eq!(value["data"]["items"][0]["providers"], json!(["openai"]));
+        assert_eq!(value["data"]["items"][0]["platformIcon"], "Adobe");
         assert_eq!(value["data"]["items"][0]["requestShare"], 0.5);
         assert_eq!(value["data"]["items"][0]["retryCount"], 3);
         assert_eq!(value["data"]["items"][0]["retryRate"], 0.5);
@@ -988,6 +991,7 @@ async fn usage_route_projects_request_facts_and_billing() {
         .lock()
         .expect("usage records")
         .push(UsageListRecord {
+            platform_icon: None,
             provider_account_upstream_peer: None,
             has_upstream_error: false,
             error_code: None,
@@ -1969,6 +1973,7 @@ async fn dashboard_summary_identifies_trend_metrics_and_account_usage_values() {
         .map(|(index, (requests, tokens, last_used_at))| {
             let account_id = format!("acct_metric_{index}");
             DashboardAccountUsage {
+                platform_icon: None,
                 upstream: None,
                 account_id: account_id.clone(),
                 provider_kind: "openai".to_owned(),
@@ -2160,6 +2165,7 @@ async fn dashboard_relative_time_preserves_server_anchor_boundaries_and_deployme
                 provider_accounts: Default::default(),
                 trend: Vec::new(),
                 account_usage: vec![DashboardAccountUsage {
+                    platform_icon: None,
                     upstream: None,
                     account_id: "acct_relative_time".to_owned(),
                     provider_kind: "openai".to_owned(),

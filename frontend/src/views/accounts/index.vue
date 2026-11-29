@@ -206,6 +206,7 @@ const {
   notes: editingNotes,
   supplier: editingSupplier,
   manualExpiresAt: editingManualExpiresAt,
+  platformIcon: editingPlatformIcon,
   schedulingEnabled,
   concurrencyLimit: editingConcurrencyLimit,
   weight: editingWeight,
@@ -319,7 +320,8 @@ const {
 
             <template #provider="{ row }">
               <ProviderIconGroup
-                :provider="row.provider"
+                class="[&_svg]:size-3.25"
+                :platform-icon="row.platformIcon" :provider="row.provider"
                 :authentication-kind="row.authenticationKind"
               />
             </template>
@@ -462,6 +464,7 @@ const {
       v-model:notes="editingNotes"
       v-model:supplier="editingSupplier"
       v-model:manual-expires-at="editingManualExpiresAt"
+      v-model:platform-icon="editingPlatformIcon"
       v-model:enabled="schedulingEnabled"
       v-model:concurrency-limit="editingConcurrencyLimit"
       v-model:weight="editingWeight"

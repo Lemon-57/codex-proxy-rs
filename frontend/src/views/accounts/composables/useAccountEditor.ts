@@ -19,6 +19,7 @@ export function useAccountEditor(options: {
   const notes = shallowRef('')
   const supplier = shallowRef('')
   const manualExpiresAt = shallowRef<string | null>(null)
+  const platformIcon = shallowRef<string>()
   const schedulingEnabled = shallowRef(true)
   const concurrencyLimit = shallowRef('')
   const weight = shallowRef('1')
@@ -34,6 +35,7 @@ export function useAccountEditor(options: {
     notes.value = account.notes ?? ''
     supplier.value = account.supplier ?? ''
     manualExpiresAt.value = account.manualExpiresAt
+    platformIcon.value = account.platformIcon ?? undefined
     proxyMode.value = 'preserve'
     proxyId.value = ''
     schedulingEnabled.value = account.enabled
@@ -56,6 +58,9 @@ export function useAccountEditor(options: {
     await saveAction.run(async () => {
       await updateAccount({
         connection,
+        platformIcon: platformIcon.value === (account.platformIcon ?? undefined)
+          ? undefined
+          : platformIcon.value ?? '',
         accountId: account.id,
         name: accountNameUpdate(name.value, account.name),
         notes: notes.value,
@@ -92,6 +97,7 @@ export function useAccountEditor(options: {
     notes,
     supplier,
     manualExpiresAt,
+    platformIcon,
     schedulingEnabled,
     concurrencyLimit,
     weight,

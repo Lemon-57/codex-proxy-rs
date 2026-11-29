@@ -737,14 +737,14 @@ WebSocket 在交付业务事件前合成的错误保留已确认的失败状态�
 
 ### 模型目录
 
-携带 `anthropic-version` 或 `x-api-key` 请求头时，`GET /v1/models` 返回 Messages 模型目录：
+携带 `anthropic-version` 请求头时，`GET /v1/models` 返回 Messages 模型目录：
 `{ data, first_id, last_id, has_more }`，单条模型使用 `type: "model"`、`id`、`display_name` 和 `created_at`
 列表与详情只展示当前 Key 的账号能通过 Messages 调用的模型及其别名。未知发布日期使用 Unix epoch，未知能力和 Token 上限为 null
 
 该格式支持 `after_id`、`before_id` 游标和 `limit`，默认每页 20 条，范围 1–1000；未知游标或无效限制返回 400
 `GET /v1/models/{model_id}` 使用同一显式协议头选择格式和错误合同，不根据 User-Agent 猜测协议
 
-使用 Bearer Key 并省略上述协议头时，`GET /v1/models` 返回 OpenAI 兼容列表 `{"object": "list", "data": [...]}`。混合分组得到当前 Key 可见的各平台模型并集，同名 ID 只出现一次。
+未携带 `anthropic-version` 时，`GET /v1/models` 返回 OpenAI 兼容列表 `{"object": "list", "data": [...]}`。`Authorization` 和 `x-api-key` 仅用于鉴权，不选择目录协议。混合分组得到当前 Key 可见的各平台模型并集，同名 ID 只出现一次。
 携带非空 `client_version` 查询参数时，返回 Codex 专用目录 `{"models": [...]}`
 
 OpenAI Provider 使用后台按账号发现的目录，客户端版本只选择输出格式。目录完整保留每个原生模型 JSON 对象，包括
@@ -1776,7 +1776,7 @@ RT-only 使用同一形状，提交 `refreshToken`，受保护的固定代理管
 管理端 RT 快捷入口支持填写账号邮箱并粘贴单个 RT，批量输入使用每行 `邮箱----RT`，邮箱随对应账号条目提交，缺失身份、格式错误及批次内重复在提交前拒绝
 不得把真实 token 写入日志、issue、fixture 或文档
 
-账号导入与首次 OAuth complete 可附带 `settings: { enabled, concurrencyLimit, weight, groupIds, name?, notes?, modelAccess? }`。
+账号导入与首次 OAuth complete 可附带 `settings: { enabled, concurrencyLimit, weight, groupIds, name?, notes?, modelAccess?, platformIcon? }`。
 提供 `settings` 时前四项均必填，`concurrencyLimit: null` 继承运行参数，否则为 1–4294967295 的整数；
 `weight` 为 1–100，`groupIds` 为完整分组集合。设置应用于本次导入的全部账号，包括匹配到的已有账号，
 与凭据在同一事务内提交；分组不存在时整次回滚。省略 `settings` 时新账号使用默认设置并保持未分组，
@@ -1786,6 +1786,10 @@ RT-only 使用同一形状，提交 `refreshToken`，受保护的固定代理管
 可选 `name` 与编辑名称使用相同的长度和控制字符约束，仅在单份导入数据解析出一个账号时覆盖名称。
 省略、`null`、留空或多账号导入均保留导入数据或服务商提供的名称；管理端批量导入不提交 `name`。
 API Key 账号未指定名称时默认使用「密钥账号」
+
+账号可在导入、首次 OAuth complete 的 `settings.platformIcon` 或编辑的 `platformIcon` 选择管理端内置的单色品牌图标（例如 `DeepSeek`）。
+选择仅作用于本次操作的账号，与上游地址无关。省略字段或 `null` 保留已有选择，新账号使用默认图标；空字符串恢复 Provider 默认图标。
+连接变更、凭据刷新和重新授权保留账号图标。账号列表和详情的 `platformIcon` 返回当前选择，默认时为 `null`
 
 账号列表的每个 item 返回轻量 `groups: [{ id, name, enabled }]`
 
@@ -3203,7 +3207,8 @@ Antigravity 的展示名取自请求时已观测到的 Google 套餐描述，快
 ### 卡片洞察查询
 
 请求健康、响应性能、成本效率与热点诊断分别查询自己的路由；性能和成本按选中的 `metric` 查询，诊断按 `dimension` 查询。
-各分项接口均支持时间范围和平台筛选。
+各分项接口均支持时间范围和平台筛选。诊断的 `provider` 维度按实际路由平台分组；
+模型项的 `providers` 列出当前筛选范围内出现的平台，同名模型合并为一行。账号项返回所属平台和当前自定义图标 `platformIcon`，未设置时使用平台默认图标。
 `overview` 返回完整洞察，管理端卡片使用分项接口
 
 健康、性能与成本接口返回 `analytics`、`granularity`、`metric` 和 `data`。

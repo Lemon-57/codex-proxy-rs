@@ -71,7 +71,7 @@ pub(super) async fn stream_failure(
 }
 
 #[tokio::test]
-async fn bare_websocket_bad_request_offers_http_error_only_for_native_responses_sse() {
+async fn bare_websocket_bad_request_offers_http_error_for_responses_and_chat_sse() {
     use ClientTransport::{HttpJson, HttpSse, WebSocket};
     use gateway_protocol::openai::RESPONSES_PATH;
 
@@ -87,7 +87,7 @@ async fn bare_websocket_bad_request_offers_http_error_only_for_native_responses_
         (RESPONSES_PATH, HttpSse, &bad_request, true),
         (RESPONSES_PATH, WebSocket, &bad_request, false),
         (RESPONSES_PATH, HttpJson, &bad_request, false),
-        ("/v1/chat/completions", HttpSse, &bad_request, false),
+        ("/v1/chat/completions", HttpSse, &bad_request, true),
         (RESPONSES_PATH, HttpSse, &no_status, false),
         (RESPONSES_PATH, HttpSse, &response_failed, false),
         (RESPONSES_PATH, HttpSse, &capacity, false),

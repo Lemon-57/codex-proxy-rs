@@ -366,13 +366,13 @@ impl AccountStore for PgAdminAccountStore {
         let item_ids = page
             .accounts
             .iter()
-            .map(|account| account.id.clone())
+            .map(|(account, _)| account.id.clone())
             .collect::<Vec<_>>();
         let mut groups_by_account = self.account_groups_by_account(&item_ids).await?;
         let items = page
             .accounts
             .into_iter()
-            .map(|summary| {
+            .map(|(summary, platform_icon)| {
                 let account_id = summary.id.clone();
                 let projection = account_status_projection(
                     &summary,
@@ -382,6 +382,7 @@ impl AccountStore for PgAdminAccountStore {
                 let mut account = admin_account_record(summary)?;
                 account.groups = groups_by_account.remove(&account_id).unwrap_or_default();
                 Ok(AccountPageItem {
+                    platform_icon,
                     protection_rules: runtime
                         .protection_rules
                         .get(&account.id)
@@ -428,12 +429,14 @@ impl AccountStore for PgAdminAccountStore {
             .await?;
         let mut account = admin_account_record(record.summary)?;
         account.groups = groups.remove(&account_id).unwrap_or_default();
-        let (default_concurrency, default_concurrency_rules): (
+        let (default_concurrency, default_concurrency_rules, platform_icon): (
             i64,
             sqlx::types::Json<gateway_core::account::AccountConcurrencyDefaults>,
+            Option<String>,
         ) = sqlx::query_as(
-            "select max_concurrent_per_account, default_concurrency_rules_json from runtime_settings where id = 1",
+            "select s.max_concurrent_per_account, s.default_concurrency_rules_json, (select a.platform_icon from provider_accounts a where a.id = $1) from runtime_settings s where s.id = 1",
         )
+        .bind(&account_id)
         .fetch_one(&self.pool)
         .await
         .map_err(|source| {
@@ -457,6 +460,7 @@ impl AccountStore for PgAdminAccountStore {
             )
         })?;
         Ok(Some(AccountPageItem {
+            platform_icon,
             protection_rules: runtime
                 .protection_rules
                 .get(&account_id)
@@ -723,6 +727,9 @@ impl AccountStore for PgAdminAccountStore {
         if command.manual_expires_at.is_some() {
             changed_fields.push("manual_expires_at".to_owned());
         }
+        if command.platform_icon.is_some() {
+            changed_fields.push("platform_icon".to_owned());
+        }
         if command.notes.is_some() {
             changed_fields.push("notes".to_owned());
         }
@@ -737,6 +744,7 @@ impl AccountStore for PgAdminAccountStore {
                 quota_settings: None,
                 auto_use_quota_credits: None,
                 name: command.name,
+                platform_icon: command.platform_icon,
                 notes: command.notes,
                 supplier: command.supplier,
                 manual_starts_at: command.manual_starts_at,
@@ -854,6 +862,7 @@ impl AccountStore for PgAdminAccountStore {
                 quota_settings: command.quota_settings,
                 auto_use_quota_credits: command.auto_use_quota_credits,
                 name: None,
+                platform_icon: None,
                 notes: None,
                 enabled: command.enabled,
                 concurrency_limit: command.concurrency_limit,
@@ -998,6 +1007,9 @@ pub(super) fn prepare_import(
     if let Some(settings) = &settings {
         changed_fields
             .extend(["enabled", "concurrency_limit", "weight", "group_ids"].map(str::to_owned));
+        if settings.platform_icon.is_some() {
+            changed_fields.push("platform_icon".to_owned());
+        }
         if settings.notes.is_some() {
             changed_fields.push("notes".to_owned());
         }
@@ -1091,6 +1103,9 @@ pub(super) fn prepare_rotation(
         }
         if settings.outbound_proxy.is_some() {
             changed_fields.push("outbound_proxy".to_owned());
+        }
+        if settings.platform_icon.is_some() {
+            changed_fields.push("platform_icon".to_owned());
         }
         if settings.notes.is_some() {
             changed_fields.push("notes".to_owned());

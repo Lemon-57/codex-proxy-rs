@@ -42,6 +42,7 @@ pub struct ProviderAccountCapabilities {
 /// 导入时应用的账号设置；名称只覆盖单账号导入，其余设置统一应用
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AccountImportSettings {
+    pub platform_icon: Option<String>,
     pub name: Option<String>,
     pub notes: Option<String>,
     pub enabled: bool,
@@ -241,6 +242,7 @@ pub struct AccountPage {
 /// 同一状态快照下的账号事实与唯一状态投影
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AccountPageItem {
+    pub platform_icon: Option<String>,
     pub protection_rules: Vec<gateway_core::account::AccountProtectionMatch>,
     pub account: AccountRecord,
     pub projection: AccountStatusProjection,
@@ -262,6 +264,7 @@ pub struct UpdateAccount {
     pub supplier: Option<String>,
     pub manual_starts_at: Option<Option<DateTime<Utc>>>,
     pub manual_expires_at: Option<Option<DateTime<Utc>>>,
+    pub platform_icon: Option<String>,
     pub account_id: String,
     /// 缺省保留名称，空字符串清除名称并使用邮箱展示
     pub name: Option<String>,

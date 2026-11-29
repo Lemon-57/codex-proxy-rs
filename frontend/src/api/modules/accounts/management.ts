@@ -64,6 +64,7 @@ export interface AccountConnectionUpdate {
 interface AccountUpdateParam {
   supplier?: string
   manualExpiresAt?: string
+  platformIcon?: string
   connection?: AccountConnectionUpdate
   outboundProxyId?: string
   accountId: string

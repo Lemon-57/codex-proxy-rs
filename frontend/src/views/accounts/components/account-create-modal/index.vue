@@ -136,7 +136,7 @@ async function continueToImport() {
             size="sm"
           />
           <ProviderIconGroup
-            :provider="account.provider"
+            :platform-icon="account.platformIcon" :provider="account.provider"
             :authentication-kind="account.authenticationKind"
           />
           <ZIconButton

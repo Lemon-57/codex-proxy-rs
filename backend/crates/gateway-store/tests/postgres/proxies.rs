@@ -432,6 +432,7 @@ fn update(account_id: &str, selection: AccountProxySelection) -> UpdateAccount {
         supplier: None,
         manual_starts_at: None,
         manual_expires_at: None,
+        platform_icon: None,
         name: None,
         notes: None,
         model_access: Default::default(),

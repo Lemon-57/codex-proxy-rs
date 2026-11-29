@@ -16,7 +16,7 @@ pub(crate) async fn provider_account_usage(
     // 账号卡片先确定有限候选，避免为少量账号聚合整个历史范围
     // 显式投影保持共享库新增账号列时的预编译查询结果类型
     let mut statement = QueryBuilder::<Postgres>::new(
-        "select pa.id, pa.provider_kind, pa.authentication_kind, pa.name, pa.email, pa.notes, pa.plan_type from provider_accounts pa",
+        "select pa.id, pa.provider_kind, pa.authentication_kind, pa.name, pa.email, pa.platform_icon as platform_icon, pa.notes, pa.plan_type from provider_accounts pa",
     );
     if let Some(account_ids) = &query.account_ids {
         statement
@@ -88,6 +88,7 @@ pub(crate) async fn provider_account_usage(
             authentication_kind: get(&row, "authentication_kind")?,
             name: get(&row, "name")?,
             email: get(&row, "email")?,
+            platform_icon: get(&row, "platform_icon")?,
             notes: get(&row, "notes")?,
             plan_type: get(&row, "plan_type")?,
             request_count: state.count("completed_request_count"),

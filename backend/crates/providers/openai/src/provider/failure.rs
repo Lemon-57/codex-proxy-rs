@@ -138,7 +138,7 @@ fn is_replaceable_prelude(event: &ProviderEvent) -> bool {
         })
 }
 
-/// WS 拒绝请求时也保留原始 error 对象，供原生 Responses 在 HTTP 首字节前交付
+/// WS 拒绝请求时也保留原始 error 对象，供 Responses 与 Chat Completions 在 HTTP 首字节前交付
 pub(super) fn with_atomic_failure_events(
     mut error: ProviderError,
     events: Vec<ProviderEvent>,
@@ -148,7 +148,10 @@ pub(super) fn with_atomic_failure_events(
         && error.upstream_status() == Some(400)
         && error.retry_is_prohibited()
         && context.client_transport() == gateway_core::engine::execution::ClientTransport::HttpSse
-        && context.endpoint() == gateway_protocol::openai::RESPONSES_PATH
+        && matches!(
+            context.endpoint(),
+            gateway_protocol::openai::RESPONSES_PATH | "/v1/chat/completions"
+        )
         && let [event] = events.as_slice()
         && let Some(wire) = event.wire_event()
         && wire.raw_websocket_message().is_some()
