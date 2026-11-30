@@ -1,12 +1,12 @@
-//! 合成系统提示并改写 Cloud Code 身份字段，其他字段保留原始 JSON 字节
+//! 合成系统提示、处理思考签名并改写 Cloud Code 身份字段，其他字段保留原始 JSON 字节
 
-use serde::{
-    Deserialize, Deserializer,
-    de::{MapAccess, Visitor},
-};
+use serde::Deserialize;
 use serde_json::value::RawValue;
 
-use super::unsent;
+use super::{
+    json::{Edit, Fields, edit_object},
+    unsent,
+};
 use gateway_core::error::{ProviderError, ProviderErrorKind};
 
 const CALLER_MANAGED_BRIDGE: &str = concat!(
@@ -31,6 +31,7 @@ pub(super) fn request_body(
     body: &[u8],
     instruction: Option<&RawValue>,
     count: bool,
+    model: Option<&str>,
 ) -> Result<Box<RawValue>, ProviderError> {
     let rewrite = || {
         let raw: &RawValue = serde_json::from_slice(body)?;
@@ -52,7 +53,7 @@ pub(super) fn request_body(
         if let Some(sys) = instruction.as_deref() {
             trailing.push(("systemInstruction", sys));
         }
-        edit_object(
+        edit_object_multi(
             raw,
             |name, value| {
                 if (instruction.is_some()
@@ -72,12 +73,20 @@ pub(super) fn request_body(
                 {
                     return Ok(Edit::Remove);
                 }
-                if name == "contents"
-                    && !moved_client_parts.is_empty()
-                    && value.get().starts_with('[')
-                {
-                    return build_prepended_contents(Some(value), &moved_client_parts)
-                        .map(Edit::Replace);
+                if name == "contents" {
+                    let prepared = super::signatures::prepare_contents(value, model)?;
+                    if !moved_client_parts.is_empty() {
+                        let current = match &prepared {
+                            Edit::Replace(replaced) => replaced.as_ref(),
+                            Edit::Keep => value,
+                            Edit::Remove => return Ok(Edit::Remove),
+                        };
+                        if current.get().starts_with('[') {
+                            return build_prepended_contents(Some(current), &moved_client_parts)
+                                .map(Edit::Replace);
+                        }
+                    }
+                    return Ok(prepared);
                 }
                 if name == "labels" && value.get().starts_with('{') {
                     // CLI Gateway 添加的产品归属标识不属于个人 OAuth 身份；会话和业务标签保留
@@ -97,7 +106,7 @@ pub(super) fn request_body(
                                 },
                             )
                         },
-                        &[],
+                        None,
                     )
                     .map(Edit::Replace);
                 }
@@ -499,7 +508,7 @@ fn strip_billing_headers_from_part(
                 Edit::Keep
             })
         },
-        &[],
+        None,
     )
     .map(Some)
 }
@@ -516,13 +525,7 @@ fn is_powered_by_opener(lower: &str) -> bool {
     lower.starts_with("you are ") && lower.contains("powered by ")
 }
 
-enum Edit {
-    Keep,
-    Remove,
-    Replace(Box<RawValue>),
-}
-
-fn edit_object(
+fn edit_object_multi(
     body: &RawValue,
     mut edit: impl FnMut(&str, &RawValue) -> Result<Edit, serde_json::Error>,
     append: &[(&str, &RawValue)],
@@ -567,29 +570,4 @@ fn edit_object(
     }
     output.push_str(&json[cursor..]);
     RawValue::from_string(output)
-}
-
-// 保留顺序和重复字段；身份字段的重复项也必须全部处理，不能被 Map 的最后值语义遗漏
-struct Fields<'a>(Vec<(String, &'a RawValue)>);
-
-impl<'de> Deserialize<'de> for Fields<'de> {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct ObjectVisitor;
-        impl<'de> Visitor<'de> for ObjectVisitor {
-            type Value = Fields<'de>;
-
-            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                formatter.write_str("a JSON object")
-            }
-
-            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
-                let mut fields = Vec::new();
-                while let Some(name) = map.next_key()? {
-                    fields.push((name, map.next_value()?));
-                }
-                Ok(Fields(fields))
-            }
-        }
-        deserializer.deserialize_map(ObjectVisitor)
-    }
 }
