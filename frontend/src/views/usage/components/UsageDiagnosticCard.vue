@@ -1,6 +1,4 @@
 <script setup lang="ts">
-import type { TableColumnSize } from '@codex-proxy/ui'
-
 import type { getUsageRecordInsightsDiagnostics } from '@/api'
 import { defineTableColumns, ZCard, ZEmpty, ZSegmented, ZTable } from '@codex-proxy/ui'
 import { CornerDownRight } from '@lucide/vue'
@@ -60,21 +58,12 @@ const resultDimensionLabel = computed(
   () => dimensionOptions.value.find(option => option.value === resultDimension.value)?.label ?? t('usage.diagnostics.dimensions'),
 )
 
-const dimensionNameSizes: Record<string, TableColumnSize> = {
-  model: 'md',
-  account: 'sm',
-  apiKey: 'md',
-  provider: 'md',
-  transport: 'sm',
-  failureClass: 'xl',
-}
-
 const diagnosticColumns = computed(() => defineTableColumns<DiagnosticDisplayItem>([
   {
     key: 'nameDisplay',
     label: t('usage.diagnostics.dimensions'),
     kind: 'custom',
-    size: dimensionNameSizes[resultDimension.value] ?? 'xl',
+    size: 'xl',
   },
   ...(['model', 'account'].includes(resultDimension.value)
     ? defineTableColumns<DiagnosticDisplayItem>([
@@ -83,7 +72,7 @@ const diagnosticColumns = computed(() => defineTableColumns<DiagnosticDisplayIte
           label: t('usage.fields.platformType'),
           kind: 'custom',
           align: 'center',
-          width: resultDimension.value === 'model'
+          minWidth: resultDimension.value === 'model'
             ? 72
             : 48,
         },
@@ -95,7 +84,7 @@ const diagnosticColumns = computed(() => defineTableColumns<DiagnosticDisplayIte
           key: 'accountPlanType',
           label: t('usage.fields.subscription'),
           kind: 'status',
-          minWidth: 50,
+          minWidth: 80,
         },
       ])
     : []),
@@ -103,28 +92,27 @@ const diagnosticColumns = computed(() => defineTableColumns<DiagnosticDisplayIte
     key: 'requestCount',
     label: t('usage.diagnostics.request'),
     kind: 'numeric',
-    width: 72,
-    fixedWidth: true,
+    minWidth: 72,
   },
   {
     key: 'errorCount',
     label: t('usage.health.errors'),
     kind: 'numeric',
     align: 'center',
-    minWidth: 48,
+    minWidth: 56,
   },
   {
     key: 'firstTokenP95Ms',
     label: t('usage.diagnostics.performance'),
     kind: 'numeric',
-    minWidth: 140,
-    fixedWidth: resultDimension.value === 'account',
+    minWidth: 132,
   },
   {
     key: 'estimatedCost',
     label: t('usage.fields.cost'),
     kind: 'numeric',
-    minWidth: 96,
+    minWidth: 80,
+    formatter: (_, row) => formatUsd(row.estimatedCost),
   },
 ]))
 
@@ -198,7 +186,7 @@ function diagnosticNameDisplay(name: string) {
             show-platform-label
             size="sm"
           />
-          <div v-else class="inline-grid max-w-full min-w-0 gap-1" :title="row.nameDisplay.full">
+          <div v-else class="inline-grid max-w-full min-w-0 gap-1">
             <code
               class="block max-w-full truncate font-mono text-z-sm leading-none font-heavy text-z-text"
             >
@@ -248,7 +236,6 @@ function diagnosticNameDisplay(name: string) {
         <template #requestCount="{ row }">
           <span
             class="grid justify-items-end gap-1 font-mono leading-none tabular-nums"
-            :title="t('usage.diagnostics.successful', { count: formatCompactNumber(row.successCount) })"
           >
             <strong class="font-bold text-z-text">
               {{ formatCompactNumber(row.requestCount) }}
@@ -264,7 +251,6 @@ function diagnosticNameDisplay(name: string) {
             class="font-mono font-bold tabular-nums"
             :class="row.errorCount > 0 ? 'text-z-error-text' : 'text-z-text-quaternary'"
             :aria-label="t('usage.diagnostics.errors', { count: formatCompactNumber(row.errorCount) })"
-            :title="t('usage.diagnostics.errorRate', { rate: formatPercent(row.errorRate) })"
           >
             {{ formatCompactNumber(row.errorCount) }}
           </strong>
@@ -273,7 +259,6 @@ function diagnosticNameDisplay(name: string) {
         <template #firstTokenP95Ms="{ row }">
           <div
             class="grid justify-items-end gap-1 font-mono leading-none whitespace-nowrap tabular-nums"
-            :title="t('usage.diagnostics.retryRate', { rate: formatPercent(row.retryRate) })"
           >
             <span class="inline-flex items-baseline gap-1.5">
               <small class="text-[10px] font-emphasis text-z-text-quaternary">TTFT</small>
@@ -290,9 +275,9 @@ function diagnosticNameDisplay(name: string) {
           </div>
         </template>
 
-        <template #estimatedCost="{ row }">
-          <span class="font-mono font-bold tabular-nums text-z-green-text">
-            {{ formatUsd(row.estimatedCost) }}
+        <template #estimatedCost="{ displayValue }">
+          <span class="block truncate font-mono font-bold tabular-nums text-z-green-text">
+            {{ displayValue }}
           </span>
         </template>
       </ZTable>

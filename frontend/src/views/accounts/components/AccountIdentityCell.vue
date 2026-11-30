@@ -32,13 +32,6 @@ const displayTitle = computed(() => accountIdentityLabel(props.account))
 
 const visibleNotes = computed(() => props.showNotes ? props.account.notes : undefined)
 
-const identityTitle = computed(() => {
-  const email = emailText.value
-  return email && email !== displayTitle.value
-    ? `${displayTitle.value}\n${email}`
-    : displayTitle.value
-})
-
 const secondaryText = computed(() => {
   if (visibleNotes.value)
     return visibleNotes.value
@@ -75,7 +68,7 @@ const avatarToneClass = computed(() => {
     </span>
     <div class="min-w-0 flex-1">
       <div class="flex min-w-0 items-center gap-2">
-        <span class="min-w-0 truncate text-z font-heavy text-z-text" :title="identityTitle">
+        <span class="min-w-0 truncate text-z font-heavy text-z-text">
           {{ displayTitle }}
         </span>
         <AccountPlanBadge v-if="showPlan" class="shrink-0" :upstream="account.upstream" :authentication-kind="account.authenticationKind" :plan-type="account.planType" :plan-type-display="account.planTypeDisplay" size="sm" />
