@@ -552,6 +552,7 @@ fn json_depth(value: &Value, cap: usize) -> usize {
 }
 
 /// 构建严格脱敏的结构化诊断摘要（绝不包含用户明文、原文片段或未加盐 SHA-256）
+#[allow(dead_code)]
 pub(crate) fn build_redacted_diagnostic_json(
     model: &str,
     operation: &str,
@@ -559,6 +560,26 @@ pub(crate) fn build_redacted_diagnostic_json(
     inbound_body: &[u8],
     content_hmac: &str,
     tenant_hash: &str,
+) -> String {
+    build_redacted_diagnostic_json_with_version(
+        model,
+        operation,
+        event_kind,
+        inbound_body,
+        content_hmac,
+        tenant_hash,
+        REWRITE_PROFILE_VERSION,
+    )
+}
+
+pub(crate) fn build_redacted_diagnostic_json_with_version(
+    model: &str,
+    operation: &str,
+    event_kind: &str,
+    inbound_body: &[u8],
+    content_hmac: &str,
+    tenant_hash: &str,
+    rewrite_version: &str,
 ) -> String {
     let mut role_hist: BTreeMap<String, usize> = BTreeMap::new();
     let mut part_hist: BTreeMap<String, usize> = BTreeMap::new();
@@ -644,7 +665,7 @@ pub(crate) fn build_redacted_diagnostic_json(
         "inbound_hmac": &inbound_hmac[..24.min(inbound_hmac.len())],
         "model": model,
         "operation": operation,
-        "rewrite_version": REWRITE_PROFILE_VERSION,
+        "rewrite_version": rewrite_version,
         "size_bucket": size_bucket(inbound_body.len()),
         "role_hist": role_hist,
         "part_hist": part_hist,

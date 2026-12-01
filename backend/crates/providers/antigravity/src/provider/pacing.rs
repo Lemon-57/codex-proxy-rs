@@ -21,7 +21,6 @@ use std::{
 // 账号时间戳表超过该规模时顺手清理陈旧条目，保证进程内状态有界
 const PACER_PRUNE_THRESHOLD: usize = 1024;
 const PACER_STALE_AFTER: Duration = Duration::from_secs(600);
-const PACER_MAX_BACKLOG_SLOTS: u32 = 8;
 // 单条诊断样本的入站正文上限，超出直接跳过，避免内存目录膨胀
 const SAMPLE_MAX_INBOUND_BYTES: usize = 2 * 1024 * 1024;
 // 非 JSON 正文仅保留前缀，避免把大段二进制写入诊断目录
@@ -88,7 +87,6 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-// 只清理已过去足够久的时间点，尚未到达的节拍槽保持不动
 fn prune_stale(map: &mut BTreeMap<ProviderAccountId, Instant>, now: Instant) {
     if map.len() > PACER_PRUNE_THRESHOLD {
         map.retain(|_, at| now.saturating_duration_since(*at) < PACER_STALE_AFTER);
@@ -113,12 +111,38 @@ fn note(map: &Mutex<BTreeMap<ProviderAccountId, Instant>>, account: &ProviderAcc
     prune_stale(&mut guard, now);
 }
 
+struct AccountGate {
+    gate: Arc<tokio::sync::Mutex<Option<Instant>>>,
+    touched_at: Instant,
+}
+
+/// 单账号发送槽位预留凭证；仅在真正发起上游请求前提交，中途取消或失败自动释放且不推进时间槽
+pub(crate) struct PacingReservation {
+    guard: Option<tokio::sync::OwnedMutexGuard<Option<Instant>>>,
+    pacing: Duration,
+}
+
+impl PacingReservation {
+    pub(crate) const fn noop() -> Self {
+        Self {
+            guard: None,
+            pacing: Duration::ZERO,
+        }
+    }
+
+    pub(crate) fn commit(&mut self) {
+        if let Some(mut guard) = self.guard.take() {
+            *guard = Some(Instant::now() + self.pacing);
+        }
+    }
+}
+
 /// 进程内账号节拍状态，只影响选号偏好与发送时机，从不熔断、冷却或停用账号
 #[derive(Default)]
 pub(crate) struct AccountPacer {
     last_selected_at: Mutex<BTreeMap<ProviderAccountId, Instant>>,
-    next_allowed_at: Mutex<BTreeMap<ProviderAccountId, Instant>>,
     last_bare_429_at: Mutex<BTreeMap<ProviderAccountId, Instant>>,
+    gates: Mutex<BTreeMap<ProviderAccountId, AccountGate>>,
 }
 
 impl AccountPacer {
@@ -152,62 +176,54 @@ impl AccountPacer {
         note(&self.last_bare_429_at, account, now);
     }
 
-    /// 同一账号的上游发送按固定间隔串行占用时间槽；等待期间取消或超时会回滚尾槽位
+    /// 按账号 FIFO 串行获取发送门控并等待上一笔已提交发送的间隔到期；
+    /// 在调用返回值的 `commit()` 前绝不推进 `next_allowed_at`，任意阶段取消或超时零槽位泄漏
     pub(crate) async fn wait_turn(
         &self,
         account: &ProviderAccountId,
         pacing: Duration,
         cancel: &CancellationToken,
         deadline: Deadline,
-    ) -> Result<(), ProviderError> {
+    ) -> Result<PacingReservation, ProviderError> {
         if pacing.is_zero() {
-            return Ok(());
+            return Ok(PacingReservation::noop());
         }
-        let (wait_until, base_allowed, reserved_next) = {
-            let now = Instant::now();
-            let max_horizon = now + pacing.saturating_mul(PACER_MAX_BACKLOG_SLOTS);
-            let mut guard = lock(&self.next_allowed_at);
-            let base = guard.get(account).copied().unwrap_or(now).max(now);
-            let scheduled = base.min(max_horizon);
-            let reserved = scheduled + pacing;
-            guard.insert(account.clone(), reserved);
-            prune_stale(&mut guard, now);
-            (
-                (scheduled > now).then_some(tokio::time::Instant::from_std(scheduled)),
-                base,
-                reserved,
-            )
+        let gate = self.account_gate(account);
+        let guard = tokio::select! {
+            biased;
+            () = cancel.cancelled() => return Err(unsent(Kind::Cancelled)),
+            () = deadline.wait() => return Err(unsent(Kind::Timeout)),
+            guard = gate.lock_owned() => guard,
         };
-        if let Some(target) = wait_until {
-            let interrupted = tokio::select! {
+        if let Some(target) = (*guard).filter(|at| *at > Instant::now()) {
+            tokio::select! {
                 biased;
-                () = cancel.cancelled() => Some(Kind::Cancelled),
-                () = deadline.wait() => Some(Kind::Timeout),
-                () = tokio::time::sleep_until(target) => None,
-            };
-            if let Some(kind) = interrupted {
-                self.rollback_turn(account, base_allowed, reserved_next);
-                return Err(unsent(kind));
+                () = cancel.cancelled() => return Err(unsent(Kind::Cancelled)),
+                () = deadline.wait() => return Err(unsent(Kind::Timeout)),
+                () = tokio::time::sleep_until(tokio::time::Instant::from_std(target)) => {}
             }
         }
-        Ok(())
+        Ok(PacingReservation {
+            guard: Some(guard),
+            pacing,
+        })
     }
 
-    fn rollback_turn(
-        &self,
-        account: &ProviderAccountId,
-        base_allowed: Instant,
-        reserved_next: Instant,
-    ) {
+    fn account_gate(&self, account: &ProviderAccountId) -> Arc<tokio::sync::Mutex<Option<Instant>>> {
         let now = Instant::now();
-        let mut guard = lock(&self.next_allowed_at);
-        if guard.get(account).copied() == Some(reserved_next) {
-            if base_allowed > now {
-                guard.insert(account.clone(), base_allowed);
-            } else {
-                guard.remove(account);
-            }
+        let mut gates = lock(&self.gates);
+        if gates.len() > PACER_PRUNE_THRESHOLD {
+            gates.retain(|_, entry| {
+                now.saturating_duration_since(entry.touched_at) < PACER_STALE_AFTER
+                    || entry.gate.try_lock().is_err()
+            });
         }
+        let entry = gates.entry(account.clone()).or_insert_with(|| AccountGate {
+            gate: Arc::new(tokio::sync::Mutex::new(None)),
+            touched_at: now,
+        });
+        entry.touched_at = now;
+        entry.gate.clone()
     }
 }
 
@@ -222,7 +238,6 @@ pub(crate) struct Bare429Sample<'a> {
     pub(crate) content_hmac: &'a str,
     pub(crate) upstream_status: Option<u16>,
     pub(crate) upstream_error: Option<&'a str>,
-    pub(crate) structural_summary: &'a str,
     pub(crate) inbound_body: &'a [u8],
     pub(crate) include_body: bool,
     /// 写盘前从整份样本中抹去的敏感字符串，例如本次请求使用的访问令牌
@@ -251,15 +266,20 @@ impl Bare429SampleCapture {
         }))
     }
 
-    /// 同步完成去重与配额预占，文件写入交给阻塞线程池，任何失败都不影响数据面
-    pub(crate) fn try_capture(self: &Arc<Self>, sample: &Bare429Sample<'_>) {
+    /// 先做 O(1) 配额与去重预占，仅在命中采集名额时才构造结构摘要并异步落盘
+    pub(crate) fn try_capture(
+        self: &Arc<Self>,
+        sample: &Bare429Sample<'_>,
+        build_summary: impl FnOnce() -> String,
+    ) {
         if sample.inbound_body.len() > SAMPLE_MAX_INBOUND_BYTES {
             return;
         }
         let Some(slot) = self.reserve(sample.content_hmac) else {
             return;
         };
-        let Some(payload) = render(sample) else {
+        let summary_json = build_summary();
+        let Some(payload) = render(sample, &summary_json) else {
             return;
         };
         let file_name = format!(
@@ -307,8 +327,8 @@ fn hmac_prefix(content_hmac: &str) -> String {
         .collect()
 }
 
-fn render(sample: &Bare429Sample<'_>) -> Option<Vec<u8>> {
-    let summary = serde_json::from_str::<Value>(sample.structural_summary).unwrap_or(Value::Null);
+fn render(sample: &Bare429Sample<'_>, summary_json: &str) -> Option<Vec<u8>> {
+    let summary = serde_json::from_str::<Value>(summary_json).unwrap_or(Value::Null);
     let mut document = json!({
         "ts": unix_seconds(),
         "model": sample.model,

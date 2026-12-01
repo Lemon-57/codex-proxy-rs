@@ -152,11 +152,43 @@ impl AntigravityProvider {
                 if requests_search != search {
                     return Err(ProviderError::invalid_request("Middleware changed the required web search after model selection."));
                 }
+                let is_diagnostic_probe =
+                    terminal_context.account_eligibility() == AccountEligibilityPolicy::BypassForDiagnostic;
+                // 在 Chat 翻译和原生请求构建前统一计算按账号隔离的会话键，防止切号分流时
+                // Chat 路径把原绑定账号的 sessionId 写入新账号请求体
+                let isolated_affinity = if search
+                    || is_diagnostic_probe
+                    || matches!(operation, Operation::CountTokens(_))
+                {
+                    None
+                } else {
+                    match affinity.as_ref() {
+                        Some(key) if !account_switched && !wire_compat.normalize_wire_format => {
+                            Some(key.clone())
+                        }
+                        Some(key) => {
+                            let digest = super::refusal_guard::keyed_hmac_hex(
+                                "agy-session-account/v1",
+                                format!(
+                                    "{}\x1f{}",
+                                    selected_account_id.as_str(),
+                                    key.expose_to_store()
+                                )
+                                .as_bytes(),
+                            );
+                            gateway_core::provider_ports::ProviderSessionAffinityKey::try_new(
+                                digest,
+                            )
+                            .ok()
+                        }
+                        None => None,
+                    }
+                };
                 let (operation, translator, count_translator) = if matches!(operation, Operation::CountTokens(_)) {
                     let (operation, translator) = super::count::prepare(operation, &terminal_context)?;
                     (operation, None, translator)
                 } else {
-                    let (operation, translator) = super::chat::prepare(operation, &terminal_context, affinity.as_ref())?;
+                    let (operation, translator) = super::chat::prepare(operation, &terminal_context, isolated_affinity.as_ref())?;
                     (operation, translator, None)
                 };
                 let headers = crate::transport::request_headers(&operation, headers, selected.account_switch);
@@ -184,8 +216,6 @@ impl AntigravityProvider {
                         .map(str::to_owned),
                     _ => None,
                 };
-                let is_diagnostic_probe =
-                    terminal_context.account_eligibility() == AccountEligibilityPolicy::BypassForDiagnostic;
                 let guard_eligible = !counted
                     && !search
                     && !is_diagnostic_probe
@@ -214,26 +244,8 @@ impl AntigravityProvider {
                 let derived_session_id = if counted || search || is_diagnostic_probe {
                     None
                 } else {
-                    match affinity.as_ref() {
-                        Some(key) if !account_switched => {
-                            Some(super::affinity::upstream_session_id(key))
-                        }
-                        Some(key) => {
-                            let digest = super::refusal_guard::keyed_hmac_hex(
-                                "agy-session-switch/v1",
-                                format!(
-                                    "{}\x1f{}",
-                                    selected_account_id.as_str(),
-                                    key.expose_to_store()
-                                )
-                                .as_bytes(),
-                            );
-                            gateway_core::provider_ports::ProviderSessionAffinityKey::try_new(
-                                digest,
-                            )
-                            .ok()
-                            .map(|isolated| super::affinity::upstream_session_id(&isolated))
-                        }
+                    match isolated_affinity.as_ref() {
+                        Some(key) => Some(super::affinity::upstream_session_id(key)),
                         None if wire_compat.normalize_wire_format => {
                             let scope = trusted_tenant.as_deref().unwrap_or(client_key_ref.as_str());
                             let digest = super::refusal_guard::keyed_hmac_hex(
@@ -356,33 +368,36 @@ impl AntigravityProvider {
                                         &fallback_key
                                     }
                                 };
-                                let structural_summary =
-                                    super::refusal_guard::build_redacted_diagnostic_json(
-                                        model.as_str(),
-                                        guard_op_name,
-                                        "upstream_bare_429",
-                                        &body,
-                                        &key.content_hmac,
-                                        &key.tenant_hash,
-                                    );
                                 let redact_ref = redact_token.as_deref();
-                                capture.try_capture(&super::pacing::Bare429Sample {
-                                    model: model.as_str(),
-                                    account_id: selected_account_id.as_str(),
-                                    downstream_stream: stream,
-                                    upstream_stream,
-                                    compat: wire_compat,
-                                    tenant_hash: &key.tenant_hash,
-                                    content_hmac: &key.content_hmac,
-                                    upstream_status: recorded.upstream_status(),
-                                    upstream_error: recorded
-                                        .raw_upstream_error()
-                                        .map(gateway_core::error::RawUpstreamError::as_str),
-                                    structural_summary: &structural_summary,
-                                    inbound_body: &body,
-                                    include_body: sample_include_body,
-                                    redact: redact_ref.as_slice(),
-                                });
+                                capture.try_capture(
+                                    &super::pacing::Bare429Sample {
+                                        model: model.as_str(),
+                                        account_id: selected_account_id.as_str(),
+                                        downstream_stream: stream,
+                                        upstream_stream,
+                                        compat: wire_compat,
+                                        tenant_hash: &key.tenant_hash,
+                                        content_hmac: &key.content_hmac,
+                                        upstream_status: recorded.upstream_status(),
+                                        upstream_error: recorded
+                                            .raw_upstream_error()
+                                            .map(gateway_core::error::RawUpstreamError::as_str),
+                                        inbound_body: &body,
+                                        include_body: sample_include_body,
+                                        redact: redact_ref.as_slice(),
+                                    },
+                                    || {
+                                        super::refusal_guard::build_redacted_diagnostic_json_with_version(
+                                            model.as_str(),
+                                            guard_op_name,
+                                            "upstream_bare_429",
+                                            &body,
+                                            &key.content_hmac,
+                                            &key.tenant_hash,
+                                            rewrite_version,
+                                        )
+                                    },
+                                );
                             }
                         }
                         if crate::transport::is_bare_generic_429(&recorded)
@@ -400,14 +415,16 @@ impl AntigravityProvider {
                                 .await;
                             let diag_guard = refusal_guard.clone();
                             let diag_kind = provider_kind.clone();
-                            let diag_payload = super::refusal_guard::build_redacted_diagnostic_json(
-                                model.as_str(),
-                                guard_op_name,
-                                "upstream_bare_429",
-                                &body,
-                                &key.content_hmac,
-                                &key.tenant_hash,
-                            );
+                            let diag_payload =
+                                super::refusal_guard::build_redacted_diagnostic_json_with_version(
+                                    model.as_str(),
+                                    guard_op_name,
+                                    "upstream_bare_429",
+                                    &body,
+                                    &key.content_hmac,
+                                    &key.tenant_hash,
+                                    rewrite_version,
+                                );
                             tokio::spawn(async move {
                                 let _ = diag_guard
                                     .append_redacted_diagnostic(
@@ -421,12 +438,20 @@ impl AntigravityProvider {
                         }
                         recorded
                     };
-                    // 单账号出站节拍在发送前等待，此时取消或超时都确定未发送
-                    if !counted && !is_diagnostic_probe && !account_pacing.is_zero() {
-                        pacer
-                            .wait_turn(&selected_account_id, account_pacing, &cancellation, deadline)
-                            .await?;
-                    }
+                    // 单账号出站节拍按 FIFO 门控在发送前等待，仅在确认发起上游 HTTP 请求前提交槽位
+                    let mut pacing_reservation =
+                        if !counted && !is_diagnostic_probe && !account_pacing.is_zero() {
+                            pacer
+                                .wait_turn(
+                                    &selected_account_id,
+                                    account_pacing,
+                                    &cancellation,
+                                    deadline,
+                                )
+                                .await?
+                        } else {
+                            super::pacing::PacingReservation::noop()
+                        };
                     let response = tokio::select! {
                         biased;
                         _ = cancellation.cancelled() => Err(ProviderError::new(Kind::Cancelled, UpstreamSendState::Ambiguous)),
@@ -441,6 +466,7 @@ impl AntigravityProvider {
                                 // 固定探测使用该账号实际授权的项目，包括尚无公开目录的停用账号
                                 None => resource.account_info(token).await?.project,
                             };
+                            pacing_reservation.commit();
                             resource
                                 .generate_with_options(&project, model.as_str(), token, &body, mode, &headers, gen_options)
                                 .await

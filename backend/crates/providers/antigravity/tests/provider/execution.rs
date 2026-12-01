@@ -837,7 +837,7 @@ async fn chat_direct_genai_keeps_json_sse_usage_and_releases_the_native_lease() 
             let terminal = event
                 .canonical_facts()
                 .iter()
-                .any(|fact| matches!(fact, GatewayEvent::Completed(_)));
+                .any(|fact| matches!(fact, gateway_core::event::GatewayEvent::Completed(_)));
             for event in stream.translate_native_response(event, terminal).unwrap() {
                 assert!(!event.prefers_websocket_reconnect());
                 assert!(event.session_update().is_none());
@@ -1865,4 +1865,238 @@ async fn cancelling_during_account_pacing_wait_returns_not_sent_without_hitting_
     assert!(third_started.elapsed() < Duration::from_millis(120));
     released(&fixture).await;
     server.verify().await;
+}
+
+#[tokio::test]
+async fn chat_protocol_account_switch_isolates_session_id_and_tags_v2_rewrite_version() {
+    use super::affinity::session_request;
+    use crate::{
+        provider::pacing::RuntimeTuningPolicy, support::context_with_scope,
+        transport::WireCompatOptions,
+    };
+    use gateway_core::{
+        account::{AccountAffinity, AccountSelectionPolicy, RotationStrategy},
+        engine::{ModelRequestId, RequestAttemptContext},
+        lifecycle::CancellationToken,
+        policy::ClientApiKeyId,
+    };
+    use gateway_protocol::chat_completions::CHAT_PROTOCOL;
+    use std::num::NonZeroU32;
+    use wiremock::matchers::query_param;
+
+    const BARE_BODY: &str = r#"{"error":{"code":429,"message":"Resource has been exhausted (e.g. check quota).","status":"RESOURCE_EXHAUSTED"}}"#;
+    let sse_ok = "data: {\"response\":{\"responseId\":\"chat-r1\",\"candidates\":[{\"index\":0,\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"hello chat\"}]},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":6,\"candidatesTokenCount\":2,\"totalTokenCount\":8}}}\n\n";
+
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1internal:streamGenerateContent"))
+        .and(query_param("alt", "sse"))
+        .and(header("authorization", "Bearer fixture-access"))
+        .respond_with(ResponseTemplate::new(429).set_body_raw(BARE_BODY, "application/json"))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/v1internal:streamGenerateContent"))
+        .and(query_param("alt", "sse"))
+        .and(header("authorization", "Bearer standby-access"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(sse_ok, "text/event-stream"))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let dir = tempfile::tempdir().unwrap();
+    let fixture = Fixture::with_accounts_and_tuning(
+        &server.uri(),
+        &["fixture", "standby"],
+        RuntimeTuningPolicy {
+            wire_compat: WireCompatOptions {
+                force_upstream_sse: true,
+                normalize_wire_format: true,
+            },
+            bare429_soft_avoid: Duration::from_secs(5),
+            sample_capture_dir: Some(dir.path().to_path_buf()),
+            sample_capture_max: 1,
+            sample_capture_include_body: false,
+            ..Default::default()
+        },
+    );
+
+    let make_chat_req = || {
+        session_request(
+            CHAT_PROTOCOL,
+            json!({
+                "model": "fixture-model",
+                "messages": [{"role": "user", "content": "ping"}],
+                "stream": false
+            }),
+            json!({"headers": {"x-http-session-id": "chat-session-shared"}}),
+        )
+    };
+    let make_ctx = |req_id: &str| {
+        context_with_scope(
+            RequestAttemptContext::new(
+                ModelRequestId::new(req_id).unwrap(),
+                ClientApiKeyId::new("key_fixture").unwrap(),
+            ),
+            AccountSelectionPolicy::new(RotationStrategy::RoundRobin, NonZeroU32::new(4).unwrap())
+                .with_account_affinity(AccountAffinity::Preferred),
+            CancellationToken::new(),
+            fixture.store.account_scope(),
+        )
+    };
+
+    // 第 1 次绑定 acct_fixture 并触发裸 429
+    let first = fixture
+        .provider
+        .clone()
+        .execute(make_chat_req(), make_ctx("req_chat_1"))
+        .await
+        .unwrap();
+    assert_eq!(first.metadata().provider_account_id().as_str(), "acct_fixture");
+    assert_eq!(
+        first.try_collect::<Vec<_>>().await.unwrap_err().kind(),
+        ProviderErrorKind::RateLimited
+    );
+    released(&fixture).await;
+
+    // 第 2 次在 Preferred 软避让下切至 acct_standby（account_switch = true）并经强制 SSE 聚合 + Translator 投影返回完整 Chat JSON
+    let mut second = fixture
+        .provider
+        .clone()
+        .execute(make_chat_req(), make_ctx("req_chat_2"))
+        .await
+        .unwrap();
+    assert_eq!(
+        second.metadata().provider_account_id().as_str(),
+        "acct_standby"
+    );
+    let mut chat_frames = Vec::new();
+    while let Some(event) = second.next().await {
+        let event = event.unwrap();
+        let terminal = event
+            .canonical_facts()
+            .iter()
+            .any(|fact| matches!(fact, gateway_core::event::GatewayEvent::Completed(_)));
+        for translated in second.translate_native_response(event, terminal).unwrap() {
+            if let Some(frame) = translated.wire_event() {
+                assert_eq!(frame.protocol(), CHAT_PROTOCOL);
+                chat_frames.push(frame.raw_json_body().unwrap().to_vec());
+            }
+        }
+    }
+    assert_eq!(chat_frames.len(), 1);
+    let chat_json: serde_json::Value = serde_json::from_slice(&chat_frames[0]).unwrap();
+    assert_eq!(
+        chat_json["choices"][0]["message"]["content"],
+        "hello chat"
+    );
+    assert_eq!(chat_json["usage"]["total_tokens"], 8);
+    drop(second);
+    released(&fixture).await;
+
+    let requests = server.received_requests().await.unwrap();
+    assert_eq!(requests.len(), 2);
+    let env_a: serde_json::Value = serde_json::from_slice(&requests[0].body).unwrap();
+    let env_b: serde_json::Value = serde_json::from_slice(&requests[1].body).unwrap();
+    let sid_a = env_a["request"]["sessionId"].as_str().unwrap();
+    let sid_b = env_b["request"]["sessionId"].as_str().unwrap();
+    assert!(!sid_a.is_empty() && !sid_b.is_empty());
+    assert_ne!(
+        sid_a, sid_b,
+        "Chat path must isolate sessionId across accounts on account_switch"
+    );
+
+    let mut sample_files = Vec::new();
+    for _ in 0..50 {
+        sample_files = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("json"))
+            .collect();
+        if sample_files.len() == 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(sample_files.len(), 1);
+    let sample_doc: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&sample_files[0]).unwrap()).unwrap();
+    assert_eq!(
+        sample_doc["structural_summary"]["rewrite_version"],
+        "agy-sysuser-v2-sse-compat"
+    );
+    server.verify().await;
+}
+
+#[tokio::test]
+async fn fifo_account_pacer_spaces_ten_concurrent_requests_and_never_leaks_uncommitted_slot() {
+    use crate::provider::pacing::AccountPacer;
+    use gateway_core::{account::ProviderAccountId, lifecycle::Deadline};
+    use std::sync::{Arc, Mutex};
+
+    let pacer = Arc::new(AccountPacer::default());
+    let acct = ProviderAccountId::new("acct_pacer").unwrap();
+
+    // 模拟 wait_turn 已经返回 reservation，但进入实际 HTTP 发送前因取消/超时丢弃（未调用 commit）：
+    // 下一笔 5s 周期请求必须 0 延迟立即获准，绝不泄漏未来槽位
+    let uncommitted = pacer
+        .wait_turn(
+            &acct,
+            Duration::from_secs(5),
+            &CancellationToken::new(),
+            Deadline::default(),
+        )
+        .await
+        .unwrap();
+    drop(uncommitted);
+
+    let immediate_started = std::time::Instant::now();
+    let mut committed_probe = pacer
+        .wait_turn(
+            &acct,
+            Duration::from_millis(30),
+            &CancellationToken::new(),
+            Deadline::default(),
+        )
+        .await
+        .unwrap();
+    assert!(immediate_started.elapsed() < Duration::from_millis(50));
+    committed_probe.commit();
+    drop(committed_probe);
+    tokio::time::sleep(Duration::from_millis(35)).await;
+
+    // 10 个并发请求（超过旧实现 8 槽阈值）竞争同一账号门控，验证严格串行间隔且无同刻突发压缩
+    let stamps: Arc<Mutex<Vec<std::time::Instant>>> = Arc::new(Mutex::new(Vec::new()));
+    let pacing = Duration::from_millis(25);
+    let mut tasks = Vec::new();
+    for _ in 0..10 {
+        let pacer = pacer.clone();
+        let acct = acct.clone();
+        let stamps = stamps.clone();
+        tasks.push(tokio::spawn(async move {
+            let mut res = pacer
+                .wait_turn(&acct, pacing, &CancellationToken::new(), Deadline::default())
+                .await
+                .unwrap();
+            stamps.lock().unwrap().push(std::time::Instant::now());
+            res.commit();
+        }));
+    }
+    for task in tasks {
+        task.await.unwrap();
+    }
+    let recorded = stamps.lock().unwrap().clone();
+    assert_eq!(recorded.len(), 10);
+    for pair in recorded.windows(2) {
+        assert!(
+            pair[1].saturating_duration_since(pair[0]) >= Duration::from_millis(18),
+            "adjacent commits must not collapse into a simultaneous burst: {:?}",
+            pair[1].saturating_duration_since(pair[0])
+        );
+    }
+    assert!(
+        recorded[9].saturating_duration_since(recorded[0]) >= Duration::from_millis(200),
+        "10 paced requests must span 9 intervals"
+    );
 }
