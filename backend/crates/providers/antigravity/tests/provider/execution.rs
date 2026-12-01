@@ -1445,3 +1445,349 @@ async fn placeholder_only_stream_eof_emits_no_client_wire_skips_cooldown_and_pre
     upstream.verify().await;
     released(&fixture).await;
 }
+
+#[tokio::test]
+async fn bare_429_soft_avoids_aggregates_forced_upstream_sse_and_falls_back_when_all_avoided() {
+    use crate::{
+        provider::pacing::RuntimeTuningPolicy, support::context_with_scope,
+        transport::WireCompatOptions,
+    };
+    use gateway_core::event::GatewayEvent;
+    use wiremock::matchers::query_param;
+
+    const BARE_BODY: &str = r#"{"error":{"code":429,"message":"Resource has been exhausted (e.g. check quota).","status":"RESOURCE_EXHAUSTED"}}"#;
+
+    let server = MockServer::start().await;
+    let fixture = Fixture::with_accounts_and_tuning(
+        &server.uri(),
+        &["fixture", "standby"],
+        RuntimeTuningPolicy {
+            wire_compat: WireCompatOptions {
+                force_upstream_sse: true,
+                normalize_wire_format: true,
+            },
+            bare429_soft_avoid: Duration::from_secs(5),
+            ..Default::default()
+        },
+    );
+    let make_ctx = || {
+        context_with_scope(
+            RequestAttemptContext::new(
+                ModelRequestId::new("req_soft_avoid").unwrap(),
+                ClientApiKeyId::new("key_fixture").unwrap(),
+            )
+            .with_request_profile(Some(frozen_profile())),
+            AccountSelectionPolicy::new(RotationStrategy::Smart, NonZeroU32::MIN),
+            CancellationToken::new(),
+            fixture.store.account_scope(),
+        )
+    };
+    let sse_success = concat!(
+        "data: {\"response\":{\"responseId\":\"agg-resp-1\",\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"Hello, \"}]}}]}}\n\n",
+        "data: {\"response\":{\"responseId\":\"agg-resp-1\",\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"world!\"}]},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":12,\"candidatesTokenCount\":4,\"totalTokenCount\":16}}}\n\n"
+    );
+
+    // 第 1 次非流式请求命中 acct_fixture 并收到精确裸 429，不写共享冷却
+    {
+        let _mock = Mock::given(method("POST"))
+            .and(path("/v1internal:streamGenerateContent"))
+            .and(query_param("alt", "sse"))
+            .and(header("authorization", "Bearer fixture-access"))
+            .respond_with(ResponseTemplate::new(429).set_body_raw(BARE_BODY, "application/json"))
+            .expect(1)
+            .mount_as_scoped(&server)
+            .await;
+        let stream = fixture
+            .provider
+            .clone()
+            .execute(request(false), make_ctx())
+            .await
+            .unwrap();
+        assert_eq!(
+            stream.metadata().provider_account_id().as_str(),
+            "acct_fixture"
+        );
+        let error = stream.try_collect::<Vec<_>>().await.unwrap_err();
+        assert_eq!(error.kind(), ProviderErrorKind::RateLimited);
+        assert_eq!(error.upstream_status(), Some(429));
+        assert!(error.retry_is_prohibited());
+        assert!(fixture.store.cooldowns.lock().unwrap().is_empty());
+        released(&fixture).await;
+    }
+
+    // 第 2 次非流式请求因软避让切到 acct_standby，上游走强制 SSE 并聚合为单条完整 GenAI JSON
+    {
+        let _mock = Mock::given(method("POST"))
+            .and(path("/v1internal:streamGenerateContent"))
+            .and(query_param("alt", "sse"))
+            .and(header("authorization", "Bearer standby-access"))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(sse_success, "text/event-stream"))
+            .expect(1)
+            .mount_as_scoped(&server)
+            .await;
+        let stream = fixture
+            .provider
+            .clone()
+            .execute(request(false), make_ctx())
+            .await
+            .unwrap();
+        assert_eq!(
+            stream.metadata().provider_account_id().as_str(),
+            "acct_standby"
+        );
+        let events = stream.try_collect::<Vec<_>>().await.unwrap();
+        let wire_bodies: Vec<_> = events
+            .iter()
+            .filter_map(|event| event.wire_event()?.raw_json_body())
+            .collect();
+        assert_eq!(wire_bodies.len(), 1);
+        let payload: serde_json::Value = serde_json::from_slice(wire_bodies[0]).unwrap();
+        assert_eq!(payload["responseId"], "agg-resp-1");
+        assert_eq!(
+            payload["candidates"][0]["content"]["parts"][0]["text"],
+            "Hello, world!"
+        );
+        assert_eq!(payload["candidates"][0]["finishReason"], "STOP");
+        assert_eq!(payload["usageMetadata"]["promptTokenCount"], 12);
+        assert_eq!(payload["usageMetadata"]["candidatesTokenCount"], 4);
+        assert_eq!(payload["usageMetadata"]["totalTokenCount"], 16);
+        assert!(
+            events
+                .iter()
+                .flat_map(|event| event.canonical_facts())
+                .any(|fact| matches!(fact, GatewayEvent::Completed(_)))
+        );
+        released(&fixture).await;
+    }
+
+    // 第 3 次请求让 acct_standby 也触发一次精确裸 429，使两号同时落在 5s 软避让窗内
+    {
+        let _mock = Mock::given(method("POST"))
+            .and(path("/v1internal:streamGenerateContent"))
+            .and(query_param("alt", "sse"))
+            .and(header("authorization", "Bearer standby-access"))
+            .respond_with(ResponseTemplate::new(429).set_body_raw(BARE_BODY, "application/json"))
+            .expect(1)
+            .mount_as_scoped(&server)
+            .await;
+        let stream = fixture
+            .provider
+            .clone()
+            .execute(request(false), make_ctx())
+            .await
+            .unwrap();
+        assert_eq!(
+            stream.metadata().provider_account_id().as_str(),
+            "acct_standby"
+        );
+        let error = stream.try_collect::<Vec<_>>().await.unwrap_err();
+        assert_eq!(error.kind(), ProviderErrorKind::RateLimited);
+        assert!(fixture.store.cooldowns.lock().unwrap().is_empty());
+        released(&fixture).await;
+    }
+
+    // 第 4 次请求全池均在软避让窗内，必须自动回退选号并发出上游请求而非返回 NoEligibleAccount
+    {
+        let _mock = Mock::given(method("POST"))
+            .and(path("/v1internal:streamGenerateContent"))
+            .and(query_param("alt", "sse"))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(sse_success, "text/event-stream"))
+            .expect(1)
+            .mount_as_scoped(&server)
+            .await;
+        let stream = fixture
+            .provider
+            .clone()
+            .execute(request(false), make_ctx())
+            .await
+            .unwrap();
+        let events = stream.try_collect::<Vec<_>>().await.unwrap();
+        assert!(
+            events
+                .iter()
+                .flat_map(|event| event.canonical_facts())
+                .any(|fact| matches!(fact, GatewayEvent::Completed(_)))
+        );
+        assert!(fixture.store.cooldowns.lock().unwrap().is_empty());
+        released(&fixture).await;
+    }
+    server.verify().await;
+}
+
+#[tokio::test]
+async fn bare_429_sample_capture_deduplicates_caps_and_redacts_credentials() {
+    use crate::provider::pacing::RuntimeTuningPolicy;
+    use gateway_core::{
+        engine::provider::ProviderRequest,
+        operation::{GenerateRequest, Operation, ProtocolPayload},
+    };
+    use gateway_protocol::genai::GENAI_PROTOCOL;
+
+    const BARE_BODY: &str = r#"{"error":{"code":429,"message":"Resource has been exhausted (e.g. check quota).","status":"RESOURCE_EXHAUSTED"}}"#;
+
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1internal:generateContent"))
+        .respond_with(ResponseTemplate::new(429).set_body_raw(BARE_BODY, "application/json"))
+        .expect(4)
+        .mount(&server)
+        .await;
+    let dir = tempfile::tempdir().unwrap();
+    let fixture = Fixture::with_accounts_and_tuning(
+        &server.uri(),
+        &["fixture"],
+        RuntimeTuningPolicy {
+            sample_capture_dir: Some(dir.path().to_path_buf()),
+            sample_capture_max: 2,
+            ..Default::default()
+        },
+    );
+    let candidate = request(false).candidate().clone();
+    let request_with_text = |text: &str| {
+        let op = Operation::Generate(GenerateRequest::from_protocol_payload(
+            ProtocolPayload::json_object(
+                GENAI_PROTOCOL,
+                json!({"contents":[{"parts":[{"text":text}]}]})
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+            )
+            .unwrap()
+            .with_context(json!({"stream":false}).as_object().unwrap().clone()),
+        ));
+        ProviderRequest::new(op, candidate.clone())
+    };
+
+    // 发送 2 次相同正文和 2 次不同正文，共 4 次裸 429 与 3 种不同内容指纹
+    for text in [
+        "sample-body-one token=fixture-access",
+        "sample-body-one token=fixture-access",
+        "sample-body-two",
+        "sample-body-three",
+    ] {
+        let stream = fixture
+            .provider
+            .clone()
+            .execute(
+                request_with_text(text),
+                context(frozen_profile(), CancellationToken::new()),
+            )
+            .await
+            .unwrap();
+        let error = stream.try_collect::<Vec<_>>().await.unwrap_err();
+        assert_eq!(error.kind(), ProviderErrorKind::RateLimited);
+        released(&fixture).await;
+    }
+
+    let list_json_files = || {
+        let mut files: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| path.extension().and_then(|ext| ext.to_str()) == Some("json"))
+            .collect();
+        files.sort();
+        files
+    };
+    let mut files = Vec::new();
+    for _ in 0..50 {
+        files = list_json_files();
+        if files.len() == 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(files.len(), 2);
+    // 额外短暂等待确认封顶后不再落盘第 3 个样本
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    let files = list_json_files();
+    assert_eq!(files.len(), 2);
+
+    let mut hmacs = std::collections::BTreeSet::new();
+    for path in &files {
+        let raw = std::fs::read_to_string(path).unwrap();
+        assert!(!raw.contains("fixture-access"));
+        assert!(!raw.contains("fixture-refresh"));
+        let doc: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(doc["model"], "fixture-model");
+        assert_eq!(doc["account_id"], "acct_fixture");
+        let hmac = doc["content_hmac"].as_str().unwrap();
+        assert!(!hmac.is_empty());
+        hmacs.insert(hmac.to_owned());
+        assert!(
+            doc["tenant_hash"]
+                .as_str()
+                .is_some_and(|value| !value.is_empty())
+        );
+        assert!(doc["inbound_body"].is_object());
+    }
+    assert_eq!(hmacs.len(), 2);
+    server.verify().await;
+}
+
+#[tokio::test]
+async fn cancelling_during_account_pacing_wait_returns_not_sent_without_hitting_upstream() {
+    use crate::provider::pacing::RuntimeTuningPolicy;
+
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1internal:generateContent"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "response": {
+                "responseId": "paced-1",
+                "candidates": [{"content": {"parts": [{"text": "ok"}]}, "finishReason": "STOP"}]
+            }
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let fixture = Fixture::with_accounts_and_tuning(
+        &server.uri(),
+        &["fixture"],
+        RuntimeTuningPolicy {
+            account_pacing: Duration::from_secs(5),
+            ..Default::default()
+        },
+    );
+
+    // 第 1 次请求立即发送并占用该账号未来 5s 的出站节拍槽
+    let first = fixture
+        .provider
+        .clone()
+        .execute(
+            request(false),
+            context(frozen_profile(), CancellationToken::new()),
+        )
+        .await
+        .unwrap();
+    let events = first.try_collect::<Vec<_>>().await.unwrap();
+    assert!(events.iter().any(|event| event.has_client_event()));
+    released(&fixture).await;
+
+    // 第 2 次请求进入节拍等待后取消，必须返回 Cancelled 且标记为未发送
+    let cancel = CancellationToken::new();
+    let mut second = fixture
+        .provider
+        .clone()
+        .execute(request(false), context(frozen_profile(), cancel.clone()))
+        .await
+        .unwrap();
+    let next = second.next();
+    tokio::pin!(next);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), &mut next)
+            .await
+            .is_err()
+    );
+    cancel.cancel();
+    let error = tokio::time::timeout(Duration::from_secs(1), next)
+        .await
+        .expect("cancelling pacing wait completes immediately")
+        .unwrap()
+        .expect_err("cancelled pacing wait returns error");
+    assert_eq!(error.kind(), ProviderErrorKind::Cancelled);
+    assert_eq!(error.send_state(), UpstreamSendState::NotSent);
+    drop(second);
+    released(&fixture).await;
+    assert_eq!(server.received_requests().await.unwrap().len(), 1);
+    server.verify().await;
+}

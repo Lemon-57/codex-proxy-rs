@@ -368,3 +368,106 @@ async fn explicit_plugin_selection_keeps_the_cursor_while_delegation_rotates() {
         assert_eq!(fixture.store.active_leases(), 0);
     }
 }
+
+#[tokio::test]
+async fn smart_pacing_spreads_bursts_across_accounts_and_falls_back_when_all_paced() {
+    use crate::provider::pacing::RuntimeTuningPolicy;
+    use gateway_core::account::{
+        CredentialRevision, OpaqueProviderData, QuotaObservation, QuotaState, QuotaWriteOutcome,
+    };
+    use std::time::SystemTime;
+
+    let fixture = Fixture::with_accounts_and_tuning(
+        "http://127.0.0.1:1",
+        &["fixture", "standby"],
+        RuntimeTuningPolicy {
+            account_pacing: Duration::from_millis(400),
+            ..Default::default()
+        },
+    );
+    // 写入超过 Smart 分差容忍度的剩余额度差，使 acct_fixture 在无节拍避让时稳定排第一
+    let observed_at = SystemTime::now();
+    for (account_id, remaining) in [("acct_fixture", 0.95_f64), ("acct_standby", 0.50_f64)] {
+        let outcome = fixture
+            .store
+            .compare_and_swap_quota(QuotaObservation {
+                quota_pause: None,
+                expected_connection: None,
+                account_id: ProviderAccountId::new(account_id).unwrap(),
+                expected_revision: CredentialRevision::new(1).unwrap(),
+                quota: OpaqueProviderData::new(
+                    json!({
+                        "tier": null,
+                        "summary": { "groups": [] },
+                        "models": {
+                            "fixture-model": {
+                                "remainingFraction": remaining,
+                                "resetTime": null
+                            }
+                        }
+                    })
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+                ),
+                plan_type: None,
+                observed_at,
+                state: QuotaState::allowed(observed_at),
+            })
+            .await
+            .unwrap();
+        assert_eq!(outcome, QuotaWriteOutcome::Updated);
+    }
+
+    let smart_context = || {
+        context_with_scope(
+            RequestAttemptContext::new(
+                ModelRequestId::new("req_smart_pacing").unwrap(),
+                ClientApiKeyId::new("key_fixture").unwrap(),
+            ),
+            AccountSelectionPolicy::new(RotationStrategy::Smart, NonZeroU32::MIN),
+            CancellationToken::new(),
+            fixture.store.account_scope(),
+        )
+    };
+
+    // 第 1 次选出高分主号 acct_fixture
+    let first = fixture
+        .provider
+        .clone()
+        .execute(request(false), smart_context())
+        .await
+        .unwrap();
+    assert_eq!(
+        first.metadata().provider_account_id().as_str(),
+        "acct_fixture"
+    );
+    drop(first);
+
+    // 400ms 节拍窗口内第 2 次请求软避让 acct_fixture，分流到 acct_standby
+    let second = fixture
+        .provider
+        .clone()
+        .execute(request(false), smart_context())
+        .await
+        .unwrap();
+    assert_eq!(
+        second.metadata().provider_account_id().as_str(),
+        "acct_standby"
+    );
+    drop(second);
+
+    // 全部账号都在 400ms 窗口内时自动回退全量候选，绝不返回 NoEligibleAccount
+    let third = fixture
+        .provider
+        .clone()
+        .execute(request(false), smart_context())
+        .await
+        .unwrap();
+    assert_eq!(
+        third.metadata().provider_account_id().as_str(),
+        "acct_fixture"
+    );
+    drop(third);
+    assert_eq!(fixture.store.active_leases(), 0);
+}

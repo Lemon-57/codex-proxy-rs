@@ -8,8 +8,9 @@ use crate::{credential::Material, transport::unsent};
 use gateway_admin::model::provider_credentials::resolve_observed_plan;
 use gateway_core::{
     account::{
-        AccountCapacitySnapshot, AccountHistorySnapshot, AccountSelector,
-        PreferredAccountSelection, ProviderAccount, RotationStrategy,
+        AccountAffinity, AccountCandidate, AccountCapacitySnapshot, AccountHistorySnapshot,
+        AccountSelector, PreferredAccountSelection, ProviderAccount, ProviderAccountId,
+        RotationStrategy,
     },
     concurrency::{CapacityWait, ConcurrencyQueuePolicy, QueueRejection},
     engine::{
@@ -24,7 +25,10 @@ use gateway_core::{
     },
     routing::UpstreamModelId,
 };
-use std::time::Duration;
+use std::{
+    collections::BTreeSet,
+    time::{Duration, Instant},
+};
 
 pub(super) struct SelectedAccount {
     pub(super) account: ProviderAccount,
@@ -146,10 +150,19 @@ impl AntigravityProvider {
                 None
             };
             let excluded = std::mem::take(&mut selection.excluded_accounts);
+            let soft_deferred = self.soft_deferred_accounts(ctx, &accounts, affinity.as_ref());
+            // 首轮让刚报裸 429 或刚被派发的账号让位；无其他可选账号时回退全量候选，
+            // 软避让只改变偏好，从不制造无可用账号、排队拒绝或账号冷却
+            let mut apply_soft_defer = !soft_deferred.is_empty();
             let mut retry_after: Option<Duration> = None;
             loop {
                 // 每次策略求值都从相同的授权、冷却和重试排除集合开始
                 selection.excluded_accounts.clone_from(&excluded);
+                if apply_soft_defer {
+                    selection
+                        .excluded_accounts
+                        .extend(soft_deferred.iter().cloned());
+                }
                 let selected = ctx
                     .select_account(
                         &self.kind,
@@ -180,11 +193,19 @@ impl AntigravityProvider {
                                 })
                                 .is_some_and(|bound| bound != selected.candidate().account.id())
                         {
+                            if std::mem::take(&mut apply_soft_defer) {
+                                continue;
+                            }
                             break;
                         }
                         selected
                     }
-                    Ok(None) => break,
+                    Ok(None) => {
+                        if std::mem::take(&mut apply_soft_defer) {
+                            continue;
+                        }
+                        break;
+                    }
                     Err(AccountPolicyError::StaleCandidate) => continue 'refresh,
                     Err(AccountPolicyError::Filtered) => {
                         return Err(unsent(Kind::RequestPolicyDenied)
@@ -279,6 +300,11 @@ impl AntigravityProvider {
                             tokio::task::yield_now().await;
                             continue 'refresh;
                         }
+                        if !ctx.is_diagnostic_required_account()
+                            && !self.tuning.account_pacing.is_zero()
+                        {
+                            self.pacer.note_selected(current.id(), Instant::now());
+                        }
                         return Ok(SelectedAccount {
                             account: current,
                             snapshot,
@@ -322,6 +348,36 @@ impl AntigravityProvider {
                 result = AccountSelector.wait_for_capacity(&mut waiting, &keys, &accounts, &selection) => result?,
             }
         }
+    }
+
+    // 计算本轮首选阶段应让位的账号；严格亲和的绑定账号从不让位，
+    // 优先亲和的绑定账号仅在刚报裸 429 时让位，单纯节拍不拆散会话
+    fn soft_deferred_accounts(
+        &self,
+        ctx: &AttemptContext,
+        accounts: &[AccountCandidate],
+        affinity: Option<&ProviderSessionAffinityState<'_>>,
+    ) -> BTreeSet<ProviderAccountId> {
+        let soft_avoid = self.tuning.bare429_soft_avoid;
+        let pacing = self.tuning.account_pacing;
+        if ctx.required_account().is_some() || (soft_avoid.is_zero() && pacing.is_zero()) {
+            return BTreeSet::new();
+        }
+        let bound = affinity.and_then(ProviderSessionAffinityState::bound_account);
+        let mode = ctx.account_selection_policy().account_affinity();
+        let now = Instant::now();
+        accounts
+            .iter()
+            .map(|candidate| candidate.account.id())
+            .filter(|id| match (bound, mode) {
+                (Some(bound), AccountAffinity::Strict) if bound == *id => false,
+                (Some(bound), AccountAffinity::Preferred) if bound == *id => {
+                    self.pacer.is_soft_avoided(id, now, soft_avoid)
+                }
+                _ => self.pacer.should_soft_defer(id, now, soft_avoid, pacing),
+            })
+            .cloned()
+            .collect()
     }
 
     async fn load_selected(

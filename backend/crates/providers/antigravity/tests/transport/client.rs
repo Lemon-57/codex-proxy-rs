@@ -7,6 +7,7 @@ use crate::{
 };
 use futures::{StreamExt, TryStreamExt};
 use gateway_core::{
+    error::ProviderErrorKind,
     event::{EventSequenceValidator, GatewayEvent},
     lifecycle::{CancellationToken, Deadline},
     routing::UpstreamModelId,
@@ -16,6 +17,253 @@ use wiremock::{
     Mock, MockServer, ResponseTemplate,
     matchers::{header, method, path, query_param},
 };
+
+fn unary_response_context() -> transport::ResponseContext {
+    transport::ResponseContext {
+        stream: false,
+        model: UpstreamModelId::new("gemini-fixture").unwrap(),
+        deadline: Deadline::default(),
+        cancel: CancellationToken::new(),
+        token: "fixture-access".into(),
+        pricing: None,
+        started_at: std::time::Instant::now(),
+    }
+}
+
+fn genai_sse(frames: &[serde_json::Value]) -> String {
+    frames
+        .iter()
+        .map(|frame| format!("data: {{\"response\":{frame}}}\n\n"))
+        .collect()
+}
+
+#[tokio::test]
+async fn forced_unary_sse_aggregates_once_after_a_valid_finish() {
+    let server = MockServer::start().await;
+    let client = CloudCodeClient::new(
+        &server.uri().parse().unwrap(),
+        None,
+        &profile::Selection::default().resolve("2.34.0"),
+    )
+    .unwrap();
+    let frames = [
+        json!({"responseId":"","candidates":[{"content":{"parts":[{"text":""}]}}]}),
+        serde_json::from_str(r#"{"responseId":"first","modelVersion":"model-version","createTime":"original-time","extra":98765432109876543210987654,"candidates":[{"index":0,"content":{"parts":[{"text":"think ","thought":true}]}},{"index":1,"content":{"parts":[{"text":"other"}]},"finishReason":"STOP"}]}"#).unwrap(),
+        json!({"candidates":[{"content":{"parts":[{"text":"carefully","thought":true}]}}]}),
+        json!({"candidates":[{"content":{"parts":[{"text":"","thought_signature":"thinking-sig"},{"text":"he"}]}}],"usageMetadata":{"promptTokenCount":4}}),
+        json!({"candidates":[{"content":{"parts":[{"text":"llo"},{"functionCall":{"name":"lookup","args":{"id":1}}}]}}]}),
+        json!({"responseId":"later","modelVersion":"later-version","createTime":"later-time","candidates":[{"content":{"parts":[{"text":"","thoughtSignature":"tool-sig"}]},"finishReason":"STOP","finishMessage":"finished","safetyRatings":[{"category":"fixture"}]}],"usageMetadata":{"promptTokenCount":4,"candidatesTokenCount":2}}),
+    ];
+    Mock::given(method("POST"))
+        .and(path("/v1internal:streamGenerateContent"))
+        .and(query_param("alt", "sse"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_raw(genai_sse(&frames), "text/event-stream"),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    let response = client
+        .generate_with_options(
+            "project",
+            "gemini-fixture",
+            "fixture-access",
+            b"{}",
+            transport::GenerateMode::Json,
+            &[],
+            transport::GenerateRequestOptions {
+                compat: transport::WireCompatOptions {
+                    force_upstream_sse: true,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let events = transport::events_from_upstream(response, unary_response_context(), true)
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+    let mut validator = EventSequenceValidator::default();
+    for fact in events.iter().flat_map(|event| event.canonical_facts()) {
+        validator.observe(fact).unwrap();
+    }
+    validator.finish().unwrap();
+    assert_eq!(events.len(), 2);
+    let wire = events[0].wire_event().unwrap();
+    assert!(wire.raw_sse_frame().is_none());
+    let merged: serde_json::Value = serde_json::from_slice(wire.raw_json_body().unwrap()).unwrap();
+    assert_eq!(merged["responseId"], "first");
+    assert_eq!(merged["modelVersion"], "model-version");
+    assert_eq!(merged["createTime"], "original-time");
+    assert_eq!(merged["extra"].to_string(), "98765432109876543210987654");
+    assert_eq!(
+        merged["candidates"][0]["content"],
+        json!({"role":"model","parts":[
+            {"text":"think carefully","thought":true,"thought_signature":"thinking-sig"},
+            {"text":"hello"},
+            {"functionCall":{"name":"lookup","args":{"id":1}},"thoughtSignature":"tool-sig"}
+        ]})
+    );
+    assert_eq!(merged["candidates"][0]["finishReason"], "STOP");
+    assert_eq!(merged["candidates"][0]["finishMessage"], "finished");
+    assert_eq!(
+        merged["candidates"][0]["safetyRatings"],
+        json!([{"category":"fixture"}])
+    );
+    assert_eq!(
+        merged["candidates"][1]["content"]["parts"],
+        json!([{"text":"other"}])
+    );
+    assert_eq!(
+        merged["usageMetadata"],
+        frames.last().unwrap()["usageMetadata"]
+    );
+    assert!(matches!(events[0].canonical_facts(),
+        [GatewayEvent::Started(_), GatewayEvent::ContentAdded(_), GatewayEvent::TextDelta(delta), GatewayEvent::Usage(usage)]
+            if delta.text == "hello" && usage.input_tokens == Some(4) && usage.output_tokens == Some(2)));
+    let timings = events[0].response_observation().unwrap().timings();
+    assert!(timings.first_reasoning_ms.is_some());
+    assert!(timings.first_text_ms.is_some());
+}
+
+#[tokio::test]
+async fn unary_sse_reports_embedded_refusals_and_incomplete_streams_without_a_wire_event() {
+    let server = MockServer::start().await;
+    let in_progress = json!({"candidates":[{"content":{"parts":[{"text":"partial"}]}}]});
+    let bare_429 = concat!(
+        r#"data: {"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"Resource has been exhausted (e.g. check quota)."}}"#,
+        "\n\n"
+    );
+    for (body, kind, bare, placeholder) in [
+        (
+            format!(
+                "{}{bare_429}",
+                genai_sse(std::slice::from_ref(&in_progress))
+            ),
+            ProviderErrorKind::RateLimited,
+            true,
+            false,
+        ),
+        (
+            genai_sse(&[
+                json!({"candidates":[{"content":{"parts":[{"text":""}]}}],"usageMetadata":{"promptTokenCount":4}}),
+            ]),
+            ProviderErrorKind::Protocol,
+            false,
+            true,
+        ),
+        (
+            genai_sse(&[in_progress]),
+            ProviderErrorKind::Protocol,
+            false,
+            false,
+        ),
+        (String::new(), ProviderErrorKind::Protocol, false, false),
+    ] {
+        server.reset().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(body, "text/event-stream"))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let response = reqwest::get(server.uri()).await.unwrap();
+        let results = transport::events_from_upstream(response, unary_response_context(), true)
+            .collect::<Vec<_>>()
+            .await;
+        assert_eq!(results.len(), 2);
+        let observation = results[0].as_ref().unwrap();
+        assert!(!observation.has_client_event());
+        assert_eq!(
+            observation.response_observation().unwrap().status_code(),
+            Some(200)
+        );
+        let error = results[1].as_ref().unwrap_err();
+        assert_eq!(error.kind(), kind);
+        assert_eq!(transport::is_bare_generic_429(error), bare);
+        assert_eq!(transport::is_placeholder_only_eof(error), placeholder);
+    }
+}
+
+#[tokio::test]
+async fn unary_sse_reports_cancellation_and_deadline_while_waiting_for_body() {
+    let stalled_response = || -> reqwest::Response {
+        let pending = futures::stream::pending::<Result<bytes::Bytes, std::io::Error>>();
+        http::Response::new(reqwest::Body::wrap_stream(pending)).into()
+    };
+    let mut context = unary_response_context();
+    context.deadline = Deadline::from(std::time::SystemTime::UNIX_EPOCH);
+    context.cancel.cancel();
+    let result = transport::events_from_upstream(stalled_response(), context, true)
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap_err();
+    assert_eq!(result.kind(), ProviderErrorKind::Cancelled);
+
+    let mut context = unary_response_context();
+    context.deadline = Deadline::from(std::time::SystemTime::UNIX_EPOCH);
+    let result = transport::events_from_upstream(stalled_response(), context, true)
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap_err();
+    assert_eq!(result.kind(), ProviderErrorKind::Timeout);
+}
+
+#[tokio::test]
+async fn normalized_signature_retry_keeps_cascade_and_changes_attempt_id() {
+    let server = MockServer::start().await;
+    Mock::given(path("/v1internal:streamGenerateContent"))
+        .and(query_param("alt", "sse"))
+        .respond_with(ResponseTemplate::new(400).set_body_json(json!({"error":{
+            "code":400,"status":"INVALID_ARGUMENT","message":"Corrupted thought signature."
+        }})))
+        .up_to_n_times(1)
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(path("/v1internal:streamGenerateContent"))
+        .and(query_param("alt", "sse"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw("", "text/event-stream"))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let client = CloudCodeClient::new(
+        &server.uri().parse().unwrap(),
+        None,
+        &profile::Selection::default().resolve("2.34.0"),
+    )
+    .unwrap();
+    client.generate_with_options(
+        "project", "gemini-fixture", "fixture-access",
+        br#"{"contents":[{"role":"model","parts":[{"text":"thinking","thought":true,"thoughtSignature":"old-signature"}]}]}"#,
+        transport::GenerateMode::Chat { stream: false }, &[],
+        transport::GenerateRequestOptions {
+            compat: transport::WireCompatOptions { force_upstream_sse: true, normalize_wire_format: true },
+            ..Default::default()
+        },
+    ).await.unwrap();
+    let requests = server.received_requests().await.unwrap();
+    assert_eq!(requests.len(), 2);
+    let first: serde_json::Value = serde_json::from_slice(&requests[0].body).unwrap();
+    let second: serde_json::Value = serde_json::from_slice(&requests[1].body).unwrap();
+    let first_id: Vec<_> = first["requestId"].as_str().unwrap().split('/').collect();
+    let second_id: Vec<_> = second["requestId"].as_str().unwrap().split('/').collect();
+    assert_eq!(first_id[1], second_id[1]);
+    assert_ne!(first_id[3], second_id[3]);
+    assert_eq!(
+        first["request"]["generationConfig"]["maxOutputTokens"],
+        65_536
+    );
+    assert_eq!(
+        first["request"]["contents"][0]["parts"][0]["thoughtSignature"],
+        "old-signature"
+    );
+    assert_eq!(
+        second["request"]["contents"][0]["parts"][0]["thoughtSignature"],
+        "skip_thought_signature_validator"
+    );
+}
 
 #[tokio::test]
 async fn oauth_refresh_and_native_generate_preserve_grant_profile_and_wire_payload() {

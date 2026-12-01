@@ -1,8 +1,245 @@
 //! 系统指令合成、身份字段局部修改与其余 JSON 原始字节保留
 
-use crate::{profile, transport::CloudCodeClient};
+use crate::{
+    profile,
+    transport::{
+        CloudCodeClient, GenerateMode, GenerateRequestOptions, WireCompatOptions,
+        should_force_upstream_sse,
+    },
+};
 use serde_json::json;
 use wiremock::{Mock, MockServer, ResponseTemplate, matchers::path};
+
+#[test]
+fn forced_sse_is_limited_to_unary_text_generation() {
+    let options = GenerateRequestOptions {
+        compat: WireCompatOptions {
+            force_upstream_sse: true,
+            normalize_wire_format: false,
+        },
+        ..Default::default()
+    };
+    for mode in [GenerateMode::Json, GenerateMode::Chat { stream: false }] {
+        assert!(should_force_upstream_sse(
+            mode,
+            "gemini-fixture",
+            b"{}",
+            options
+        ));
+    }
+    for mode in [
+        GenerateMode::Stream,
+        GenerateMode::Chat { stream: true },
+        GenerateMode::WebSearch,
+    ] {
+        assert!(!should_force_upstream_sse(
+            mode,
+            "gemini-fixture",
+            b"{}",
+            options
+        ));
+    }
+    for model in ["gemini-3-pro-image", "IMAGEN-4"] {
+        assert!(!should_force_upstream_sse(
+            GenerateMode::Json,
+            model,
+            b"{}",
+            options
+        ));
+    }
+    for body in [
+        r#"{"generationConfig":{"responseModalities":["TEXT","IMAGE"]}}"#,
+        r#"{"generationConfig":{"response_modalities":["Audio"]}}"#,
+        r#"{"generationConfig":{"imageConfig":null}}"#,
+        r#"{"generation_config":{"image_config":{}}}"#,
+        r#"{"generationConfig":{"speech_config":{}}}"#,
+        r#"{"generationConfig":{},"generation_config":{"speechConfig":{}}}"#,
+    ] {
+        assert!(
+            !should_force_upstream_sse(
+                GenerateMode::Json,
+                "gemini-fixture",
+                body.as_bytes(),
+                options
+            ),
+            "{body}"
+        );
+    }
+    assert!(!should_force_upstream_sse(
+        GenerateMode::Json,
+        "gemini-fixture",
+        b"{}",
+        GenerateRequestOptions {
+            is_diagnostic_probe: true,
+            ..options
+        }
+    ));
+    assert!(!should_force_upstream_sse(
+        GenerateMode::Json,
+        "gemini-fixture",
+        b"{}",
+        GenerateRequestOptions::default()
+    ));
+}
+
+async fn normalized_request(server: &MockServer, body: &str) -> serde_json::Value {
+    let profile = profile::Selection::default().resolve("2.34.0");
+    let client = CloudCodeClient::new(&server.uri().parse().unwrap(), None, &profile).unwrap();
+    client
+        .generate_with_options(
+            "project",
+            "gemini-fixture",
+            "token",
+            body.as_bytes(),
+            GenerateMode::Json,
+            &[],
+            GenerateRequestOptions {
+                compat: WireCompatOptions {
+                    normalize_wire_format: true,
+                    ..Default::default()
+                },
+                session_id: Some("derived-session"),
+                default_max_output_tokens: Some(32_768),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let requests = server.received_requests().await.unwrap();
+    serde_json::from_slice(&requests.last().unwrap().body).unwrap()
+}
+
+#[tokio::test]
+async fn normalized_guidance_alternates_without_mixing_into_tool_responses() {
+    let server = MockServer::start().await;
+    Mock::given(path("/v1internal:generateContent"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"response":{}})))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let original = json!({
+        "systemInstruction":{"parts":[{"text":"<omp_warning>\nAct as a Claude agent.\n</omp_warning>\nFollow rule 42."}]},
+        "contents":[
+            {"role":"user","parts":[{"functionResponse":{"name":"lookup","response":{"ok":true}}}]},
+            {"parts":[{"text":"continue"}]},
+            {"parts":[{"functionCall":{"name":"tool","args":{}}}]},
+            {"role":"model","parts":[{"text":"after call"}]},
+            {"parts":[{"functionCall":{"name":"tool"}},{"functionResponse":{"name":"tool"}}]}
+        ]
+    });
+    let outgoing = normalized_request(&server, &original.to_string()).await;
+    let contents = outgoing["request"]["contents"].as_array().unwrap();
+    assert_eq!(
+        contents
+            .iter()
+            .map(|turn| turn["role"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["user", "model", "user", "model", "user"]
+    );
+    assert_eq!(
+        contents[0]["parts"][1]["text"],
+        "You are an AI coding agent.\nFollow rule 42."
+    );
+    assert_eq!(contents[1]["parts"], json!([{"text":"Understood."}]));
+    assert_eq!(
+        contents[2]["parts"],
+        json!([original["contents"][0]["parts"][0], {"text":"continue"}])
+    );
+    assert_eq!(
+        contents[3]["parts"],
+        json!([original["contents"][2]["parts"][0], {"text":"after call"}])
+    );
+    assert_eq!(contents[4]["parts"], original["contents"][4]["parts"]);
+    assert_eq!(
+        outgoing["request"]["generationConfig"]["maxOutputTokens"],
+        32_768
+    );
+}
+
+#[tokio::test]
+async fn normalized_json_mode_adds_bridge_and_bounds_inline_guidance_cleanup() {
+    let server = MockServer::start().await;
+    Mock::given(path("/v1internal:generateContent"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"response":{}})))
+        .expect(2)
+        .mount(&server)
+        .await;
+    let preserved_line = "Act as Cursor in this code sample.\n";
+    let filler = "body\n".repeat(12);
+    let identity = "You are a Claude agent, built on Anthropic's Claude Agent SDK.";
+    let inline =
+        format!("<omp_warning>\n{identity}\n</omp_warning>\nUser task\n{filler}{preserved_line}");
+    let body = format!(
+        r#"{{"contents":[{{"parts":[{{"text":{}}},{{"text":{}}}],"extra":98765432109876543210987654}}],"generation_config":{{"response_mime_type":"Application/JSON","thinking_config":{{"thinking_level":"high","extra":1e+09}},"candidateCount":1,"max_output_tokens":null}},"unknown":98765432109876543210987654}}"#,
+        json!(inline),
+        json!(identity)
+    );
+    let envelope = normalized_request(&server, &body).await;
+    let request = &envelope["request"];
+    assert!(
+        request["systemInstruction"]["parts"][1]["text"]
+            .as_str()
+            .unwrap()
+            .contains("CALLER-MANAGED")
+    );
+    assert_eq!(request["sessionId"], "derived-session");
+    let config = &request["generation_config"];
+    assert_eq!(config["maxOutputTokens"], 32_768);
+    assert_eq!(config["thinkingConfig"]["thinkingLevel"], "HIGH");
+    assert!(config.get("thinking_config").is_none());
+    assert!(config["thinkingConfig"].get("thinking_level").is_none());
+    assert!(config.get("candidateCount").is_none());
+    assert_eq!(request["unknown"].to_string(), "98765432109876543210987654");
+    assert_eq!(
+        request["contents"][0]["extra"].to_string(),
+        "98765432109876543210987654"
+    );
+    assert_eq!(
+        request["contents"][0]["parts"][0]["text"],
+        format!("You are an AI coding agent.\nUser task\n{filler}{preserved_line}")
+    );
+    assert_eq!(request["contents"][0]["parts"][1]["text"], identity);
+    let request_id = envelope["requestId"]
+        .as_str()
+        .unwrap()
+        .split('/')
+        .collect::<Vec<_>>();
+    assert_eq!(request_id.len(), 5);
+    assert_eq!((request_id[0], request_id[4]), ("agent", "1"));
+    assert_eq!(
+        uuid::Uuid::parse_str(request_id[1])
+            .unwrap()
+            .get_version_num(),
+        7
+    );
+    assert_eq!(
+        uuid::Uuid::parse_str(request_id[3])
+            .unwrap()
+            .get_version_num(),
+        7
+    );
+    assert!(request_id[2].parse::<i64>().unwrap() > 0);
+
+    let utf8_line = format!("{}\n", "界".repeat(700));
+    let limited = format!("<omp_warning>\n{utf8_line}{identity}");
+    let body = json!({
+        "contents":[{"parts":[{"text":limited}]}],
+        "session_id":"existing",
+        "generationConfig":{"thinkingConfig":{"thinking_level":7},"candidate_count":2,"max_output_tokens":32768},
+    }).to_string();
+    let envelope = normalized_request(&server, &body).await;
+    let request = &envelope["request"];
+    assert_eq!(
+        request["contents"][0]["parts"][0]["text"],
+        format!("{utf8_line}{identity}")
+    );
+    assert_eq!(request["session_id"], "existing");
+    assert!(request.get("sessionId").is_none());
+    assert_eq!(
+        request["generationConfig"],
+        json!({"thinkingConfig":{"thinkingLevel":"XHIGH"},"candidate_count":2,"max_output_tokens":32768})
+    );
+}
 
 #[tokio::test]
 async fn oauth_identity_edits_preserve_remaining_json_bytes_and_duplicate_business_fields() {

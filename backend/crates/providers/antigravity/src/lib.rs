@@ -50,7 +50,8 @@ pub fn initialize(ports: ProviderStorePorts) -> Result<ProviderBundle, ConfigErr
             release.clone(),
             origin,
         )
-        .with_refusal_guard_policy(provider::refusal_guard::RefusalGuardPolicy::from_env()),
+        .with_refusal_guard_policy(provider::refusal_guard::RefusalGuardPolicy::from_env())
+        .with_runtime_tuning(provider::pacing::RuntimeTuningPolicy::from_env()),
     );
     let admin = Arc::new(admin::AntigravityAdmin {
         kind: kind.clone(),

@@ -156,11 +156,41 @@ impl Fixture {
         Self::with_accounts_and_guard(origin, &["fixture"], refusal_guard, policy)
     }
 
+    pub(crate) fn with_accounts_and_tuning(
+        origin: &str,
+        names: &[&str],
+        tuning: crate::provider::pacing::RuntimeTuningPolicy,
+    ) -> Self {
+        Self::with_accounts_guard_and_tuning(
+            origin,
+            names,
+            Arc::new(gateway_core::provider_ports::NoopProviderRefusalGuardPort),
+            crate::provider::refusal_guard::RefusalGuardPolicy::default(),
+            tuning,
+        )
+    }
+
     fn with_accounts_and_guard(
         origin: &str,
         names: &[&str],
         refusal_guard: Arc<dyn gateway_core::provider_ports::ProviderRefusalGuardPort>,
         policy: crate::provider::refusal_guard::RefusalGuardPolicy,
+    ) -> Self {
+        Self::with_accounts_guard_and_tuning(
+            origin,
+            names,
+            refusal_guard,
+            policy,
+            crate::provider::pacing::RuntimeTuningPolicy::default(),
+        )
+    }
+
+    fn with_accounts_guard_and_tuning(
+        origin: &str,
+        names: &[&str],
+        refusal_guard: Arc<dyn gateway_core::provider_ports::ProviderRefusalGuardPort>,
+        policy: crate::provider::refusal_guard::RefusalGuardPolicy,
+        tuning: crate::provider::pacing::RuntimeTuningPolicy,
     ) -> Self {
         let kind = ProviderKind::new("antigravity").unwrap();
         let oauth = Arc::new(GoogleOAuth::for_provider().unwrap());
@@ -282,7 +312,8 @@ impl Fixture {
                 release.clone(),
                 origin,
             )
-            .with_refusal_guard_policy(policy),
+            .with_refusal_guard_policy(policy)
+            .with_runtime_tuning(tuning),
         );
         let admin = Arc::new(crate::admin::AntigravityAdmin {
             kind: kind.clone(),

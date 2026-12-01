@@ -15,7 +15,10 @@ use gateway_core::{
 use std::{collections::BTreeMap, time::SystemTime};
 
 pub(super) enum Project {
-    Catalog(String),
+    Catalog {
+        project: String,
+        max_output_tokens: Option<u64>,
+    },
     Discover,
 }
 
@@ -193,6 +196,14 @@ impl AntigravityProvider {
             if !supports {
                 continue;
             }
+            let max_output_tokens = (!search)
+                .then(|| {
+                    catalog
+                        .models
+                        .get(model.as_str())
+                        .and_then(|entry| entry.max_output_tokens())
+                })
+                .flatten();
             for observation in observations {
                 let account_id = observation.account_id;
                 if required.is_none_or(|id| id == &account_id)
@@ -204,7 +215,10 @@ impl AntigravityProvider {
                         account_id,
                         (
                             observation.revision,
-                            Project::Catalog(catalog.project.clone()),
+                            Project::Catalog {
+                                project: catalog.project.clone(),
+                                max_output_tokens,
+                            },
                         ),
                     );
                 }

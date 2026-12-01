@@ -209,6 +209,10 @@ impl CloudCodeClient {
         })
     }
 
+    #[allow(
+        dead_code,
+        reason = "default-options entry point exercised by transport integration tests"
+    )]
     pub(crate) async fn generate(
         &self,
         project: &str,
@@ -218,6 +222,29 @@ impl CloudCodeClient {
         mode: GenerateMode,
         headers: &[MiddlewareHeader],
     ) -> Result<Response, ProviderError> {
+        self.generate_with_options(
+            project,
+            model,
+            token,
+            body,
+            mode,
+            headers,
+            super::GenerateRequestOptions::default(),
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn generate_with_options(
+        &self,
+        project: &str,
+        model: &str,
+        token: &str,
+        body: &[u8],
+        mode: GenerateMode,
+        headers: &[MiddlewareHeader],
+        options: super::GenerateRequestOptions<'_>,
+    ) -> Result<Response, ProviderError> {
         #[derive(Serialize)]
         struct Envelope<'a> {
             project: &'a str,
@@ -226,6 +253,8 @@ impl CloudCodeClient {
             user_agent: &'static str,
             #[serde(rename = "requestType")]
             request_type: &'static str,
+            #[serde(rename = "requestId", skip_serializing_if = "Option::is_none")]
+            request_id: Option<String>,
             #[serde(rename = "enabledCreditTypes", skip_serializing_if = "Option::is_none")]
             enabled_credit_types: Option<[&'static str; 1]>,
             request: &'a RawValue,
@@ -236,7 +265,13 @@ impl CloudCodeClient {
                 Some(self.system_instruction.as_ref())
             }
         };
-        let request = super::request::request_body(body, instruction, false, Some(model))?;
+        let request = super::request::request_body_with_options(
+            body,
+            instruction,
+            false,
+            Some(model),
+            options,
+        )?;
         let request = if matches!(mode, GenerateMode::Json | GenerateMode::Stream)
             && model.starts_with("claude-")
         {
@@ -245,11 +280,14 @@ impl CloudCodeClient {
         } else {
             request
         };
+        let upstream_sse = matches!(
+            mode,
+            GenerateMode::Stream | GenerateMode::Chat { stream: true }
+        ) || super::should_force_upstream_sse(mode, model, body, options);
+        let cascade_id = (options.compat.normalize_wire_format && mode != GenerateMode::WebSearch)
+            .then(uuid::Uuid::now_v7);
         let send_once = |payload: &RawValue| {
-            let (send, media) = if matches!(
-                mode,
-                GenerateMode::Stream | GenerateMode::Chat { stream: true }
-            ) {
+            let (send, media) = if upstream_sse {
                 (
                     self.post("streamGenerateContent", token)
                         .query(&[("alt", "sse")]),
@@ -272,6 +310,11 @@ impl CloudCodeClient {
                     } else {
                         "agent"
                     },
+                    request_id: cascade_id.map(|cascade_id| {
+                        let ts_ms = chrono::Utc::now().timestamp_millis();
+                        let attempt_id = uuid::Uuid::now_v7();
+                        format!("agent/{cascade_id}/{ts_ms}/{attempt_id}/1")
+                    }),
                     enabled_credit_types: self
                         .use_quota_credits
                         .then_some([super::account::GOOGLE_ONE_AI]),

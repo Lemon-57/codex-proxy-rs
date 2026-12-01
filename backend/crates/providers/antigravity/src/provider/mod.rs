@@ -6,6 +6,7 @@ mod chat;
 mod count;
 mod execution;
 mod feedback;
+pub(crate) mod pacing;
 pub(crate) mod refusal_guard;
 mod selection;
 pub(crate) mod workers;
@@ -47,6 +48,9 @@ pub(crate) struct AntigravityProvider {
     feedback: Arc<AccountFeedbackStats>,
     refusal_guard: Arc<dyn ProviderRefusalGuardPort>,
     refusal_guard_policy: refusal_guard::RefusalGuardPolicy,
+    tuning: pacing::RuntimeTuningPolicy,
+    pacer: Arc<pacing::AccountPacer>,
+    sample_capture: Option<Arc<pacing::Bare429SampleCapture>>,
 }
 
 impl AntigravityProvider {
@@ -75,6 +79,9 @@ impl AntigravityProvider {
             feedback: ports.account_feedback(),
             refusal_guard: ports.refusal_guard(),
             refusal_guard_policy: refusal_guard::RefusalGuardPolicy::default(),
+            tuning: pacing::RuntimeTuningPolicy::default(),
+            pacer: Arc::new(pacing::AccountPacer::default()),
+            sample_capture: None,
         }
     }
 
@@ -85,6 +92,14 @@ impl AntigravityProvider {
         policy: refusal_guard::RefusalGuardPolicy,
     ) -> Self {
         self.refusal_guard_policy = policy;
+        self
+    }
+
+    /// 装配时注入协议兼容、账号节拍与诊断样本策略
+    #[must_use]
+    pub(crate) fn with_runtime_tuning(mut self, tuning: pacing::RuntimeTuningPolicy) -> Self {
+        self.sample_capture = pacing::Bare429SampleCapture::from_policy(&tuning);
+        self.tuning = tuning;
         self
     }
 }

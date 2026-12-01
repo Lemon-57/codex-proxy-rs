@@ -1,7 +1,10 @@
 //! 合成系统提示、处理思考签名并改写 Cloud Code 身份字段，其他字段保留原始 JSON 字节
 
 use serde::Deserialize;
-use serde_json::value::RawValue;
+use serde_json::{
+    Map, Value, json,
+    value::{RawValue, to_raw_value},
+};
 
 use super::{
     json::{Edit, Fields, edit_object},
@@ -33,25 +36,65 @@ pub(super) fn request_body(
     count: bool,
     model: Option<&str>,
 ) -> Result<Box<RawValue>, ProviderError> {
+    request_body_with_options(
+        body,
+        instruction,
+        count,
+        model,
+        super::GenerateRequestOptions::default(),
+    )
+}
+
+pub(super) fn request_body_with_options(
+    body: &[u8],
+    instruction: Option<&RawValue>,
+    count: bool,
+    model: Option<&str>,
+    options: super::GenerateRequestOptions<'_>,
+) -> Result<Box<RawValue>, ProviderError> {
     let rewrite = || {
         let raw: &RawValue = serde_json::from_slice(body)?;
+        let Fields(fields) = serde_json::from_str(raw.get())?;
+        let normalize = options.compat.normalize_wire_format && !count && instruction.is_some();
+        let output_limit = options.default_max_output_tokens.unwrap_or(65_536);
+        let has_contents = fields.iter().any(|(name, _)| name == "contents");
+        let has_config = fields.iter().any(|(name, _)| is_generation_config(name));
         let (instruction, moved_client_parts) = match instruction {
             Some(prompt) => {
-                let (sys, moved) = build_system_as_user(raw, prompt)?;
+                let (sys, moved) = build_system_as_user(&fields, prompt, normalize)?;
                 (Some(sys), moved)
             }
             None => (None, Vec::new()),
         };
-        let has_contents = has_json_field(raw, "contents")?;
         let appended_contents = (!has_contents && !moved_client_parts.is_empty())
             .then(|| build_prepended_contents(None, &moved_client_parts))
             .transpose()?;
-        let mut trailing: Vec<(&str, &RawValue)> = Vec::with_capacity(2);
+        let appended_config = (normalize && !has_config)
+            .then(|| to_raw_value(&json!({"maxOutputTokens": output_limit})))
+            .transpose()?;
+        let appended_session = options
+            .session_id
+            .filter(|id| {
+                normalize
+                    && !id.is_empty()
+                    && !fields
+                        .iter()
+                        .any(|(name, _)| matches!(name.as_str(), "sessionId" | "session_id"))
+            })
+            .map(to_raw_value)
+            .transpose()?;
+        let mut trailing: Vec<(&str, &RawValue)> = Vec::with_capacity(4);
         if let Some(contents) = appended_contents.as_deref() {
             trailing.push(("contents", contents));
         }
         if let Some(sys) = instruction.as_deref() {
             trailing.push(("systemInstruction", sys));
+        }
+        if let Some(config) = appended_config.as_deref() {
+            trailing.push(("generationConfig", config));
+        }
+        if let Some(session) = appended_session.as_deref() {
+            trailing.push(("sessionId", session));
         }
         edit_object_multi(
             raw,
@@ -75,18 +118,25 @@ pub(super) fn request_body(
                 }
                 if name == "contents" {
                     let prepared = super::signatures::prepare_contents(value, model)?;
-                    if !moved_client_parts.is_empty() {
+                    if normalize || !moved_client_parts.is_empty() {
                         let current = match &prepared {
                             Edit::Replace(replaced) => replaced.as_ref(),
                             Edit::Keep => value,
                             Edit::Remove => return Ok(Edit::Remove),
                         };
                         if current.get().starts_with('[') {
+                            if normalize {
+                                return normalize_contents(current, &moved_client_parts)
+                                    .map(Edit::Replace);
+                            }
                             return build_prepended_contents(Some(current), &moved_client_parts)
                                 .map(Edit::Replace);
                         }
                     }
                     return Ok(prepared);
+                }
+                if normalize && is_generation_config(name) {
+                    return normalize_generation_config(value, output_limit);
                 }
                 if name == "labels" && value.get().starts_with('{') {
                     // CLI Gateway 添加的产品归属标识不属于个人 OAuth 身份；会话和业务标签保留
@@ -124,13 +174,13 @@ pub(super) fn request_body(
     rewrite().map_err(|error| unsent(ProviderErrorKind::InvalidRequest).with_source(error))
 }
 
-/// 跳过 Gemini/Antigravity 上游跨账号 thoughtSignature 校验的占位签名。
+/// 跳过 Gemini/Antigravity 上游跨账号 thoughtSignature 校验的占位签名
 pub(crate) const DUMMY_THOUGHT_SIGNATURE: &str = "skip_thought_signature_validator";
 
 /// 仅当 `tools[].functionDeclarations[]` 中存在 `$defs`/`definitions` 与 `$ref` 时，
 /// 展开有限层 `$ref` 并剪断循环引用，避免 Google Cloud Code 以
-/// `ref loop of required fields was found at $defs...` 返回 HTTP 400。
-/// 不含 `$ref`/`$defs` 的普通工具定义零改动原样透传。
+/// `ref loop of required fields was found at $defs...` 返回 HTTP 400
+/// 不含 `$ref`/`$defs` 的普通工具定义零改动原样透传
 fn sanitize_recursive_tool_schemas(
     raw_tools: &RawValue,
 ) -> Result<Option<Box<RawValue>>, serde_json::Error> {
@@ -186,10 +236,10 @@ fn sanitize_draft2020_schema_keywords(node: &mut serde_json::Value) -> bool {
         serde_json::Value::Object(map) => {
             if let Some(prefix_items) = map.remove("prefixItems") {
                 changed = true;
-                let needs_items = match map.get("items") {
-                    None | Some(serde_json::Value::Null) | Some(serde_json::Value::Bool(_)) => true,
-                    _ => false,
-                };
+                let needs_items = matches!(
+                    map.get("items"),
+                    None | Some(serde_json::Value::Null) | Some(serde_json::Value::Bool(_))
+                );
                 if needs_items {
                     let best = prefix_items
                         .as_array()
@@ -253,7 +303,7 @@ fn pick_best_tuple_schema(items: &[serde_json::Value]) -> Option<serde_json::Val
 }
 
 /// 将请求体中所有 `thoughtSignature` / `thought_signature` 替换为 dummy 签名，
-/// 用于跨账号切换后上游报 `400 Corrupted thought signature` 时原地纠错重试。
+/// 用于跨账号切换后上游报 `400 Corrupted thought signature` 时原地纠错重试
 pub(crate) fn rectify_thought_signatures(raw_request: &RawValue) -> Option<Box<RawValue>> {
     let text = raw_request.get();
     if !text.contains("thoughtSignature") && !text.contains("thought_signature") {
@@ -367,19 +417,109 @@ fn resolve_schema_refs(
     changed
 }
 
-fn has_json_field(raw: &RawValue, target: &str) -> Result<bool, serde_json::Error> {
-    let Fields(fields) = serde_json::from_str(raw.get())?;
-    Ok(fields.iter().any(|(name, _)| name == target))
+fn is_generation_config(name: &str) -> bool {
+    matches!(name, "generationConfig" | "generation_config")
 }
 
-/// 将客户端 `systemInstruction` 整体迁移至 `contents[0]`（`role: "user"` + `CALLER_GUIDANCE_HEADER`），
-/// 使出站 `systemInstruction` 始终只保留纯净的官方 Antigravity 基线（有客户端系统指令时附加 `CALLER_MANAGED_BRIDGE`），
-/// 从根源 100% 避免 Google Cloud Code 对 `systemInstruction` 的第三方客户端 WAF 假 429 拦截。
+fn requests_json(fields: &[(String, &RawValue)]) -> bool {
+    fields
+        .iter()
+        .filter(|(name, _)| is_generation_config(name))
+        .any(|(_, raw)| {
+            serde_json::from_str::<Value>(raw.get())
+                .ok()
+                .is_some_and(|config| {
+                    ["responseMimeType", "response_mime_type"]
+                        .into_iter()
+                        .any(|key| {
+                            config
+                                .get(key)
+                                .and_then(Value::as_str)
+                                .is_some_and(|mime| mime.eq_ignore_ascii_case("application/json"))
+                        })
+                })
+        })
+}
+
+fn normalize_generation_config(
+    raw: &RawValue,
+    output_limit: u64,
+) -> Result<Edit, serde_json::Error> {
+    let mut config: Value = serde_json::from_str(raw.get())?;
+    if config.is_null() {
+        config = json!({});
+    }
+    let Some(config) = config.as_object_mut() else {
+        return Ok(Edit::Keep);
+    };
+    let snake_thinking = config.remove("thinking_config");
+    if let Some(snake_thinking) = snake_thinking {
+        config.entry("thinkingConfig").or_insert(snake_thinking);
+    }
+    if let Some(thinking) = config
+        .get_mut("thinkingConfig")
+        .and_then(Value::as_object_mut)
+    {
+        if let Some(snake_level) = thinking.remove("thinking_level") {
+            thinking.entry("thinkingLevel").or_insert(snake_level);
+        }
+        if let Some(level) = thinking.get_mut("thinkingLevel")
+            && let Some(standard) = normalize_thinking_level(level)
+        {
+            *level = Value::String(standard.to_owned());
+        }
+    }
+    for key in ["candidateCount", "candidate_count"] {
+        if config.get(key).and_then(Value::as_u64) == Some(1) {
+            config.remove(key);
+        }
+    }
+    if ["maxOutputTokens", "max_output_tokens"]
+        .into_iter()
+        .all(|key| {
+            config
+                .get(key)
+                .is_none_or(|value| value.is_null() || value.as_str() == Some(""))
+        })
+    {
+        config.remove("max_output_tokens");
+        config.insert("maxOutputTokens".to_owned(), Value::from(output_limit));
+    }
+    to_raw_value(config).map(Edit::Replace)
+}
+
+fn normalize_thinking_level(level: &Value) -> Option<&'static str> {
+    if let Some(name) = level.as_str() {
+        return Some(match name {
+            "minimal" => "MINIMAL",
+            "low" => "LOW",
+            "medium" => "MEDIUM",
+            "high" => "HIGH",
+            "xhigh" | "extra_high" => "EXTRA_HIGH",
+            "max" => "MAX",
+            "none" | "thinking_level_unspecified" => "THINKING_LEVEL_UNSPECIFIED",
+            _ => return None,
+        });
+    }
+    const LEVELS: [&str; 8] = [
+        "THINKING_LEVEL_UNSPECIFIED",
+        "LOW",
+        "MEDIUM",
+        "HIGH",
+        "MINIMAL",
+        "EXTRA_HIGH",
+        "MAX",
+        "XHIGH",
+    ];
+    LEVELS.get(usize::try_from(level.as_u64()?).ok()?).copied()
+}
+
+/// 将客户端 `systemInstruction` 迁移至 `contents[0]`，并在系统指令中追加会话引导
 fn build_system_as_user(
-    request: &RawValue,
+    fields: &[(String, &RawValue)],
     prompt: &RawValue,
+    normalize: bool,
 ) -> Result<(Box<RawValue>, Vec<Box<RawValue>>), serde_json::Error> {
-    let Fields(fields) = serde_json::from_str(request.get())?;
     let client = ["systemInstruction", "system_instruction"]
         .into_iter()
         .find_map(|key| {
@@ -389,22 +529,22 @@ fn build_system_as_user(
                 .find(|(name, _)| name == key)
                 .map(|(_, value)| *value)
         });
-    let Some(client) = client.filter(|value| value.get() != "null") else {
-        return Ok((prompt.to_owned(), Vec::new()));
-    };
     #[derive(Deserialize)]
     struct Content<'a> {
         #[serde(default, borrow)]
         parts: Vec<&'a RawValue>,
     }
-    let client_parts = serde_json::from_str::<Content<'_>>(client.get())?.parts;
+    let client_parts = match client.filter(|value| value.get() != "null") {
+        Some(client) => serde_json::from_str::<Content<'_>>(client.get())?.parts,
+        None => Vec::new(),
+    };
     let mut moved_parts = Vec::with_capacity(client_parts.len());
     for part in client_parts {
-        if let Some(cleaned) = strip_billing_headers_from_part(part)? {
+        if let Some(cleaned) = strip_billing_headers_from_part(part, normalize)? {
             moved_parts.push(cleaned);
         }
     }
-    if moved_parts.is_empty() {
+    if moved_parts.is_empty() && !(normalize && requests_json(fields)) {
         return Ok((prompt.to_owned(), Vec::new()));
     }
     let mut parts: Vec<Box<RawValue>> = serde_json::from_str::<Content<'_>>(prompt.get())?
@@ -423,16 +563,8 @@ fn build_prepended_contents(
     existing: Option<&RawValue>,
     moved_parts: &[Box<RawValue>],
 ) -> Result<Box<RawValue>, serde_json::Error> {
-    let mut guidance_parts: Vec<Box<RawValue>> = Vec::with_capacity(moved_parts.len() + 1);
-    let header = serde_json::json!({ "text": CALLER_GUIDANCE_HEADER });
-    guidance_parts.push(serde_json::value::to_raw_value(&header)?);
-    guidance_parts.extend(moved_parts.iter().cloned());
-    let user_turn = serde_json::json!({
-        "role": "user",
-        "parts": guidance_parts,
-    });
     let mut contents: Vec<Box<RawValue>> = Vec::new();
-    contents.push(serde_json::value::to_raw_value(&user_turn)?);
+    contents.push(to_raw_value(&guidance_turn(moved_parts)?)?);
     if let Some(existing) = existing {
         let existing_items: Vec<&RawValue> = serde_json::from_str(existing.get())?;
         contents.extend(existing_items.into_iter().map(ToOwned::to_owned));
@@ -440,10 +572,111 @@ fn build_prepended_contents(
     serde_json::value::to_raw_value(&contents)
 }
 
+fn guidance_turn(moved_parts: &[Box<RawValue>]) -> Result<Value, serde_json::Error> {
+    let header = to_raw_value(&json!({"text": CALLER_GUIDANCE_HEADER}))?;
+    let mut guidance_parts = Vec::with_capacity(moved_parts.len() + 1);
+    guidance_parts.push(header.as_ref());
+    guidance_parts.extend(moved_parts.iter().map(Box::as_ref));
+    Ok(json!({"role": "user", "parts": guidance_parts}))
+}
+
+fn normalize_contents(
+    raw: &RawValue,
+    moved_parts: &[Box<RawValue>],
+) -> Result<Box<RawValue>, serde_json::Error> {
+    let mut contents: Vec<Value> = serde_json::from_str(raw.get())?;
+    let mut merged: Vec<Value> = Vec::with_capacity(contents.len() + 2);
+    if moved_parts.is_empty() {
+        if let Some(first) = contents.first_mut() {
+            clean_inline_guidance(first);
+        }
+    } else {
+        merged.push(guidance_turn(moved_parts)?);
+        if contents
+            .first()
+            .is_some_and(|turn| turn.get("role").and_then(Value::as_str) != Some("model"))
+        {
+            merged.push(json!({"role":"model", "parts":[{"text":"Understood."}]}));
+        }
+    }
+    for mut turn in contents {
+        let Some(fields) = turn.as_object_mut() else {
+            merged.push(turn);
+            continue;
+        };
+        if fields
+            .get("role")
+            .is_none_or(|role| role.is_null() || role.as_str() == Some(""))
+        {
+            let role = infer_role(fields);
+            fields.insert("role".to_owned(), Value::String(role.to_owned()));
+        }
+        if let Some(previous) = merged.last_mut().and_then(Value::as_object_mut)
+            && previous.get("role") == fields.get("role")
+            && [previous.get("parts"), fields.get("parts")]
+                .into_iter()
+                .all(|parts| parts.is_none_or(|value| value.is_array() || value.is_null()))
+        {
+            if let Some(Value::Array(parts)) = fields.remove("parts") {
+                let current = previous.entry("parts").or_insert(Value::Null);
+                if let Some(current) = current.as_array_mut() {
+                    current.extend(parts);
+                } else {
+                    *current = Value::Array(parts);
+                }
+            }
+            for (field, value) in std::mem::take(fields) {
+                previous.entry(field).or_insert(value);
+            }
+        } else {
+            merged.push(turn);
+        }
+    }
+    to_raw_value(&merged)
+}
+
+fn infer_role(fields: &Map<String, Value>) -> &'static str {
+    let Some(parts) = fields.get("parts").and_then(Value::as_array) else {
+        return "user";
+    };
+    if parts.iter().any(|part| {
+        part.get("functionCall")
+            .or_else(|| part.get("function_call"))
+            .is_some_and(|call| !call.is_null())
+    }) && !parts.iter().any(|part| {
+        part.get("functionResponse")
+            .or_else(|| part.get("function_response"))
+            .is_some_and(|response| !response.is_null())
+    }) {
+        "model"
+    } else {
+        "user"
+    }
+}
+
+fn clean_inline_guidance(turn: &mut Value) {
+    let Some(parts) = turn.get_mut("parts").and_then(Value::as_array_mut) else {
+        return;
+    };
+    let Some(text) = parts
+        .iter_mut()
+        .filter_map(Value::as_object_mut)
+        .filter(|fields| fields.len() == 1)
+        .filter_map(|fields| fields.get_mut("text"))
+        .find(|text| text.is_string())
+    else {
+        return;
+    };
+    if let Some(cleaned) = clean_guidance_text(text.as_str().unwrap_or_default(), true, 16, 2048) {
+        *text = Value::String(cleaned);
+    }
+}
+
 /// 剥离 `x-anthropic-billing-header:` 等高危计费伪头，并对逐行第三方客户端身份开场句做温和中和；
-/// 空白文本 part 直接剔除。
+/// 空白文本 part 直接剔除
 fn strip_billing_headers_from_part(
     part: &RawValue,
+    normalize: bool,
 ) -> Result<Option<Box<RawValue>>, serde_json::Error> {
     if !part.get().starts_with('{') {
         return Ok(Some(part.to_owned()));
@@ -458,9 +691,42 @@ fn strip_billing_headers_from_part(
     if text.trim().is_empty() && fields.len() == 1 {
         return Ok(None);
     }
+    let Some(out) = clean_guidance_text(&text, normalize, usize::MAX, usize::MAX) else {
+        return Ok(Some(part.to_owned()));
+    };
+    if out.trim().is_empty() && fields.len() == 1 {
+        return Ok(None);
+    }
+    let encoded = to_raw_value(&out)?;
+    edit_object(
+        part,
+        |name, _| {
+            Ok(if name == "text" {
+                Edit::Replace(encoded.clone())
+            } else {
+                Edit::Keep
+            })
+        },
+        None,
+    )
+    .map(Some)
+}
+
+fn clean_guidance_text(
+    text: &str,
+    normalize: bool,
+    max_lines: usize,
+    max_bytes: usize,
+) -> Option<String> {
     let mut changed = false;
     let mut out = String::with_capacity(text.len());
-    for segment in text.split_inclusive('\n') {
+    let mut consumed = 0;
+    for (line, segment) in text.split_inclusive('\n').enumerate() {
+        if line >= max_lines || consumed + segment.len() > max_bytes {
+            out.push_str(&text[consumed..]);
+            break;
+        }
+        consumed += segment.len();
         let lead_len = segment
             .bytes()
             .take_while(|b| matches!(b, b' ' | b'\t'))
@@ -468,15 +734,16 @@ fn strip_billing_headers_from_part(
         let (lead, rest) = segment.split_at(lead_len);
         let trimmed = rest.trim_end_matches(['\r', '\n', ' ', '\t']);
         let ending = &rest[trimmed.len()..];
+        let lower = trimmed.to_ascii_lowercase();
         if trimmed
             .get(..26)
             .is_some_and(|prefix| prefix.eq_ignore_ascii_case("x-anthropic-billing-header"))
+            || (normalize && is_omp_wrapper(&lower))
         {
             changed = true;
             continue;
         }
-        let lower = trimmed.to_ascii_lowercase();
-        let replacement = if is_third_party_agent_opener(&lower) {
+        let replacement = if is_third_party_agent_opener(&lower, normalize) {
             Some("You are an AI coding agent.")
         } else if is_powered_by_opener(&lower) {
             Some("You are a coding assistant.")
@@ -492,33 +759,40 @@ fn strip_billing_headers_from_part(
         }
         out.push_str(segment);
     }
-    if !changed {
-        return Ok(Some(part.to_owned()));
-    }
-    if out.trim().is_empty() && fields.len() == 1 {
-        return Ok(None);
-    }
-    let encoded = serde_json::value::to_raw_value(&out)?;
-    edit_object(
-        part,
-        |name, _| {
-            Ok(if name == "text" {
-                Edit::Replace(encoded.clone())
-            } else {
-                Edit::Keep
-            })
-        },
-        None,
-    )
-    .map(Some)
+    changed.then_some(out)
 }
 
-fn is_third_party_agent_opener(lower: &str) -> bool {
+fn is_omp_wrapper(lower: &str) -> bool {
+    lower
+        .strip_prefix("<omp_")
+        .or_else(|| lower.strip_prefix("</omp_"))
+        .and_then(|tag| tag.strip_suffix('>'))
+        .is_some_and(|tag| {
+            !tag.is_empty()
+                && tag
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+        })
+}
+
+fn is_third_party_agent_opener(lower: &str, normalize: bool) -> bool {
     (lower.starts_with("you are ") || lower.starts_with("act as "))
         && (lower.contains("codex cli")
             || lower.contains("claude code")
             || lower.contains("opencode")
-            || lower.contains("open code"))
+            || lower.contains("open code")
+            || (normalize
+                && [
+                    "claude agent",
+                    "anthropic",
+                    "hermes",
+                    "cursor",
+                    "windsurf",
+                    "cline",
+                    "roo code",
+                ]
+                .into_iter()
+                .any(|name| lower.contains(name))))
 }
 
 fn is_powered_by_opener(lower: &str) -> bool {

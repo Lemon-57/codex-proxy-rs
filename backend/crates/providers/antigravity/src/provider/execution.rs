@@ -132,6 +132,11 @@ impl AntigravityProvider {
                 .and_then(|models| models.get(model.as_str())),
         );
         let terminal_context = ctx.clone();
+        let wire_compat = self.tuning.wire_compat;
+        let account_pacing = self.tuning.account_pacing;
+        let pacer = self.pacer.clone();
+        let sample_capture = self.sample_capture.clone();
+        let selected_account_id = selected.account.id().clone();
         ctx.execute_middleware(
             request.operation().clone(),
             self.kind.clone(),
@@ -199,6 +204,33 @@ impl AntigravityProvider {
                 let pre_checked = pre_selection_guard.filter(|pre| {
                     guard_key.as_ref().is_some_and(|key| pre.matches(key))
                 });
+                // 显式会话沿用亲和键派生的上游会话；线协议兼容开启时，无会话请求按租户与模型
+                // 派生稳定会话标识，计数与搜索请求不携带
+                let derived_session_id = match affinity.as_ref() {
+                    Some(key) => Some(super::affinity::upstream_session_id(key)),
+                    None if wire_compat.normalize_wire_format && !counted && !search => {
+                        let scope = trusted_tenant.as_deref().unwrap_or(client_key_ref.as_str());
+                        let digest = super::refusal_guard::keyed_hmac_hex(
+                            "agy-session-fallback/v1",
+                            format!("{scope}\x1f{}", model.as_str()).as_bytes(),
+                        );
+                        gateway_core::provider_ports::ProviderSessionAffinityKey::try_new(digest)
+                            .ok()
+                            .map(|key| super::affinity::upstream_session_id(&key))
+                    }
+                    None => None,
+                };
+                let mode = if search {
+                    crate::transport::GenerateMode::WebSearch
+                } else if translated_chat {
+                    crate::transport::GenerateMode::Chat { stream }
+                } else {
+                    crate::transport::GenerateMode::from(stream)
+                };
+                // 诊断样本写盘前抹去本次请求使用的访问令牌，仅在记录器启用时复制
+                let redact_token = sample_capture
+                    .is_some()
+                    .then(|| selected.material.access_token.clone());
                 let events = async_stream::try_stream! {
                     if cancellation.is_cancelled() {
                         Err(unsent(Kind::Cancelled))?;
@@ -240,12 +272,74 @@ impl AntigravityProvider {
                     }
                     let probe_token = is_diagnostic_probe
                         .then(|| selected.material.access_token.clone());
+                    // 项目目录事实在发送前即可确定，固定探测的项目发现仍在可取消的发送阶段完成
+                    let (catalog_project, default_max_output_tokens) = match selected.project {
+                        Project::Catalog {
+                            project,
+                            max_output_tokens,
+                        } => (Some(project), max_output_tokens),
+                        Project::Discover => (None, None),
+                    };
+                    let gen_options = crate::transport::GenerateRequestOptions {
+                        compat: wire_compat,
+                        session_id: derived_session_id.as_deref(),
+                        default_max_output_tokens,
+                        is_diagnostic_probe,
+                    };
+                    let upstream_stream = !counted
+                        && (matches!(
+                            mode,
+                            crate::transport::GenerateMode::Stream
+                                | crate::transport::GenerateMode::Chat { stream: true }
+                        ) || crate::transport::should_force_upstream_sse(
+                            mode,
+                            model.as_str(),
+                            &body,
+                            gen_options,
+                        ));
                     let record_failure = async |error| {
                         let error = match &probe_token {
                             Some(token) => crate::transport::connection_test_error(error, token),
                             None => error,
                         };
                         let recorded = feedback.record_failure(&selected.account, &model, records_account_feedback, error).await;
+                        // 裸 429 只让该账号短暂让位并留存有界脱敏样本，不冷却、不停用账号
+                        if crate::transport::is_bare_generic_429(&recorded) && !is_diagnostic_probe {
+                            pacer.record_bare_429(&selected_account_id, Instant::now());
+                            if let Some(capture) = &sample_capture {
+                                let fallback_key;
+                                let key = match guard_key.as_ref() {
+                                    Some(key) => key,
+                                    None => {
+                                        fallback_key = super::refusal_guard::build_guard_key(
+                                            trusted_tenant.as_deref().unwrap_or(client_key_ref.as_str()),
+                                            provider_kind.as_str(),
+                                            model.as_str(),
+                                            guard_op_name,
+                                            super::refusal_guard::REWRITE_PROFILE_VERSION,
+                                            &body,
+                                        );
+                                        &fallback_key
+                                    }
+                                };
+                                let redact_ref = redact_token.as_deref();
+                                capture.try_capture(&super::pacing::Bare429Sample {
+                                    model: model.as_str(),
+                                    account_id: selected_account_id.as_str(),
+                                    downstream_stream: stream,
+                                    upstream_stream,
+                                    compat: wire_compat,
+                                    tenant_hash: &key.tenant_hash,
+                                    content_hmac: &key.content_hmac,
+                                    upstream_status: recorded.upstream_status(),
+                                    upstream_error: recorded
+                                        .raw_upstream_error()
+                                        .map(gateway_core::error::RawUpstreamError::as_str),
+                                    inbound_body: &body,
+                                    redact: redact_ref.as_slice(),
+                                });
+                            }
+                        }
                         if crate::transport::is_bare_generic_429(&recorded)
                             && let Some(ref key) = guard_key
                         {
@@ -282,6 +376,12 @@ impl AntigravityProvider {
                         }
                         recorded
                     };
+                    // 单账号出站节拍在发送前等待，此时取消或超时都确定未发送
+                    if !counted && !is_diagnostic_probe && !account_pacing.is_zero() {
+                        pacer
+                            .wait_turn(&selected_account_id, account_pacing, &cancellation, deadline)
+                            .await?;
+                    }
                     let response = tokio::select! {
                         biased;
                         _ = cancellation.cancelled() => Err(ProviderError::new(Kind::Cancelled, UpstreamSendState::Ambiguous)),
@@ -291,19 +391,14 @@ impl AntigravityProvider {
                             if counted {
                                 return resource.count_tokens(token, &body, &headers).await;
                             }
-                            let project = match selected.project {
-                                Project::Catalog(project) => project,
+                            let project = match catalog_project {
+                                Some(project) => project,
                                 // 固定探测使用该账号实际授权的项目，包括尚无公开目录的停用账号
-                                Project::Discover => resource.account_info(token).await?.project,
+                                None => resource.account_info(token).await?.project,
                             };
-                            let mode = if search {
-                                crate::transport::GenerateMode::WebSearch
-                            } else if translated_chat {
-                                crate::transport::GenerateMode::Chat { stream }
-                            } else {
-                                crate::transport::GenerateMode::from(stream)
-                            };
-                            resource.generate(&project, model.as_str(), token, &body, mode, &headers).await
+                            resource
+                                .generate_with_options(&project, model.as_str(), token, &body, mode, &headers, gen_options)
+                                .await
                         } => response,
                     };
                     let response = match response {
@@ -317,7 +412,7 @@ impl AntigravityProvider {
                     let mut events: gateway_core::engine::provider::EventStream = if counted {
                         Box::pin(crate::transport::count_events(response, context))
                     } else {
-                        Box::pin(crate::transport::events(response, context))
+                        Box::pin(crate::transport::events_from_upstream(response, context, upstream_stream))
                     };
                     let mut saw_terminal_completed = false;
                     while let Some(event) = events.next().await {

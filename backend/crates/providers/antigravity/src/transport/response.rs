@@ -2,7 +2,7 @@
 
 use crate::transport::{sent, unwrap_frame};
 use bytes::Bytes;
-use futures::{Stream, TryStreamExt};
+use futures::{Stream, TryStreamExt, future::Either};
 use gateway_core::{
     error::{ProviderError, ProviderErrorKind as Kind},
     event::{
@@ -17,12 +17,16 @@ use gateway_core::{
 use gateway_protocol::{
     genai::{GENAI_PROTOCOL, GenerateContentObservation, GenerationFinish, primary_text_parts},
     openai::sse::{
-        MAX_SSE_EVENT_BUFFER_BYTES, SseEvent, SseEventDecoder, encode_sse_event_with_metadata,
+        MAX_SSE_EVENT_BUFFER_BYTES, SseError, SseEvent, SseEventDecoder,
+        encode_sse_event_with_metadata,
     },
 };
 use reqwest::Response;
-use serde_json::Value;
-use std::time::{Duration, Instant};
+use serde_json::{Map, Value};
+use std::{
+    collections::BTreeMap,
+    time::{Duration, Instant},
+};
 
 const MAX_PRELUDE_FRAMES: usize = 8;
 const MAX_PRELUDE_BYTES: usize = 256 * 1024;
@@ -66,6 +70,343 @@ pub(crate) fn events(
     context: ResponseContext,
 ) -> impl Stream<Item = Result<ProviderEvent, ProviderError>> + Send + 'static {
     events_with_prelude_hold_limit(response, context, DEFAULT_PRELUDE_HOLD_LIMIT)
+}
+
+pub(crate) fn events_from_upstream(
+    response: Response,
+    context: ResponseContext,
+    upstream_stream: bool,
+) -> impl Stream<Item = Result<ProviderEvent, ProviderError>> + Send + 'static {
+    if upstream_stream && !context.stream {
+        Either::Left(aggregate_upstream_sse(response, context))
+    } else {
+        Either::Right(super::events(response, context))
+    }
+}
+
+fn aggregate_upstream_sse(
+    mut response: Response,
+    context: ResponseContext,
+) -> impl Stream<Item = Result<ProviderEvent, ProviderError>> + Send + 'static {
+    let ResponseContext {
+        model,
+        deadline,
+        cancel,
+        token,
+        pricing,
+        started_at,
+        ..
+    } = context;
+    let headers_ms = elapsed_ms(started_at);
+    let http_status = response.status().as_u16();
+    let (has_retry_after_header, header_retry_after) =
+        super::failure::parse_retry_after_header(response.headers());
+    async_stream::try_stream! {
+        let mut timings = ProviderResponseTimings { headers_ms: Some(headers_ms), ..Default::default() };
+        let observation = ProviderResponseObservation::new(
+            UpstreamTransport::new("http").map_err(|_| sent(Kind::ProviderInfrastructureUnavailable))?,
+        ).with_status_code(http_status);
+        let mut decoder = SseEventDecoder::with_max_event_bytes(MAX_SSE_EVENT_BUFFER_BYTES);
+        let mut observed = GenerateContentObservation::default();
+        let mut aggregate = GenerateContentAggregate::default();
+        let mut frame_count = 0;
+        let mut decoded_bytes = 0usize;
+        let mut saw_non_placeholder = false;
+        let mut latest_usage = None;
+        let mut priceable = pricing.is_some();
+        loop {
+            let chunk = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => Err(sent(Kind::Cancelled)),
+                _ = deadline.wait() => Err(sent(Kind::Timeout)),
+                result = response.chunk() => result.map_err(|e| sent(Kind::Transport).with_source(e.without_url())),
+            }?;
+            let eof = chunk.is_none();
+            let frames = match chunk {
+                Some(bytes) => decoder.push(&bytes),
+                None => decoder.finish(),
+            }.map_err(|error| match error {
+                SseError::BufferExceeded { .. } => sent(Kind::MessageTooBig),
+                _ => sent(Kind::Protocol).with_source(error),
+            })?;
+            for frame in frames {
+                let inner = unwrap_frame(&frame.data)?;
+                decoded_bytes = decoded_bytes.saturating_add(inner.len());
+                if decoded_bytes > MAX_SSE_EVENT_BUFFER_BYTES {
+                    Err(sent(Kind::MessageTooBig))?;
+                }
+                let value: Value = serde_json::from_slice(&inner).map_err(|e| sent(Kind::Protocol).with_source(e))?;
+                if value.get("error").is_some_and(Value::is_object) {
+                    yield ProviderEvent::observation(observation.clone().with_timings(timings));
+                    Err(super::failure::body_error(
+                        embedded_error_status(&value),
+                        &frame.data,
+                        &token,
+                        has_retry_after_header,
+                        header_retry_after,
+                        http_status == 200,
+                    ))?;
+                }
+                frame_count += 1;
+                saw_non_placeholder |= !is_pure_placeholder_frame(&value);
+                observe_timings(&mut timings, &value, elapsed_ms(started_at));
+                priceable &= crate::billing::supports_pricing(&value);
+                if let Some(frame_usage) = observed.observe(&value) {
+                    latest_usage = Some(usage(frame_usage));
+                }
+                aggregate.merge(value).ok_or_else(|| sent(Kind::Protocol))?;
+            }
+            if eof {
+                break;
+            }
+        }
+        let observation = observation.with_timings(timings);
+        if frame_count == 0 || !saw_non_placeholder {
+            yield ProviderEvent::observation(observation.clone());
+            if frame_count > 0 {
+                Err(super::failure::placeholder_only_eof(frame_count, latest_usage.as_ref()))?;
+            }
+            Err(sent(Kind::Protocol))?;
+        }
+        let ending = match observed.finish() {
+            Some(ending) => ending,
+            None => {
+                yield ProviderEvent::observation(observation.clone());
+                Err(sent(Kind::Protocol))?
+            }
+        };
+        let value = aggregate.finish();
+        let meta = ResponseMeta::new(
+            value.get("responseId").and_then(Value::as_str)
+                .map_or_else(|| uuid::Uuid::now_v7().to_string(), str::to_owned),
+            value.get("modelVersion").and_then(Value::as_str).unwrap_or(model.as_str()),
+        );
+        let text = primary_text_parts(&value).collect::<String>();
+        let bytes = serde_json::to_vec(&value).map_err(|e| sent(Kind::Protocol).with_source(e))?;
+        let wire = ProtocolWireEvent::raw_json(GENAI_PROTOCOL, Bytes::from(bytes))
+            .map_err(|_| sent(Kind::Protocol))?;
+        let mut event = ProviderEvent::wire(wire).with_fact(GatewayEvent::Started(meta.clone()));
+        event.attach_observation(observation);
+        if !text.is_empty() {
+            event = event.with_fact(GatewayEvent::ContentAdded(ContentItem::new(0, ContentKind::Text)))
+                .with_fact(GatewayEvent::TextDelta(TextDelta { content_index: 0, text }));
+        }
+        let calculated_cost = latest_usage.as_ref().filter(|_| priceable)
+            .and_then(|usage| crate::billing::calculate(model.as_str(), usage, pricing.as_ref()));
+        if let Some(usage) = latest_usage {
+            event = event.with_fact(GatewayEvent::Usage(usage));
+        }
+        yield event;
+        if let Some(breakdown) = calculated_cost {
+            yield ProviderEvent::canonical(GatewayEvent::CalculatedCost(breakdown.calculated_cost()));
+        }
+        yield ProviderEvent::canonical(GatewayEvent::Completed(meta.with_finish_reason(finish_reason(ending))));
+    }
+}
+
+#[derive(Default)]
+struct GenerateContentAggregate {
+    fields: Map<String, Value>,
+    candidates: BTreeMap<u64, Map<String, Value>>,
+    saw_candidates: bool,
+}
+
+impl GenerateContentAggregate {
+    fn merge(&mut self, value: Value) -> Option<()> {
+        let Value::Object(fields) = value else {
+            return None;
+        };
+        for (key, field) in fields {
+            match key.as_str() {
+                "responseId" | "modelVersion" | "createTime" => {
+                    if field.as_str().is_some_and(|text| !text.is_empty()) {
+                        self.fields.entry(key).or_insert(field);
+                    }
+                }
+                "candidates" => match field {
+                    Value::Array(candidates) => {
+                        self.saw_candidates = true;
+                        for candidate in candidates {
+                            let Value::Object(candidate) = candidate else {
+                                return None;
+                            };
+                            let index = candidate
+                                .get("index")
+                                .and_then(Value::as_u64)
+                                .unwrap_or_default();
+                            merge_candidate(self.candidates.entry(index).or_default(), candidate)?;
+                        }
+                    }
+                    Value::Null => (),
+                    _ => return None,
+                },
+                _ => {
+                    self.fields.insert(key, field);
+                }
+            }
+        }
+        Some(())
+    }
+
+    fn finish(mut self) -> Value {
+        if self.saw_candidates {
+            let candidates = self.candidates.into_values().map(Value::Object).collect();
+            self.fields
+                .insert("candidates".to_owned(), Value::Array(candidates));
+        }
+        Value::Object(self.fields)
+    }
+}
+
+fn merge_candidate(target: &mut Map<String, Value>, fields: Map<String, Value>) -> Option<()> {
+    for (key, field) in fields {
+        match key.as_str() {
+            "content" if field.is_null() => (),
+            "content" => {
+                let content = target
+                    .entry(key)
+                    .or_insert_with(|| Value::Object(Map::new()));
+                merge_candidate_content(content, field)?;
+            }
+            "index" if field.is_null() => (),
+            "finishReason" if field.as_str() == Some("FINISH_REASON_UNSPECIFIED") => (),
+            "finishReason" | "finishMessage" | "safetyRatings" | "citationMetadata"
+            | "groundingMetadata" | "urlContextMetadata" | "avgLogprobs" | "logprobsResult"
+                if !is_nonempty(&field) => {}
+            _ => {
+                target.insert(key, field);
+            }
+        }
+    }
+    Some(())
+}
+
+fn is_nonempty(value: &Value) -> bool {
+    match value {
+        Value::Null => false,
+        Value::String(text) => !text.is_empty(),
+        Value::Array(items) => !items.is_empty(),
+        Value::Object(fields) => !fields.is_empty(),
+        _ => true,
+    }
+}
+
+fn merge_candidate_content(target: &mut Value, value: Value) -> Option<()> {
+    let (Some(target), Value::Object(fields)) = (target.as_object_mut(), value) else {
+        return None;
+    };
+    target
+        .entry("role")
+        .or_insert_with(|| Value::String("model".to_owned()));
+    for (key, field) in fields {
+        match key.as_str() {
+            "role" if !field.as_str().is_some_and(|role| !role.is_empty()) => (),
+            "parts" if field.is_null() => (),
+            "parts" => {
+                let Value::Array(parts) = field else {
+                    return None;
+                };
+                let current = target
+                    .entry(key)
+                    .or_insert_with(|| Value::Array(Vec::new()));
+                let current = current.as_array_mut()?;
+                for part in parts {
+                    merge_part(current, part);
+                }
+            }
+            _ => {
+                target.insert(key, field);
+            }
+        }
+    }
+    Some(())
+}
+
+fn merge_part(parts: &mut Vec<Value>, part: Value) {
+    if is_empty_text_part(&part) {
+        if parts.is_empty() {
+            parts.push(part);
+        }
+        return;
+    }
+    if parts.last().is_some_and(is_empty_text_part) {
+        parts.pop();
+    }
+    if let Some(text) = mergeable_text(&part)
+        && let Some(previous) = parts.last_mut().and_then(Value::as_object_mut)
+    {
+        let signature = part.as_object().and_then(nonempty_signature);
+        if text.is_empty()
+            && part.get("thought").is_none()
+            && let Some((key, signature)) = signature
+        {
+            if nonempty_signature(previous).is_none() {
+                set_signature(previous, key, signature);
+                return;
+            }
+        } else if is_text_fields(previous)
+            && is_thought(previous.get("thought")) == is_thought(part.get("thought"))
+        {
+            if let Some(Value::String(current)) = previous.get_mut("text") {
+                current.push_str(text);
+            }
+            if let Some((key, signature)) = signature {
+                set_signature(previous, key, signature);
+            }
+            return;
+        }
+    }
+    parts.push(part);
+}
+
+fn is_empty_text_part(part: &Value) -> bool {
+    part.as_object().is_some_and(|fields| {
+        fields.len() == 1 && fields.get("text").and_then(Value::as_str) == Some("")
+    })
+}
+
+fn is_thought(value: Option<&Value>) -> bool {
+    value.and_then(Value::as_bool) == Some(true)
+}
+
+fn is_text_fields(fields: &Map<String, Value>) -> bool {
+    fields.get("text").is_some_and(Value::is_string)
+        && fields.keys().all(|key| {
+            matches!(
+                key.as_str(),
+                "text" | "thought" | "thoughtSignature" | "thought_signature"
+            )
+        })
+}
+
+fn mergeable_text(part: &Value) -> Option<&str> {
+    part.as_object()
+        .filter(|fields| is_text_fields(fields))?
+        .get("text")?
+        .as_str()
+}
+
+fn nonempty_signature(fields: &Map<String, Value>) -> Option<(&'static str, &str)> {
+    ["thoughtSignature", "thought_signature"]
+        .into_iter()
+        .find_map(|key| {
+            let signature = fields.get(key)?.as_str()?;
+            (!signature.is_empty()).then_some((key, signature))
+        })
+}
+
+fn set_signature(fields: &mut Map<String, Value>, key: &str, signature: &str) {
+    fields.remove(if key == "thoughtSignature" {
+        "thought_signature"
+    } else {
+        "thoughtSignature"
+    });
+    fields.insert(key.to_owned(), Value::String(signature.to_owned()));
+}
+
+fn embedded_error_status(value: &Value) -> Option<u16> {
+    let code = value.pointer("/error/code")?.as_u64()?;
+    u16::try_from(code).ok()
 }
 
 pub(crate) fn events_with_prelude_hold_limit(
@@ -159,13 +500,8 @@ pub(crate) fn events_with_prelude_hold_limit(
                         buffered_events.clear();
                         yield ProviderEvent::observation(observation.clone().with_timings(timings));
                     }
-                    let status = value
-                        .get("error")
-                        .and_then(|e| e.get("code"))
-                        .and_then(Value::as_u64)
-                        .and_then(|code| u16::try_from(code).ok());
                     Err(super::failure::body_error(
-                        status,
+                        embedded_error_status(&value),
                         &frame.data,
                         &token,
                         has_retry_after_header,
