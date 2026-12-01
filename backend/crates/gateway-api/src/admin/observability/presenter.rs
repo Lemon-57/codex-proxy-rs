@@ -263,6 +263,8 @@ pub(crate) fn usage_list_record_view(
         upstream_status_code: record.upstream_status_code,
         error_code: record.error_code,
         error_message: record.error_message,
+        upstream_error_message: record.upstream_error_message,
+        retry_after_ms: record.retry_after_ms,
         error_kind: record.error_kind,
         websocket_close_code: record.websocket_close_code,
         continuation_unavailable_reason: record.continuation_unavailable_reason,
@@ -1354,13 +1356,14 @@ pub(crate) fn diagnostics_view(
             .map(|item| DiagnosticItemView {
                 providers: item.providers,
                 platform_icon: item.platform_icon,
-                key: item.key,
+                account_email: item.account_email,
                 authentication_kind: item.account_authentication_kind,
-                name: if item.name == "__none__" {
+                name: if item.key == "__none__" {
                     "未知".to_owned()
                 } else {
                     item.name
                 },
+                key: item.key,
                 request_count: item.request_count,
                 account_plan_type: item.account_plan_type,
                 account_plan_type_display: item.account_plan_type_display,

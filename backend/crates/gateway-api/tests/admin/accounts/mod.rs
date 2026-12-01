@@ -127,7 +127,7 @@ mod query {
             "search": "  operator  ",
             "planType": "  TEAM  ",
             "status": "normal",
-            "sortBy": "lastUsedAt",
+            "sortBy": "name",
             "sortDirection": "desc"
         }))
         .expect("deserialize account query");
@@ -141,10 +141,7 @@ mod query {
         assert_eq!(query.search.as_deref(), Some("operator"));
         assert_eq!(query.plan_type.as_deref(), Some("team"));
         assert_eq!(query.status, Some(AccountStatus::Normal));
-        assert_eq!(
-            query.sort.expect("sort").field,
-            AccountSortField::LastUsedAt
-        );
+        assert_eq!(query.sort.expect("sort").field, AccountSortField::Name);
         assert_eq!(
             query.sort.expect("copy sort").direction,
             SortDirection::Desc

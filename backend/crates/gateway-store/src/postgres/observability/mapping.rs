@@ -280,6 +280,7 @@ fn admin_diagnostic_observation(
     admin_observability::DiagnosticObservation {
         key: observation.key,
         name: observation.name,
+        account_email: observation.account_email,
         providers: observation.providers,
         platform_icon: observation.platform_icon,
         account_authentication_kind: observation.account_authentication_kind,
@@ -369,6 +370,8 @@ pub(crate) fn usage_list_record_from_row(
     )?;
     Ok(UsageListRecord {
         has_upstream_error: get(row, "has_upstream_error")?,
+        upstream_error_message: get(row, "upstream_error_message")?,
+        retry_after_ms: optional_unsigned(row, "retry_after_ms")?,
         error_code: get(row, "error_code")?,
         error_message: get(row, "error_message")?,
         error_kind: get(row, "error_kind")?,

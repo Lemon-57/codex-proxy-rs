@@ -932,8 +932,8 @@ OpenAI 仅在允许安全重放且尚未交付不可重放输出时执行下表�
 投影为 `server_error`，HTTP 错误状态及 WS 包装错误的数字状态投影为 `503`，让客户端执行自己的
 有界重试。Provider 已确认容量不足的初始失败，即使没有这两个错误码，也返回 `503`。
 SSE/WS 的 `response.failed` 保留原消息、响应 ID 与其他业务字段；客户端无法消费的裸 `error`
-继续按现有规则投影为 `response.failed`。容量错误的 `Retry-After`、`retry-after-ms` 从响应头及错误事件的
-headers 中移除，避免客户端再次等待旧账号；关联 ID 等其他响应头保留，其他错误码不受影响。
+继续按现有规则投影为 `response.failed`。最终返回容量错误或因容量不足换号后要求客户端重放时，
+HTTP 响应头与 SSE／WS 错误事件保留上游提供的 `Retry-After` 和 `retry-after-ms`。
 内部上游状态、等待提示、错误码、原始事件及计量事实保持不变；已开始输出的请求由
 客户端决定如何恢复，代理不因此重放已提交的请求。
 `flex_unavailable` 是当前请求的终止拒绝，保留原始错误，不自动重试、切换传输或冷却账号
@@ -1345,7 +1345,7 @@ RT 更新始终核验原邮箱、用户 ID、OAuth 主体和凭据版本。默�
 - `provider`: `openai` 或 `xai`，省略或空值表示不过滤
 - `groupId`: 分组 ID、`ungrouped`，或省略以不过滤
 - `status`: `normal`、`quota_paused`、`quota_exhausted`、`rate_limited`、`disabled`、`error`
-- `sortBy`: `email`、`status`、`planType`、`usage`、`lastUsedAt`、`expiresAt`
+- `sortBy`: `name`（显示名称，缺失时依次使用邮箱、上游账号 ID、本地 ID）、`status`、`planType`、`usage`、`lastUsedAt`、`expiresAt`
 - `sortDirection`: `asc`、`desc`
 
 账号列表的 `search` 仅按字面量包含匹配名称和邮箱，不区分大小写；`%`、`_` 和 `\` 按普通字符处理
@@ -1388,6 +1388,7 @@ OpenAI OAuth 账号的 `capabilities.quotaSettingsSupported` 为真。通过 `PO
 该轮存在对应通用桶的请求使用证据或新窗口非零用量时跳过，不把重置前的使用或具名桶用量算入本轮。
 正常请求的额度反馈即使用量取整为 0% 也保留使用证据，主动额度刷新不会清除；成功的账号预热同样计入。
 无重置时间时等待后续观测，不通过空闲窗口滚动的倒计时推迟已登记的边界。
+手动或自动用卡确认成功后，已开启预热的通用周桶从确认时间起满 5 分钟复查。额度恢复且本轮空闲时才发送，重试最近一次用卡时沿用原预热进度。
 同批到期的通用窗口合并一次请求，领取进度跨重启保留；已领取请求发生超时或取消时不自动重放。
 账号停用、凭据不可用、额度耗尽或达到调度上限时不执行；复查失败最多每 5 分钟重查
 
@@ -1678,8 +1679,9 @@ OAuth 等待回调期间允许修改代理。提交时若代理已删除、停�
   `unreachable` 表示无法连接代理端点，`tunnel_failed` 表示代理隧道协商失败。
   `check_proxy` 表示本次使用代理且建连失败，不能据此判定故障在代理；无提示时为 `null`
 - `sendState` 为 `not_sent`、`sent`、`ambiguous`，非 Provider 错误为 `null`
-- `error`、`providerErrorCode`、`providerErrorType`、`upstreamStatus`、`upstreamContentType` 和
-  `upstreamBody` 是实际捕获的原始诊断字段；缺失时为 `null`，不会由本地猜测或翻译
+- `upstreamStatus` 可单独返回；`upstreamContentType` 和 `upstreamBody` 仅在有可展示的原始响应时返回
+- Antigravity 的 `providerErrorCode` 取 Google ErrorInfo 的 `reason`，`providerErrorType` 取 Google 的 `status`。
+  `error` 优先展示可安全返回的上游消息，缺失时使用网关提示。验证链接不随连接测试返回
 
 ### 后台导入任务
 
@@ -3186,7 +3188,8 @@ Client Key 的频率、并发和费用预算限制分别为 `key_rate_limited`�
 或 WS 关闭帧的 `closeReason`、`lastEventType`；不重新分类错误，也不包含原始请求、任意响应头或本地原因链。
 缺失、非 JSON 或未识别的结构返回 `null`，完整受控诊断通过诊断包获取。
 详情的 `message` 是网关摘要，不等同于上游 `upstreamError.message`；
-`retryAfterMs` 是已记录的重试等待毫秒数，未记录时为 `null`
+列表的 `upstreamErrorMessage` 优先取上游消息，其次取 WS 关闭原因，两者缺失时为 `null`。
+列表与详情的 `retryAfterMs` 是已记录的重试等待毫秒数，未记录时为 `null`
 
 详情 `attempts[].downstreamCommitted` 为 `true` 时表示已开始客户端响应，为 `false` 时表示未开始。
 中间尝试的运维事件未保存交付边界，返回 `null`；不能据此推断客户端尚未收到响应
@@ -3200,6 +3203,7 @@ Client Key 的频率、并发和费用预算限制分别为 `key_rate_limited`�
 
 使用记录列表和错误排查列表的 `accountPlanType` / `accountPlanTypeDisplay` 来自记录保存的账号订阅快照。
 Antigravity 的展示名取自请求时已观测到的 Google 套餐描述，快照缺少描述时为 `null`
+账号维度诊断按账号 ID 分组，`name` 依次取最近请求快照的账号名称、邮箱和账号 ID，`accountEmail` 返回快照邮箱，其他维度为 `null`。
 账号维度诊断使用该账号最近请求的订阅快照，并通过 `authenticationKind` 返回同一请求的认证类型快照；未保存的字段为 `null`，非账号维度的认证类型为 `null`
 
 管理端请求列表及 Dashboard 最近请求中的 `accountNotes` 来自请求保存的账号备注快照，未保存时为 `null`

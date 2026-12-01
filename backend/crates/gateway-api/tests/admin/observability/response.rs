@@ -753,7 +753,8 @@ async fn diagnostics_should_keep_stable_key_and_display_name_contract() {
                 account_authentication_kind: authentication_kind.map(str::to_owned),
                 account_plan_type: plan_type.map(str::to_owned),
                 account_plan_type_display: None,
-                name: "diag@example.invalid".to_owned(),
+                account_email: Some("diag@example.invalid".to_owned()),
+                name: "__none__".to_owned(),
                 request_count: 2,
                 success_count: 2,
                 failure_count: 0,
@@ -813,11 +814,13 @@ async fn diagnostics_should_keep_stable_key_and_display_name_contract() {
             (
                 &value["data"]["items"][0]["key"],
                 &value["data"]["items"][0]["name"],
+                &value["data"]["items"][0]["accountEmail"],
                 &value["data"]["items"][0]["latencyP95Ms"],
                 &value["data"]["dimension"],
             ),
             (
                 &serde_json::json!("acct_diag"),
+                &serde_json::json!("__none__"),
                 &serde_json::json!("diag@example.invalid"),
                 &serde_json::json!(3800),
                 &serde_json::json!("account"),
@@ -994,6 +997,8 @@ async fn usage_route_projects_request_facts_and_billing() {
             platform_icon: None,
             provider_account_upstream_peer: None,
             has_upstream_error: false,
+            upstream_error_message: None,
+            retry_after_ms: None,
             error_code: None,
             error_message: None,
             error_kind: None,
@@ -1096,6 +1101,8 @@ async fn usage_route_projects_request_facts_and_billing() {
         failed.upstream_status_code = Some(429);
         failed.error_code = Some("server_error".to_owned());
         failed.error_message = Some("The upstream service is temporarily unavailable.".to_owned());
+        failed.upstream_error_message = Some("Retry once capacity is available.".to_owned());
+        failed.retry_after_ms = Some(30_000);
         records.push(failed);
         let mut closed = records[0].clone();
         closed.id = "request_ws_closed".to_owned();
@@ -1138,6 +1145,11 @@ async fn usage_route_projects_request_facts_and_billing() {
     assert!(value["data"]["items"][0]["errorCode"].is_null());
     assert!(value["data"]["items"][0]["errorMessage"].is_null());
     assert_eq!(value["data"]["items"][3]["errorCode"], "server_error");
+    assert_eq!(
+        value["data"]["items"][3]["upstreamErrorMessage"],
+        "Retry once capacity is available."
+    );
+    assert_eq!(value["data"]["items"][3]["retryAfterMs"], 30_000);
     assert_eq!(value["data"]["items"][3]["clientStatusCode"], 503);
     assert_eq!(value["data"]["items"][3]["upstreamStatusCode"], 429);
     assert_eq!(value["data"]["items"][3]["errorOrigin"], "upstream");

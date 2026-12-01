@@ -264,3 +264,41 @@ fn refresh_handles_rotation_inheritance_and_reduced_grants() {
         gateway_admin::ports::provider::ProviderAdminErrorKind::CredentialRefreshRequired
     );
 }
+
+#[test]
+fn optional_scopes_may_be_omitted_while_cloud_platform_remains_required() {
+    let required = vec![
+        "https://www.googleapis.com/auth/cloud-platform".to_owned(),
+        "https://www.googleapis.com/auth/cclog".to_owned(),
+        "https://www.googleapis.com/auth/experimentsandconfigs".to_owned(),
+        "https://www.googleapis.com/auth/aicode".to_owned(),
+    ];
+    let ok_response = json!({
+        "access_token": "access",
+        "refresh_token": "refresh",
+        "token_type": "Bearer",
+        "expires_in": 3600,
+        "scope": "https://www.googleapis.com/auth/cloud-platform https://www.googleapis.com/auth/userinfo.email"
+    });
+    let mut token: oauth::TokenResponse = serde_json::from_value(ok_response).unwrap();
+    let (scopes, rt) = token.resolve_grant(&required, None).unwrap();
+    assert_eq!(rt, "refresh");
+    assert!(scopes.iter().any(|s| s == "https://www.googleapis.com/auth/cloud-platform"));
+
+    let missing_core = json!({
+        "access_token": "access",
+        "refresh_token": "refresh",
+        "token_type": "Bearer",
+        "expires_in": 3600,
+        "scope": "https://www.googleapis.com/auth/userinfo.email https://www.googleapis.com/auth/cclog"
+    });
+    let mut token: oauth::TokenResponse = serde_json::from_value(missing_core).unwrap();
+    let err = token.resolve_grant(&required, None).unwrap_err();
+    assert_eq!(err.kind(), gateway_admin::ports::provider::ProviderAdminErrorKind::Invalid);
+    assert!(
+        err.public_message()
+            .is_some_and(|m| m.contains("https://www.googleapis.com/auth/cloud-platform")),
+        "missing scope should be named in public message: {:?}",
+        err.public_message()
+    );
+}

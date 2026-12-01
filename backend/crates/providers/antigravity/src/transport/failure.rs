@@ -1,10 +1,14 @@
 //! 保留上游错误事实与本地来源，敏感凭据不得进入运维正文
 
 use gateway_core::{
-    error::{ProviderDiagnostic, ProviderError, ProviderErrorKind as Kind, RawUpstreamError},
+    error::{
+        ClientVisibleUpstreamError, GatewayError, ProviderDiagnostic, ProviderError,
+        ProviderErrorKind as Kind, RawUpstreamError,
+    },
     upstream::UpstreamSendState,
 };
 use reqwest::{Response, StatusCode};
+use serde_json::Value;
 use std::time::{Duration, SystemTime};
 
 const MAX_ERROR_BYTES: usize = 64 * 1024;
@@ -211,43 +215,84 @@ fn attach_body(error: ProviderError, body: &str, token: &str) -> ProviderError {
     error.with_raw_upstream_error(RawUpstreamError::new(text))
 }
 
+/// 连接测试只取 Google 的错误字段，验证链接和其他 metadata 留在受控详情中
+pub(crate) fn connection_test_error(error: ProviderError, token: &str) -> ProviderError {
+    let Some(document) = error
+        .raw_upstream_error()
+        .and_then(|raw| serde_json::from_str::<Value>(raw.as_str()).ok())
+    else {
+        return error;
+    };
+    let Some(failure) = google_error(&document) else {
+        return error;
+    };
+    let info = google_error_detail(failure, "type.googleapis.com/google.rpc.ErrorInfo");
+    let safe_text = |value: &Value| {
+        value
+            .as_str()
+            .filter(|s| {
+                !s.trim().is_empty()
+                    && !s.contains("://")
+                    && (token.is_empty() || !s.contains(token))
+            })
+            .map(str::to_owned)
+    };
+    let code = info.and_then(|detail| safe_text(&detail["reason"]));
+    let error_type = safe_text(&failure["status"]);
+    let message = info
+        .and_then(|detail| safe_text(&detail["metadata"]["validation_error_message"]))
+        .or_else(|| safe_text(&failure["message"]));
+    if code.is_none() && error_type.is_none() && message.is_none() {
+        return error;
+    }
+    let message = message.unwrap_or_else(|| {
+        GatewayError::from_provider(&error)
+            .safe_message()
+            .to_owned()
+    });
+    error.with_client_visible_upstream_error(ClientVisibleUpstreamError::new(
+        message, code, error_type,
+    ))
+}
+
+fn google_error(document: &Value) -> Option<&Value> {
+    document
+        .get("error")
+        .or_else(|| document.pointer("/response/error"))
+}
+
+fn google_error_detail<'a>(error: &'a Value, kind: &str) -> Option<&'a Value> {
+    error
+        .get("details")?
+        .as_array()?
+        .iter()
+        .find(|detail| detail["@type"] == kind)
+}
+
 const MAX_QUOTA_RESET_COOLDOWN: Duration = Duration::from_secs(300);
 
 fn retry_info(body: &str) -> Option<Duration> {
-    let document: serde_json::Value = serde_json::from_str(body).ok()?;
-    let error = document
-        .get("error")
-        .or_else(|| document.pointer("/response/error"))?;
-    let details = error.get("details")?.as_array()?;
-    if let Some(delay) = details
-        .iter()
-        .find(|detail| {
-            detail.get("@type").and_then(serde_json::Value::as_str)
-                == Some("type.googleapis.com/google.rpc.RetryInfo")
-        })
+    let document: Value = serde_json::from_str(body).ok()?;
+    let error = google_error(&document)?;
+    if let Some(delay) = google_error_detail(error, "type.googleapis.com/google.rpc.RetryInfo")
         .and_then(|detail| detail.get("retryDelay"))
-        .and_then(serde_json::Value::as_str)
+        .and_then(Value::as_str)
         .and_then(parse_google_seconds)
     {
         return Some(delay);
     }
-    let metadata = details
-        .iter()
-        .find(|detail| {
-            detail.get("@type").and_then(serde_json::Value::as_str)
-                == Some("type.googleapis.com/google.rpc.ErrorInfo")
-        })
+    let metadata = google_error_detail(error, "type.googleapis.com/google.rpc.ErrorInfo")
         .and_then(|detail| detail.get("metadata"))?;
     if let Some(delay) = metadata
         .get("quotaResetDelay")
-        .and_then(serde_json::Value::as_str)
+        .and_then(Value::as_str)
         .and_then(parse_go_duration)
     {
         return Some(delay.min(MAX_QUOTA_RESET_COOLDOWN));
     }
     if let Some(ts) = metadata
         .get("quotaResetTimeStamp")
-        .and_then(serde_json::Value::as_str)
+        .and_then(Value::as_str)
         .and_then(|raw| chrono::DateTime::parse_from_rfc3339(raw).ok())
     {
         let until: SystemTime = ts.into();

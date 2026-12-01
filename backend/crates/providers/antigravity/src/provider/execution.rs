@@ -4,6 +4,7 @@ use super::{AntigravityProvider, candidates::Project};
 use crate::transport::unsent;
 use futures::StreamExt;
 use gateway_core::{
+    account::AccountEligibilityPolicy,
     engine::{
         AttemptContext,
         provider::{
@@ -129,8 +130,11 @@ impl AntigravityProvider {
                         .map(str::to_owned),
                     _ => None,
                 };
+                let is_diagnostic_probe =
+                    terminal_context.account_eligibility() == AccountEligibilityPolicy::BypassForDiagnostic;
                 let guard_eligible = !counted
                     && !search
+                    && !is_diagnostic_probe
                     && (guard_policy.shadow_enabled || guard_policy.enforce_enabled);
                 let guard_op_name = if stream { "streamGenerateContent" } else { "generateContent" };
                 let guard_key = guard_eligible.then(|| {
@@ -183,7 +187,13 @@ impl AntigravityProvider {
                             }
                         }
                     }
+                    let probe_token = is_diagnostic_probe
+                        .then(|| selected.material.access_token.clone());
                     let record_failure = async |error| {
+                        let error = match &probe_token {
+                            Some(token) => crate::transport::connection_test_error(error, token),
+                            None => error,
+                        };
                         let recorded = feedback.record_failure(&selected.account, &model, records_account_feedback, error).await;
                         if crate::transport::is_bare_generic_429(&recorded)
                             && let Some(ref key) = guard_key

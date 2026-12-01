@@ -166,18 +166,26 @@ impl TokenResponse {
             })
             .or_else(|| previous.map(|p| p.scopes.clone()))
             .ok_or_else(invalid)?;
-        let optional_scope = "https://www.googleapis.com/auth/aicode";
-        if !required_scopes
+        const OPTIONAL_SCOPES: &[&str] = &[
+            "https://www.googleapis.com/auth/cclog",
+            "https://www.googleapis.com/auth/experimentsandconfigs",
+            "https://www.googleapis.com/auth/aicode",
+        ];
+        let missing_scopes: Vec<&str> = required_scopes
             .iter()
-            .filter(|s| s.as_str() != optional_scope)
-            .all(|s| scopes.contains(s))
-        {
+            .map(String::as_str)
+            .filter(|s| !OPTIONAL_SCOPES.contains(s) && !scopes.iter().any(|g| g == s))
+            .collect();
+        if !missing_scopes.is_empty() {
             return Err(error(if previous.is_some() {
                 ProviderAdminErrorKind::CredentialRefreshRequired
             } else {
                 ProviderAdminErrorKind::Invalid
             })
-            .with_public_message("Google 未授予该客户端配置的权限范围"));
+            .with_public_message(&format!(
+                "Google 未授予该客户端配置的权限范围（缺少：{}）",
+                missing_scopes.join(", ")
+            )));
         }
         let refresh_token = self
             .refresh_token
