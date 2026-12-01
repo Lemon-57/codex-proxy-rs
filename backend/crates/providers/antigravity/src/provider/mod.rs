@@ -46,6 +46,7 @@ pub(crate) struct AntigravityProvider {
     clients: crate::transport::ClientPool,
     feedback: Arc<AccountFeedbackStats>,
     refusal_guard: Arc<dyn ProviderRefusalGuardPort>,
+    refusal_guard_policy: refusal_guard::RefusalGuardPolicy,
 }
 
 impl AntigravityProvider {
@@ -73,7 +74,18 @@ impl AntigravityProvider {
             clients: Default::default(),
             feedback: ports.account_feedback(),
             refusal_guard: ports.refusal_guard(),
+            refusal_guard_policy: refusal_guard::RefusalGuardPolicy::default(),
         }
+    }
+
+    /// 装配时注入护栏策略（生产由进程环境推导，测试可直接注入）
+    #[must_use]
+    pub(crate) const fn with_refusal_guard_policy(
+        mut self,
+        policy: refusal_guard::RefusalGuardPolicy,
+    ) -> Self {
+        self.refusal_guard_policy = policy;
+        self
     }
 }
 

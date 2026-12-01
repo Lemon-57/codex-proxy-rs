@@ -40,15 +40,18 @@ pub fn initialize(ports: ProviderStorePorts) -> Result<ProviderBundle, ConfigErr
         catalog.clone(),
         origin.clone(),
     ));
-    let core = Arc::new(provider::AntigravityProvider::new(
-        kind.clone(),
-        &ports,
-        credentials.clone(),
-        catalog.clone(),
-        quota.clone(),
-        release.clone(),
-        origin,
-    ));
+    let core = Arc::new(
+        provider::AntigravityProvider::new(
+            kind.clone(),
+            &ports,
+            credentials.clone(),
+            catalog.clone(),
+            quota.clone(),
+            release.clone(),
+            origin,
+        )
+        .with_refusal_guard_policy(provider::refusal_guard::RefusalGuardPolicy::from_env()),
+    );
     let admin = Arc::new(admin::AntigravityAdmin {
         kind: kind.clone(),
         credentials: credentials.clone(),

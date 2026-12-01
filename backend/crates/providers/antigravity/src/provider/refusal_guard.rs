@@ -23,6 +23,16 @@ pub(crate) struct RefusalGuardPolicy {
     pub enforce_enabled: bool,
 }
 
+impl Default for RefusalGuardPolicy {
+    /// 与未设置环境变量时一致：影子开启、强制关闭
+    fn default() -> Self {
+        Self {
+            shadow_enabled: true,
+            enforce_enabled: false,
+        }
+    }
+}
+
 impl RefusalGuardPolicy {
     pub(crate) fn from_env() -> Self {
         let parse_bool = |name: &str, default: bool| -> bool {
@@ -175,6 +185,78 @@ pub(crate) fn build_guard_key(
     }
 }
 
+/// 从入站已是原生 GenAI 的生成请求中提取护栏键所需的最小输入
+pub(crate) struct GuardInputs {
+    stream: bool,
+    trusted_tenant: Option<String>,
+    body: bytes::Bytes,
+}
+
+impl GuardInputs {
+    /// 仅接受 `Operation::Generate` 且协议为原生 GenAI 的请求；其他情况交由选号后的二次检查
+    pub(crate) fn from_operation(operation: &gateway_core::operation::Operation) -> Option<Self> {
+        let gateway_core::operation::Operation::Generate(generate) = operation else {
+            return None;
+        };
+        let payload = generate.protocol_payload();
+        if payload.protocol() != gateway_protocol::genai::GENAI_PROTOCOL {
+            return None;
+        }
+        let context = payload.context();
+        let stream = context
+            .get("stream")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let trusted_tenant = context
+            .get("trusted_tenant_id")
+            .and_then(Value::as_str)
+            .filter(|value| !value.trim().is_empty())
+            .map(str::to_owned);
+        let body = operation.middleware_body().ok()?;
+        Some(Self {
+            stream,
+            trusted_tenant,
+            body,
+        })
+    }
+
+    /// 与选号后终端路径完全一致的键推导（租户回退客户端 Key 引用、操作名随流式标志）
+    pub(crate) fn key(
+        &self,
+        client_key_ref: &str,
+        pool: &str,
+        final_model: &str,
+    ) -> GuardKeyMaterial {
+        let tenant_scope = self.trusted_tenant.as_deref().unwrap_or(client_key_ref);
+        let operation = if self.stream {
+            "streamGenerateContent"
+        } else {
+            "generateContent"
+        };
+        build_guard_key(
+            tenant_scope,
+            pool,
+            final_model,
+            operation,
+            REWRITE_PROFILE_VERSION,
+            &self.body,
+        )
+    }
+}
+
+/// 选号前已完成的护栏判定；正文未被改写时由终端沿用，避免重复抢占单飞探针
+#[derive(Debug, Clone)]
+pub(crate) struct PreSelectionGuard {
+    pub key: GuardKeyMaterial,
+    pub probe_generation: Option<u64>,
+}
+
+impl PreSelectionGuard {
+    pub(crate) fn matches(&self, key: &GuardKeyMaterial) -> bool {
+        self.key.tenant_hash == key.tenant_hash && self.key.content_hmac == key.content_hmac
+    }
+}
+
 fn size_bucket(bytes: usize) -> &'static str {
     match bytes {
         0..=4096 => "0-4k",
@@ -183,6 +265,258 @@ fn size_bucket(bytes: usize) -> &'static str {
         65537..=131072 => "64k-128k",
         131073..=524288 => "128k-512k",
         _ => "512k+",
+    }
+}
+
+const DETECTOR_NEEDLES: [(&str, &str); 4] = [
+    ("claude_code", "claude code"),
+    ("codex_cli", "codex cli"),
+    ("opencode", "opencode"),
+    ("billing_header", "x-anthropic-billing-header"),
+];
+const MAX_DETECTOR_HITS: usize = 16;
+
+fn scan_detector_hits(text: &str, location: &str, hits: &mut Vec<String>) {
+    let lower = text.to_ascii_lowercase();
+    for (id, needle) in DETECTOR_NEEDLES {
+        if lower.contains(needle) && hits.len() < MAX_DETECTOR_HITS {
+            hits.push(format!("{id}:{location}"));
+        }
+    }
+}
+
+fn first_field<'a>(object: &'a Map<String, Value>, names: &[&str]) -> Option<&'a Value> {
+    names
+        .iter()
+        .find_map(|name| object.get(*name).filter(|value| !value.is_null()))
+}
+
+fn value_is_non_empty(value: &Value) -> bool {
+    match value {
+        Value::Null => false,
+        Value::String(text) => !text.trim().is_empty(),
+        Value::Array(items) => !items.is_empty(),
+        // Content 对象以 parts 为准：{"parts": []} 视为空
+        Value::Object(map) => map.get("parts").map_or(!map.is_empty(), value_is_non_empty),
+        _ => true,
+    }
+}
+
+/// 仅允许闭集白名单值，确保零客户端控制明文进入 diag_ring
+fn normalize_role_bucket(role: &str) -> &'static str {
+    if role.eq_ignore_ascii_case("user") {
+        "user"
+    } else if role.eq_ignore_ascii_case("model") {
+        "model"
+    } else if role.eq_ignore_ascii_case("system") {
+        "system"
+    } else if role.eq_ignore_ascii_case("function") {
+        "function"
+    } else if role.eq_ignore_ascii_case("tool") {
+        "tool"
+    } else {
+        "other"
+    }
+}
+
+fn normalize_part_key(key: &str) -> &'static str {
+    match key {
+        "text" => "text",
+        "inlineData" => "inlineData",
+        "inline_data" => "inline_data",
+        "fileData" => "fileData",
+        "file_data" => "file_data",
+        "functionCall" => "functionCall",
+        "function_call" => "function_call",
+        "functionResponse" => "functionResponse",
+        "function_response" => "function_response",
+        "thought" => "thought",
+        "thoughtSignature" => "thoughtSignature",
+        "thought_signature" => "thought_signature",
+        "executableCode" => "executableCode",
+        "executable_code" => "executable_code",
+        "codeExecutionResult" => "codeExecutionResult",
+        "code_execution_result" => "code_execution_result",
+        "videoMetadata" => "videoMetadata",
+        "video_metadata" => "video_metadata",
+        _ => "other",
+    }
+}
+
+fn normalize_generation_config_key(key: &str) -> &'static str {
+    match key {
+        "stopSequences" => "stopSequences",
+        "stop_sequences" => "stop_sequences",
+        "responseMimeType" => "responseMimeType",
+        "response_mime_type" => "response_mime_type",
+        "responseSchema" => "responseSchema",
+        "response_schema" => "response_schema",
+        "responseJsonSchema" => "responseJsonSchema",
+        "response_json_schema" => "response_json_schema",
+        "responseModalities" => "responseModalities",
+        "response_modalities" => "response_modalities",
+        "candidateCount" => "candidateCount",
+        "candidate_count" => "candidate_count",
+        "maxOutputTokens" => "maxOutputTokens",
+        "max_output_tokens" => "max_output_tokens",
+        "temperature" => "temperature",
+        "topP" => "topP",
+        "top_p" => "top_p",
+        "topK" => "topK",
+        "top_k" => "top_k",
+        "presencePenalty" => "presencePenalty",
+        "presence_penalty" => "presence_penalty",
+        "frequencyPenalty" => "frequencyPenalty",
+        "frequency_penalty" => "frequency_penalty",
+        "responseLogprobs" => "responseLogprobs",
+        "response_logprobs" => "response_logprobs",
+        "logprobs" => "logprobs",
+        "enableEnhancedCivicAnswers" => "enableEnhancedCivicAnswers",
+        "enable_enhanced_civic_answers" => "enable_enhanced_civic_answers",
+        "speechConfig" => "speechConfig",
+        "speech_config" => "speech_config",
+        "thinkingConfig" => "thinkingConfig",
+        "thinking_config" => "thinking_config",
+        "imageConfig" => "imageConfig",
+        "image_config" => "image_config",
+        "mediaResolution" => "mediaResolution",
+        "media_resolution" => "media_resolution",
+        "seed" => "seed",
+        "audioTimestamp" => "audioTimestamp",
+        "audio_timestamp" => "audio_timestamp",
+        "routingConfig" => "routingConfig",
+        "routing_config" => "routing_config",
+        "modelSelectionConfig" => "modelSelectionConfig",
+        "model_selection_config" => "model_selection_config",
+        _ => "_unknown",
+    }
+}
+
+fn normalize_thinking_level(level: &str) -> Option<&'static str> {
+    if level.eq_ignore_ascii_case("minimal") {
+        Some("minimal")
+    } else if level.eq_ignore_ascii_case("low") {
+        Some("low")
+    } else if level.eq_ignore_ascii_case("medium") {
+        Some("medium")
+    } else if level.eq_ignore_ascii_case("high") {
+        Some("high")
+    } else if level.eq_ignore_ascii_case("xhigh") {
+        Some("xhigh")
+    } else if level.eq_ignore_ascii_case("none") {
+        Some("none")
+    } else if level.eq_ignore_ascii_case("thinking_level_unspecified") {
+        Some("thinking_level_unspecified")
+    } else {
+        None
+    }
+}
+
+fn normalize_response_mime_type(mime: &str) -> Option<&'static str> {
+    if mime.eq_ignore_ascii_case("text/plain") {
+        Some("text/plain")
+    } else if mime.eq_ignore_ascii_case("application/json") {
+        Some("application/json")
+    } else if mime.eq_ignore_ascii_case("text/x.enum") {
+        Some("text/x.enum")
+    } else if mime.eq_ignore_ascii_case("application/xml") {
+        Some("application/xml")
+    } else if mime.eq_ignore_ascii_case("text/markdown") {
+        Some("text/markdown")
+    } else if mime.eq_ignore_ascii_case("text/csv") {
+        Some("text/csv")
+    } else if mime.eq_ignore_ascii_case("text/html") {
+        Some("text/html")
+    } else {
+        None
+    }
+}
+
+/// systemInstruction 的结构事实：是否存在、序列化大小与关键词命中位置（零明文）
+fn scan_system_instruction(root: &Map<String, Value>, hits: &mut Vec<String>) -> (bool, usize) {
+    let Some(system) = first_field(root, &["systemInstruction", "system_instruction"]) else {
+        return (false, 0);
+    };
+    if !value_is_non_empty(system) {
+        return (false, 0);
+    }
+    let bytes = serde_json::to_vec(system).map_or(0, |bytes| bytes.len());
+    match system {
+        Value::String(text) => scan_detector_hits(text, "sys", hits),
+        Value::Object(object) => {
+            if let Some(Value::Array(parts)) = object.get("parts") {
+                for (part_idx, part) in parts.iter().enumerate() {
+                    if let Some(text) = part.get("text").and_then(Value::as_str) {
+                        scan_detector_hits(text, &format!("sys:p{part_idx}"), hits);
+                    }
+                }
+            } else if let Some(text) = object.get("text").and_then(Value::as_str) {
+                scan_detector_hits(text, "sys", hits);
+            }
+        }
+        Value::Array(parts) => {
+            for (part_idx, part) in parts.iter().enumerate() {
+                let text = part
+                    .as_str()
+                    .or_else(|| part.get("text").and_then(Value::as_str));
+                if let Some(text) = text {
+                    scan_detector_hits(text, &format!("sys:p{part_idx}"), hits);
+                }
+            }
+        }
+        _ => {}
+    }
+    (true, bytes)
+}
+
+#[derive(Default)]
+struct GenerationConfigFacts {
+    keys: Vec<String>,
+    max_output_tokens: Option<u64>,
+    thinking_level: Option<String>,
+    response_mime_type: Option<String>,
+    has_response_schema: bool,
+}
+
+fn scan_generation_config(root: &Map<String, Value>) -> GenerationConfigFacts {
+    let Some(Value::Object(config)) = first_field(root, &["generationConfig", "generation_config"])
+    else {
+        return GenerationConfigFacts::default();
+    };
+    let keys = config
+        .keys()
+        .map(|key| normalize_generation_config_key(key).to_owned())
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let max_output_tokens =
+        first_field(config, &["maxOutputTokens", "max_output_tokens"]).and_then(Value::as_u64);
+    let thinking_level = first_field(config, &["thinkingConfig", "thinking_config"])
+        .and_then(Value::as_object)
+        .and_then(|thinking| first_field(thinking, &["thinkingLevel", "thinking_level"]))
+        .and_then(Value::as_str)
+        .and_then(normalize_thinking_level)
+        .map(str::to_owned);
+    let response_mime_type = first_field(config, &["responseMimeType", "response_mime_type"])
+        .and_then(Value::as_str)
+        .and_then(normalize_response_mime_type)
+        .map(str::to_owned);
+    let has_response_schema = first_field(
+        config,
+        &[
+            "responseSchema",
+            "responseJsonSchema",
+            "response_schema",
+            "response_json_schema",
+        ],
+    )
+    .is_some();
+    GenerationConfigFacts {
+        keys,
+        max_output_tokens,
+        thinking_level,
+        response_mime_type,
+        has_response_schema,
     }
 }
 
@@ -221,15 +555,26 @@ pub(crate) fn build_redacted_diagnostic_json(
     let mut tool_schema_max_depth = 0usize;
     let mut detector_hits: Vec<String> = Vec::new();
     let mut turn_prefix_hmacs: Vec<String> = Vec::new();
+    let mut has_system_instruction = false;
+    let mut system_bytes = 0usize;
+    let mut generation = GenerationConfigFacts::default();
+    let mut safety_settings_count = 0usize;
 
     if let Ok(Value::Object(root)) = serde_json::from_slice::<Value>(inbound_body) {
+        (has_system_instruction, system_bytes) = scan_system_instruction(&root, &mut detector_hits);
+        generation = scan_generation_config(&root);
+        if let Some(Value::Array(settings)) =
+            first_field(&root, &["safetySettings", "safety_settings"])
+        {
+            safety_settings_count = settings.len();
+        }
         if let Some(Value::Array(contents)) = root.get("contents") {
             let mut prefix_acc = Vec::new();
             for (turn_idx, turn) in contents.iter().enumerate() {
                 let role = turn
                     .get("role")
                     .and_then(Value::as_str)
-                    .unwrap_or("unknown");
+                    .map_or("other", normalize_role_bucket);
                 *role_hist.entry(role.to_owned()).or_insert(0) += 1;
                 if let Ok(turn_bytes) = serde_json::to_vec(turn) {
                     prefix_acc.extend_from_slice(&turn_bytes);
@@ -242,21 +587,17 @@ pub(crate) fn build_redacted_diagnostic_json(
                     for (part_idx, part) in parts.iter().enumerate() {
                         if let Some(obj) = part.as_object() {
                             for (k, v) in obj {
-                                *part_hist.entry(k.clone()).or_insert(0) += 1;
+                                *part_hist
+                                    .entry(normalize_part_key(k).to_owned())
+                                    .or_insert(0) += 1;
                                 if k == "text"
                                     && let Some(text) = v.as_str()
                                 {
-                                    let lower = text.to_ascii_lowercase();
-                                    for (id, needle) in [
-                                        ("claude_code", "claude code"),
-                                        ("codex_cli", "codex cli"),
-                                        ("opencode", "opencode"),
-                                        ("billing_header", "x-anthropic-billing-header"),
-                                    ] {
-                                        if lower.contains(needle) && detector_hits.len() < 16 {
-                                            detector_hits.push(format!("{id}:c{turn_idx}:p{part_idx}"));
-                                        }
-                                    }
+                                    scan_detector_hits(
+                                        text,
+                                        &format!("c{turn_idx}:p{part_idx}"),
+                                        &mut detector_hits,
+                                    );
                                 }
                             }
                         }
@@ -300,6 +641,15 @@ pub(crate) fn build_redacted_diagnostic_json(
         "tool_schema_depth": tool_schema_max_depth,
         "detector_hits": detector_hits,
         "turn_prefix_hmacs": turn_prefix_hmacs,
+        "body_bytes": inbound_body.len(),
+        "has_system_instruction": has_system_instruction,
+        "system_size_bucket": if has_system_instruction { size_bucket(system_bytes) } else { "0" },
+        "generation_config_keys": generation.keys,
+        "max_output_tokens": generation.max_output_tokens,
+        "thinking_level": generation.thinking_level,
+        "response_mime_type": generation.response_mime_type,
+        "has_response_schema": generation.has_response_schema,
+        "safety_settings_count": safety_settings_count,
     })
     .to_string()
 }

@@ -132,6 +132,7 @@ impl Fixture {
             origin,
             names,
             Arc::new(gateway_core::provider_ports::NoopProviderRefusalGuardPort),
+            crate::provider::refusal_guard::RefusalGuardPolicy::default(),
         )
     }
 
@@ -139,13 +140,27 @@ impl Fixture {
         origin: &str,
         refusal_guard: Arc<dyn gateway_core::provider_ports::ProviderRefusalGuardPort>,
     ) -> Self {
-        Self::with_accounts_and_guard(origin, &["fixture"], refusal_guard)
+        Self::with_accounts_and_guard(
+            origin,
+            &["fixture"],
+            refusal_guard,
+            crate::provider::refusal_guard::RefusalGuardPolicy::default(),
+        )
+    }
+
+    pub(crate) fn with_refusal_guard_policy(
+        origin: &str,
+        refusal_guard: Arc<dyn gateway_core::provider_ports::ProviderRefusalGuardPort>,
+        policy: crate::provider::refusal_guard::RefusalGuardPolicy,
+    ) -> Self {
+        Self::with_accounts_and_guard(origin, &["fixture"], refusal_guard, policy)
     }
 
     fn with_accounts_and_guard(
         origin: &str,
         names: &[&str],
         refusal_guard: Arc<dyn gateway_core::provider_ports::ProviderRefusalGuardPort>,
+        policy: crate::provider::refusal_guard::RefusalGuardPolicy,
     ) -> Self {
         let kind = ProviderKind::new("antigravity").unwrap();
         let oauth = Arc::new(GoogleOAuth::for_provider().unwrap());
@@ -257,15 +272,18 @@ impl Fixture {
             catalog.clone(),
             origin.clone(),
         ));
-        let provider = Arc::new(AntigravityProvider::new(
-            kind.clone(),
-            &ports,
-            credentials.clone(),
-            catalog.clone(),
-            quota.clone(),
-            release.clone(),
-            origin,
-        ));
+        let provider = Arc::new(
+            AntigravityProvider::new(
+                kind.clone(),
+                &ports,
+                credentials.clone(),
+                catalog.clone(),
+                quota.clone(),
+                release.clone(),
+                origin,
+            )
+            .with_refusal_guard_policy(policy),
+        );
         let admin = Arc::new(crate::admin::AntigravityAdmin {
             kind: kind.clone(),
             credentials: credentials.clone(),

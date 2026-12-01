@@ -83,8 +83,8 @@ pub(crate) fn local_guard_429(retry_after: Duration) -> ProviderError {
         }
     })
     .to_string();
+    // 本地护栏未接触上游：不得写入 upstream_status，客户端 429 由下方可见响应与 Kind 共同保证
     let mut error = unsent(Kind::RateLimited)
-        .with_status(429)
         .with_retry_after(retry_after)
         .with_retry_prohibited()
         .with_refusal_origin("local_guard");
@@ -96,6 +96,13 @@ pub(crate) fn local_guard_429(retry_after: Duration) -> ProviderError {
         ),
     );
     error
+}
+
+/// 本地内容级护栏签发的拒绝：未发送上游，不得计入账号反馈或冷却
+pub(crate) fn is_local_guard_refusal(error: &ProviderError) -> bool {
+    error.kind() == Kind::RateLimited
+        && error.send_state() == UpstreamSendState::NotSent
+        && error.refusal_origin() == Some("local_guard")
 }
 
 pub(crate) fn is_bare_generic_429(error: &ProviderError) -> bool {

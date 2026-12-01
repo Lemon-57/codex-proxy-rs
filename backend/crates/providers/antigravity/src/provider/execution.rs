@@ -43,6 +43,51 @@ impl AntigravityProvider {
         let affinity =
             super::affinity::session_key(request.operation(), ctx.client_api_key_ref(), &model);
         let search = request.candidate().uses_dedicated_web_search();
+        let guard_policy = self.refusal_guard_policy;
+        // 选号前护栏：入站已是原生 GenAI 的生成请求在占用账号与并发租约前先判定，
+        // 强制拒绝时零账号/配额查询、零租约占用
+        let is_diagnostic_probe =
+            ctx.account_eligibility() == AccountEligibilityPolicy::BypassForDiagnostic;
+        let pre_selection_guard = if !search
+            && !is_diagnostic_probe
+            && (guard_policy.shadow_enabled || guard_policy.enforce_enabled)
+            && let Some(inputs) =
+                super::refusal_guard::GuardInputs::from_operation(request.operation())
+        {
+            let key = inputs.key(
+                ctx.client_api_key_ref().as_str(),
+                self.kind.as_str(),
+                model.as_str(),
+            );
+            let probe_generation = match self
+                .refusal_guard
+                .check_or_acquire_probe(
+                    &self.kind,
+                    &key.tenant_hash,
+                    &key.content_hmac,
+                    super::refusal_guard::REFUSAL_GUARD_PROBE_LEASE,
+                )
+                .await
+            {
+                Ok(gateway_core::provider_ports::RefusalGuardDecision::Probe { generation }) => {
+                    Some(generation)
+                }
+                Ok(gateway_core::provider_ports::RefusalGuardDecision::Reject {
+                    retry_after,
+                    ..
+                }) if guard_policy.enforce_enabled => {
+                    return Err(crate::transport::local_guard_429(retry_after));
+                }
+                // Allow、仅影子模式的 Reject 与 Redis 故障（fail-open）均放行
+                _ => None,
+            };
+            Some(super::refusal_guard::PreSelectionGuard {
+                key,
+                probe_generation,
+            })
+        } else {
+            None
+        };
         let selected = self
             .select_account(&model, &ctx, affinity.as_ref(), search)
             .await?;
@@ -119,7 +164,6 @@ impl AntigravityProvider {
                 };
                 let body = operation.middleware_body().map_err(|_| unsent(Kind::InvalidRequest))?;
                 let translated_chat = translator.is_some();
-                let guard_policy = super::refusal_guard::RefusalGuardPolicy::from_env();
                 let trusted_tenant = match &operation {
                     Operation::Generate(generate) => generate
                         .protocol_payload()
@@ -150,6 +194,11 @@ impl AntigravityProvider {
                         &body,
                     )
                 });
+                // 中间件或 Chat 翻译未改变语义正文时沿用选号前判定，避免重复抢占单飞探针；
+                // 正文已改写（或入站非原生 GenAI）时对最终正文执行二次护栏检查
+                let pre_checked = pre_selection_guard.filter(|pre| {
+                    guard_key.as_ref().is_some_and(|key| pre.matches(key))
+                });
                 let events = async_stream::try_stream! {
                     if cancellation.is_cancelled() {
                         Err(unsent(Kind::Cancelled))?;
@@ -158,7 +207,9 @@ impl AntigravityProvider {
                         Err(unsent(Kind::Timeout))?;
                     }
                     let mut probe_generation: Option<u64> = None;
-                    if let Some(ref key) = guard_key {
+                    if let Some(pre) = pre_checked {
+                        probe_generation = pre.probe_generation;
+                    } else if let Some(ref key) = guard_key {
                         match refusal_guard
                             .check_or_acquire_probe(
                                 &provider_kind,
@@ -308,6 +359,7 @@ impl AntigravityProvider {
                 Ok(match stats {
                     Some(stats) => stream.with_filtered_account_feedback(stats, |error| {
                         !crate::transport::is_bare_generic_429(error)
+                            && !crate::transport::is_local_guard_refusal(error)
                             && !crate::transport::is_placeholder_only_eof(error)
                     }),
                     None => stream,

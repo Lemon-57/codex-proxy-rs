@@ -962,16 +962,41 @@ async fn authoritative_refusal_headers_strip_upstream_spoof_and_emit_gateway_ori
     );
 
     // With authoritative local_guard origin + retry_after, RS emits local_guard and Retry-After.
-    let local = EngineError::Provider(
+    // The local guard never reached upstream, so it carries no upstream status: the client 429
+    // comes from the error kind (and, for Antigravity, the client-visible local response body).
+    let make_local = || {
         ProviderError::new(ProviderErrorKind::RateLimited, UpstreamSendState::NotSent)
-            .with_status(429)
             .with_retry_after(std::time::Duration::from_secs(30))
             .with_retry_prohibited()
-            .with_refusal_origin("local_guard"),
-    );
+            .with_refusal_origin("local_guard")
+    };
+    let local_error = make_local();
+    assert_eq!(local_error.upstream_status(), None);
+    let local = EngineError::Provider(local_error);
     let local_resp = engine_error_response(&local);
     assert_eq!(local_resp.status(), StatusCode::TOO_MANY_REQUESTS);
     assert_eq!(local_resp.headers()["x-should-retry"], "false");
     assert_eq!(local_resp.headers()["x-cpr-refusal-origin"], "local_guard");
     assert_eq!(local_resp.headers()["retry-after"], "30");
+
+    // Same local guard shape as provider-antigravity `local_guard_429`: client-visible 429 body,
+    // still no upstream status, control headers authoritative.
+    let local_visible_error = make_local().with_client_visible_upstream_response(
+        gateway_core::error::ClientVisibleUpstreamResponse::new(
+            429,
+            Some(b"application/json".to_vec()),
+            bytes::Bytes::from_static(
+                br#"{"error":{"code":429,"message":"Resource has been exhausted (local refusal guard active).","status":"RESOURCE_EXHAUSTED"}}"#,
+            ),
+        ),
+    );
+    assert_eq!(local_visible_error.upstream_status(), None);
+    let local_visible_resp = engine_error_response(&EngineError::Provider(local_visible_error));
+    assert_eq!(local_visible_resp.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(local_visible_resp.headers()["x-should-retry"], "false");
+    assert_eq!(
+        local_visible_resp.headers()["x-cpr-refusal-origin"],
+        "local_guard"
+    );
+    assert_eq!(local_visible_resp.headers()["retry-after"], "30");
 }

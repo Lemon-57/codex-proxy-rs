@@ -177,15 +177,23 @@ impl TokenResponse {
             .filter(|s| !OPTIONAL_SCOPES.contains(s) && !scopes.iter().any(|g| g == s))
             .collect();
         if !missing_scopes.is_empty() {
+            let public_message = if missing_scopes
+                .contains(&"https://www.googleapis.com/auth/cloud-platform")
+            {
+                "Google 未授予该客户端配置的权限范围（缺少：https://www.googleapis.com/auth/cloud-platform）"
+            } else {
+                "Google 未授予该客户端配置的权限范围"
+            };
             return Err(error(if previous.is_some() {
                 ProviderAdminErrorKind::CredentialRefreshRequired
             } else {
                 ProviderAdminErrorKind::Invalid
             })
-            .with_public_message(&format!(
-                "Google 未授予该客户端配置的权限范围（缺少：{}）",
+            .with_message(format!(
+                "missing required Google OAuth scopes: {}",
                 missing_scopes.join(", ")
-            )));
+            ))
+            .with_public_message(public_message));
         }
         let refresh_token = self
             .refresh_token
