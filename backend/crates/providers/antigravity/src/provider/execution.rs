@@ -76,6 +76,9 @@ impl AntigravityProvider {
             .allows_account_state_mutation(selected.account.enabled());
         let stats = records_account_feedback.then(|| self.feedback.clone());
         let feedback = self.clone();
+        let refusal_guard = self.refusal_guard.clone();
+        let provider_kind = self.kind.clone();
+        let client_key_ref = ctx.client_api_key_ref().to_owned();
         let pricing = crate::billing::effective_pricing(
             model.as_str(),
             ctx.pricing()
@@ -115,6 +118,34 @@ impl AntigravityProvider {
                 };
                 let body = operation.middleware_body().map_err(|_| unsent(Kind::InvalidRequest))?;
                 let translated_chat = translator.is_some();
+                let guard_policy = super::refusal_guard::RefusalGuardPolicy::from_env();
+                let trusted_tenant = match &operation {
+                    Operation::Generate(generate) => generate
+                        .protocol_payload()
+                        .context()
+                        .get("trusted_tenant_id")
+                        .and_then(serde_json::Value::as_str)
+                        .filter(|v| !v.trim().is_empty())
+                        .map(str::to_owned),
+                    _ => None,
+                };
+                let guard_eligible = !counted
+                    && !search
+                    && (guard_policy.shadow_enabled || guard_policy.enforce_enabled);
+                let guard_op_name = if stream { "streamGenerateContent" } else { "generateContent" };
+                let guard_key = guard_eligible.then(|| {
+                    let tenant_scope = trusted_tenant
+                        .as_deref()
+                        .unwrap_or(client_key_ref.as_str());
+                    super::refusal_guard::build_guard_key(
+                        tenant_scope,
+                        provider_kind.as_str(),
+                        model.as_str(),
+                        guard_op_name,
+                        super::refusal_guard::REWRITE_PROFILE_VERSION,
+                        &body,
+                    )
+                });
                 let events = async_stream::try_stream! {
                     if cancellation.is_cancelled() {
                         Err(unsent(Kind::Cancelled))?;
@@ -122,8 +153,73 @@ impl AntigravityProvider {
                     if deadline.is_elapsed() {
                         Err(unsent(Kind::Timeout))?;
                     }
+                    let mut probe_generation: Option<u64> = None;
+                    if let Some(ref key) = guard_key {
+                        match refusal_guard
+                            .check_or_acquire_probe(
+                                &provider_kind,
+                                &key.tenant_hash,
+                                &key.content_hmac,
+                                super::refusal_guard::REFUSAL_GUARD_PROBE_LEASE,
+                            )
+                            .await
+                        {
+                            Ok(gateway_core::provider_ports::RefusalGuardDecision::Allow) => {}
+                            Ok(gateway_core::provider_ports::RefusalGuardDecision::Probe {
+                                generation,
+                            }) => {
+                                probe_generation = Some(generation);
+                            }
+                            Ok(gateway_core::provider_ports::RefusalGuardDecision::Reject {
+                                retry_after,
+                                ..
+                            }) => {
+                                if guard_policy.enforce_enabled {
+                                    Err(crate::transport::local_guard_429(retry_after))?;
+                                }
+                            }
+                            Err(_) => {
+                                // Redis 故障 fail-open
+                            }
+                        }
+                    }
                     let record_failure = async |error| {
-                        feedback.record_failure(&selected.account, &model, records_account_feedback, error).await
+                        let recorded = feedback.record_failure(&selected.account, &model, records_account_feedback, error).await;
+                        if crate::transport::is_bare_generic_429(&recorded)
+                            && let Some(ref key) = guard_key
+                        {
+                            let _ = refusal_guard
+                                .record_bare_429(
+                                    &provider_kind,
+                                    &key.tenant_hash,
+                                    &key.content_hmac,
+                                    &super::refusal_guard::REFUSAL_GUARD_LADDER_SECS,
+                                    super::refusal_guard::REFUSAL_GUARD_MAX_TOTAL,
+                                    super::refusal_guard::REFUSAL_GUARD_MAX_PER_TENANT,
+                                )
+                                .await;
+                            let diag_guard = refusal_guard.clone();
+                            let diag_kind = provider_kind.clone();
+                            let diag_payload = super::refusal_guard::build_redacted_diagnostic_json(
+                                model.as_str(),
+                                guard_op_name,
+                                "upstream_bare_429",
+                                &body,
+                                &key.content_hmac,
+                                &key.tenant_hash,
+                            );
+                            tokio::spawn(async move {
+                                let _ = diag_guard
+                                    .append_redacted_diagnostic(
+                                        &diag_kind,
+                                        &diag_payload,
+                                        super::refusal_guard::REFUSAL_DIAG_MAX_ENTRIES,
+                                        super::refusal_guard::REFUSAL_DIAG_TTL,
+                                    )
+                                    .await;
+                            });
+                        }
+                        recorded
                     };
                     let response = tokio::select! {
                         biased;
@@ -162,12 +258,32 @@ impl AntigravityProvider {
                     } else {
                         Box::pin(crate::transport::events(response, context))
                     };
+                    let mut saw_terminal_completed = false;
                     while let Some(event) = events.next().await {
                         let event = match event {
                             Ok(event) => event,
                             Err(error) => Err(record_failure(error).await)?,
                         };
+                        if event.canonical_facts().iter().any(|fact| {
+                            matches!(fact, gateway_core::event::GatewayEvent::Completed(_))
+                        }) {
+                            saw_terminal_completed = true;
+                        }
                         yield event;
+                    }
+                    // 仅当完整响应通过校验或流解析器在正常 EOF 后最终产出 Completed 终态，
+                    // 且当前请求持有对应代次的探测租约时，才执行 CAS 清除护栏。
+                    if saw_terminal_completed
+                        && let (Some(generation), Some(key)) = (probe_generation, guard_key.as_ref())
+                    {
+                        let _ = refusal_guard
+                            .clear_if_generation(
+                                &provider_kind,
+                                &key.tenant_hash,
+                                &key.content_hmac,
+                                generation,
+                            )
+                            .await;
                     }
                 };
                 let stream = ProviderStream::new(metadata, Box::pin(events), selected.lease);
@@ -180,7 +296,10 @@ impl AntigravityProvider {
                     None => stream,
                 };
                 Ok(match stats {
-                    Some(stats) => stream.with_account_feedback(stats),
+                    Some(stats) => stream.with_filtered_account_feedback(stats, |error| {
+                        !crate::transport::is_bare_generic_429(error)
+                            && !crate::transport::is_placeholder_only_eof(error)
+                    }),
                     None => stream,
                 })
             })),

@@ -20,9 +20,9 @@ use crate::billing::{OpenAiBillingUsage, openai_billing_breakdown};
 use crate::credential::{
     CodexCredentialAdmin, CodexCredentialAdminService, CodexCredentialCatalogService,
     CodexCredentialCodec, CodexCredentialProfileService, CodexCredentialQuotaService,
-    CodexOAuthAdmin, CompleteCodexOAuthAuthorization, CompletedCodexOAuthCredential,
-    ExportManagedCodexCredential, RtProfilePolicy, StartCodexOAuthAuthorization, oauth_owner_ref,
-    parse_access_token_expiration,
+    CodexCredentialRepository, CodexOAuthAdmin, CompleteCodexOAuthAuthorization,
+    CompletedCodexOAuthCredential, ExportManagedCodexCredential, RtProfilePolicy,
+    StartCodexOAuthAuthorization, oauth_owner_ref, parse_access_token_expiration,
 };
 use crate::profile::{CodexDesktopReleaseStatus, CodexWireProfileState};
 use crate::transport::CodexWebSocketPool;
@@ -725,7 +725,10 @@ impl ProviderAdmin for OpenAiAdminProvider {
         }
         let prepared = self
             .credentials
-            .manual_refresh(current)
+            .manual_refresh(
+                current,
+                &CodexCredentialRepository::new(Arc::clone(&self.accounts)),
+            )
             .await
             .map_err(map_credential_admin_error)?;
         prepared_rotation(prepared, command.account.provider_kind)

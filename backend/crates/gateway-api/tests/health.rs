@@ -64,6 +64,30 @@ async fn healthz_should_ignore_provider_maintenance_worker_failure() {
 }
 
 #[tokio::test]
+async fn healthz_should_treat_request_analytics_worker_lag_as_non_fatal() {
+    let worker_health = StaticWorkerHealth(vec![worker_snapshot(
+        WorkerKind::RequestAnalytics,
+        WorkerRuntimeState::BackingOff,
+    )]);
+    let response = crate::data_plane::api_router_with_worker_health(
+        Arc::new(UnusedExecution),
+        Arc::new(worker_health),
+    )
+    .await
+    .oneshot(
+        Request::builder()
+            .uri("/healthz")
+            .body(Body::empty())
+            .expect("health request"),
+    )
+    .await
+    .expect("health response");
+
+    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+}
+
+
+#[tokio::test]
 async fn healthz_should_reject_critical_worker_failure() {
     let worker_health = StaticWorkerHealth(vec![worker_snapshot(
         WorkerKind::RuntimeSnapshotReconciliation,

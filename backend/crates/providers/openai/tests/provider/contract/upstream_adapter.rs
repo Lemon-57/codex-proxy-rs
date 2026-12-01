@@ -1324,9 +1324,13 @@ async fn upstream_adapter_reloads_rotated_credentials_and_proxy_without_acceptin
             UpstreamSendState::Sent,
         ))
         .await;
+    // 有效 AT 账号首次 401：固定首次 401 截止点并保留 Rank 0 待两小时恢复窗刷新（不直接终态）
+    let after_401 = store.account(account_id).unwrap();
+    assert_eq!(after_401.credential_state(), CredentialState::Ready);
     assert_eq!(
-        store.account(account_id).unwrap().credential_state(),
-        CredentialState::Expired
+        after_401.last_error_reason(),
+        Some(gateway_core::account::AccountErrorReason::AccessTokenExpired)
     );
+    assert_eq!(after_401.revision(), revision);
     assert!(upstream.received_requests().await.unwrap().is_empty());
 }

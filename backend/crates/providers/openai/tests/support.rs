@@ -10,11 +10,13 @@ use async_trait::async_trait;
 use futures::future::BoxFuture;
 use gateway_core::account::{
     AccountConcurrencyLimit, AccountErrorReason, AccountRuntimeSignals, AccountStateChange,
-    AccountWeight, CredentialCasOutcome, CredentialCasUpdate, CredentialCasUpdateParts,
-    CredentialRevision, CredentialState, LoadedCredential, NewProviderAccount, OpaqueProviderData,
-    ProviderAccount, ProviderAccountId, ProviderAccountStore, ProviderAccountUpdate,
-    ProviderRefreshQuery, QuotaAccessChange, QuotaObservation, QuotaObservationTouch, QuotaState,
-    QuotaWriteOutcome,
+    AccountWeight, AutomaticRefreshCommit, AutomaticRefreshOutcome, CredentialCasOutcome,
+    CredentialCasUpdate, CredentialCasUpdateParts, CredentialRevision, CredentialState,
+    DeferAccountRefresh, LoadedCredential, NewProviderAccount, OAuthAccessTokenRejected,
+    OAuthAccessTokenRejectedOutcome, OpaqueProviderData, ProviderAccount, ProviderAccountId,
+    ProviderAccountStore, ProviderAccountUpdate, ProviderRefreshQuery, QuotaAccessChange,
+    QuotaObservation, QuotaObservationTouch, QuotaState, QuotaWriteOutcome, UpstreamConnection,
+    state_rank,
 };
 use gateway_core::error::{StoreError, StoreErrorKind};
 use gateway_core::policy::ClientApiKeyId;
@@ -25,6 +27,7 @@ use gateway_core::provider_ports::{
     ProviderSchedulingLeaseRequest, ProviderSchedulingState, ProviderScopedCooldown,
     ProviderSessionAffinityKey, ProviderSessionAffinityPort, ProviderSessionBinding,
     ProviderSessionExclusionPort, ProviderSessionExclusions, ProviderStoreError,
+    provider_refresh_backoff_at,
 };
 use gateway_core::routing::ProviderKind;
 use provider_openai::credential::{
@@ -863,6 +866,197 @@ impl ProviderAccountStore for MemoryAccountStore {
         );
         stored.state_observed_at = Some(change.observed_at);
         Ok(())
+    }
+
+    async fn apply_state_change_for_connection(
+        &self,
+        change: AccountStateChange,
+        expected_connection: gateway_core::account::UpstreamConnection,
+    ) -> Result<(), StoreError> {
+        let current_matches = {
+            let accounts = self.accounts.lock().expect("account store lock");
+            let stored = accounts
+                .get(&change.account_id)
+                .ok_or_else(|| store_error(StoreErrorKind::InvalidData))?;
+            gateway_core::account::UpstreamConnection::for_account(&stored.account)
+                == expected_connection
+        };
+        if !current_matches {
+            return Err(store_error(StoreErrorKind::Conflict));
+        }
+        self.apply_state_change(change).await
+    }
+
+    async fn record_oauth_access_token_rejected(
+        &self,
+        rejected: OAuthAccessTokenRejected,
+    ) -> Result<OAuthAccessTokenRejectedOutcome, StoreError> {
+        let mut accounts = self.accounts.lock().expect("account store lock");
+        let Some(stored) = accounts.get_mut(&rejected.account_id) else {
+            return Ok(OAuthAccessTokenRejectedOutcome::AlreadyTerminalOrIneligible);
+        };
+        if stored.account.revision() != rejected.expected_revision
+            || UpstreamConnection::for_account(&stored.account) != rejected.expected_connection
+            || state_rank(
+                stored.account.credential_state(),
+                stored.account.last_error_reason(),
+            ) >= 1
+            || !stored.account.has_refresh_token()
+        {
+            return Ok(OAuthAccessTokenRejectedOutcome::AlreadyTerminalOrIneligible);
+        }
+        let observed_at = rejected.observed_at;
+        let effective_expires_at = stored
+            .account
+            .access_token_expires_at()
+            .map_or(observed_at, |expires| expires.min(observed_at));
+        let exhausted = effective_expires_at
+            .checked_add(Duration::from_secs(2 * 60 * 60))
+            .is_some_and(|deadline| deadline <= observed_at);
+        let new_state = if exhausted {
+            CredentialState::Expired
+        } else {
+            CredentialState::Ready
+        };
+        let message = rejected
+            .message
+            .clone()
+            .filter(|value| !value.trim().is_empty())
+            .or_else(|| stored.account.last_error_message().map(str::to_owned));
+        let mut facts = AccountRebuild::preserving(&stored.account);
+        facts.credential_state = new_state;
+        facts.last_error_reason = Some(AccountErrorReason::AccessTokenExpired);
+        facts.last_error_message = message;
+        facts.access_token_expires_at = Some(effective_expires_at);
+        stored.account = rebuild_account(&stored.account, facts);
+        stored.state_observed_at = Some(
+            stored
+                .state_observed_at
+                .map_or(observed_at, |current| current.max(observed_at)),
+        );
+        Ok(if exhausted {
+            OAuthAccessTokenRejectedOutcome::WindowExhausted
+        } else {
+            OAuthAccessTokenRejectedOutcome::RetainedForRefresh
+        })
+    }
+
+    async fn defer_account_refresh(
+        &self,
+        defer: DeferAccountRefresh,
+    ) -> Result<bool, StoreError> {
+        let mut accounts = self.accounts.lock().expect("account store lock");
+        let Some(stored) = accounts.get_mut(&defer.account_id) else {
+            return Ok(false);
+        };
+        if stored.account.revision() != defer.expected_revision
+            || UpstreamConnection::for_account(&stored.account) != defer.expected_connection
+            || state_rank(
+                stored.account.credential_state(),
+                stored.account.last_error_reason(),
+            ) != 0
+        {
+            return Ok(false);
+        }
+        let mut facts = AccountRebuild::preserving(&stored.account);
+        facts.next_refresh_at = Some(defer.next_refresh_at);
+        if let Some(reason) = defer.error_reason {
+            facts.last_error_reason = Some(reason);
+        }
+        if defer.message.is_some() {
+            facts.last_error_message = defer.message.filter(|value| !value.trim().is_empty());
+        }
+        stored.account = rebuild_account(&stored.account, facts);
+        Ok(true)
+    }
+
+    async fn commit_automatic_oauth_refresh(
+        &self,
+        commit: AutomaticRefreshCommit,
+    ) -> Result<AutomaticRefreshOutcome, StoreError> {
+        let mut accounts = self.accounts.lock().expect("account store lock");
+        let Some(stored) = accounts.get_mut(&commit.account_id) else {
+            return Ok(AutomaticRefreshOutcome::Stale);
+        };
+        if stored.account.revision() != commit.expected_revision
+            || UpstreamConnection::for_account(&stored.account) != commit.expected_connection
+        {
+            return Ok(AutomaticRefreshOutcome::Stale);
+        }
+        let observed_at = commit.observed_at;
+        let db_rank = state_rank(
+            stored.account.credential_state(),
+            stored.account.last_error_reason(),
+        );
+        let next = match stored.account.revision().next() {
+            Ok(next) => next,
+            Err(_) => return Ok(AutomaticRefreshOutcome::Stale),
+        };
+        if db_rank >= 1 {
+            let Some(rt_only) = commit.rt_only_credential else {
+                return Ok(AutomaticRefreshOutcome::Stale);
+            };
+            stored.credential = rt_only;
+            let mut facts = AccountRebuild::preserving(&stored.account);
+            facts.revision = next;
+            stored.account = rebuild_account(&stored.account, facts);
+            return Ok(AutomaticRefreshOutcome::Stale);
+        }
+        let db_expires = stored.account.access_token_expires_at();
+        let requires_new_at = stored.account.last_error_reason()
+            == Some(AccountErrorReason::AccessTokenExpired)
+            || db_expires.is_some_and(|expires| expires <= observed_at);
+        if !requires_new_at || commit.has_new_at {
+            let new_expires = if commit.has_new_at {
+                commit.new_at_expires_at
+            } else {
+                db_expires
+            };
+            stored.credential = commit.ready_credential;
+            let mut facts = AccountRebuild::preserving(&stored.account);
+            facts.revision = next;
+            facts.credential_state = commit.target_ready_state;
+            facts.last_error_reason = None;
+            facts.last_error_message = None;
+            facts.access_token_expires_at = new_expires;
+            facts.next_refresh_at = None;
+            stored.account = rebuild_account(&stored.account, facts);
+            stored.state_observed_at = Some(observed_at);
+            return Ok(AutomaticRefreshOutcome::Refreshed { new_revision: next });
+        }
+        let effective_expires_at = db_expires;
+        let exhausted = effective_expires_at
+            .and_then(|expires| expires.checked_add(Duration::from_secs(2 * 60 * 60)))
+            .is_some_and(|deadline| deadline <= observed_at);
+        let next_refresh_at = if exhausted {
+            None
+        } else {
+            provider_refresh_backoff_at(
+                &commit.account_id,
+                observed_at,
+                commit.backoff_attempt.max(1),
+                "automatic_refresh_deferred",
+            )
+            .ok()
+        };
+        if let Some(rt_only) = commit.rt_only_credential {
+            stored.credential = rt_only;
+        }
+        let mut facts = AccountRebuild::preserving(&stored.account);
+        facts.revision = next;
+        facts.credential_state = if exhausted {
+            CredentialState::Expired
+        } else {
+            CredentialState::Ready
+        };
+        facts.last_error_reason = Some(AccountErrorReason::AccessTokenExpired);
+        facts.next_refresh_at = next_refresh_at;
+        stored.account = rebuild_account(&stored.account, facts);
+        Ok(if exhausted {
+            AutomaticRefreshOutcome::WindowExhausted
+        } else {
+            AutomaticRefreshOutcome::Deferred
+        })
     }
 
     async fn update_account(&self, update: ProviderAccountUpdate) -> Result<(), StoreError> {

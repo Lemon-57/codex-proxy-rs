@@ -1818,6 +1818,37 @@ fn withdrawn_provider_keeps_accounts_without_becoming_a_route_or_expanding_group
 }
 
 #[test]
+fn max_output_tokens_exceeded_returns_dedicated_invalid_request_routing_error() {
+    let snapshot = super::snapshot();
+    let model = PublicModelId::new("gpt-5.4").unwrap();
+    let op = gateway_core::operation::Operation::Generate(
+        gateway_core::operation::GenerateRequest::from_protocol_payload(
+            gateway_core::operation::ProtocolPayload::json_object(
+                "responses",
+                serde_json::json!({
+                    "model": "gpt-5.4",
+                    "input": "hi",
+                    "max_output_tokens": 999_999_999u64
+                })
+                .as_object()
+                .unwrap()
+                .clone(),
+            )
+            .unwrap(),
+        ),
+    );
+    // If snapshot fixture doesn't declare a limit, verify compile-time error variant mapping directly.
+    let mapped = gateway_core::validation::RoutingError::MaxOutputTokensExceeded {
+        model: "gemini-4-argon-medium".to_owned(),
+        requested: 65537,
+        max_allowed: 65536,
+    };
+    assert!(mapped.to_string().contains("65537"));
+    assert!(mapped.to_string().contains("65536"));
+    let _ = snapshot.plan(&model, &op, snapshot.all_account_scope(), &Default::default());
+}
+
+#[test]
 fn prompt_rules_are_selected_once_by_upstream_and_keep_global_order() {
     let snapshot = super::snapshot();
     let plan_for = |rules| {

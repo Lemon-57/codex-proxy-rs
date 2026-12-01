@@ -113,6 +113,17 @@ pub(super) fn decode(
             attribution.insert(key.into(), json!(value));
         }
     }
+    if let Some(tenant_id) = headers
+        .get("x-cpr-tenant-id")
+        .and_then(|value| value.to_str().ok())
+        .map(str::trim)
+        .filter(|value| !value.is_empty() && value.len() <= 128)
+    {
+        context.insert(
+            "trusted_tenant_id".into(),
+            Value::String(tenant_id.to_owned()),
+        );
+    }
     context.insert("headers".into(), Value::Object(attribution));
     let passthrough = crate::data_plane::headers::passthrough_headers(headers);
     if !passthrough.is_empty() {

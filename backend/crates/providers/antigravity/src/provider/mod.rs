@@ -6,6 +6,7 @@ mod chat;
 mod count;
 mod execution;
 mod feedback;
+pub(crate) mod refusal_guard;
 mod selection;
 pub(crate) mod workers;
 
@@ -23,7 +24,8 @@ use gateway_core::{
     },
     error::{ErrorSource, ProviderError, ProviderErrorKind},
     provider_ports::{
-        ProviderCooldownPort, ProviderLeasePort, ProviderSessionAffinityPort, ProviderStorePorts,
+        ProviderCooldownPort, ProviderLeasePort, ProviderRefusalGuardPort,
+        ProviderSessionAffinityPort, ProviderStorePorts,
     },
     routing::{ProviderCatalogGeneration, ProviderKind, ProviderModelCapabilities},
 };
@@ -43,6 +45,7 @@ pub(crate) struct AntigravityProvider {
     origin: url::Url,
     clients: crate::transport::ClientPool,
     feedback: Arc<AccountFeedbackStats>,
+    refusal_guard: Arc<dyn ProviderRefusalGuardPort>,
 }
 
 impl AntigravityProvider {
@@ -69,6 +72,7 @@ impl AntigravityProvider {
             origin,
             clients: Default::default(),
             feedback: ports.account_feedback(),
+            refusal_guard: ports.refusal_guard(),
         }
     }
 }

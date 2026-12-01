@@ -48,6 +48,7 @@ pub(super) fn map_credential_admin_error(error: CodexCredentialAdminError) -> Pr
         Error::AccountBanned { .. } => (Kind::Invalid, "上游账号已停用"),
         Error::NotFound => (Kind::NotFound, "账号不存在，请刷新列表"),
         Error::RefreshLeaseUnavailable => (Kind::Conflict, "令牌刷新繁忙，请稍后重试"),
+        Error::RefreshCredentialChanged => (Kind::Conflict, "凭据已更新，请刷新账号列表"),
         Error::RefreshUnavailable => (Kind::Unavailable, "令牌刷新服务暂不可用"),
         Error::RefreshUpstream { status, code, .. } => (
             Kind::BadGateway,
@@ -90,6 +91,7 @@ pub(super) const fn credential_admin_error_code(error: &CodexCredentialAdminErro
         CodexCredentialAdminError::NotFound => "not_found",
         CodexCredentialAdminError::MissingRefreshToken => "missing_refresh_token",
         CodexCredentialAdminError::RefreshLeaseUnavailable => "refresh_lease_unavailable",
+        CodexCredentialAdminError::RefreshCredentialChanged => "refresh_credential_changed",
         CodexCredentialAdminError::RefreshRejected { .. } => "refresh_rejected",
         CodexCredentialAdminError::AccountBanned { .. } => "account_banned",
         CodexCredentialAdminError::RefreshUnavailable => "refresh_unavailable",

@@ -1,7 +1,6 @@
 //! Codex Admin 输入的 Provider-owned 验证与明文 command preparation
 //!
-//! 本模块不读写 Store；应用层负责把已验证的 Core command 映射到
-//! 持久层的原子配置 revision + audit 事务
+//! 应用层负责成功轮换的配置 revision + audit 事务；已保存凭据的明确拒绝由 Provider 记录
 
 use std::collections::BTreeSet;
 use std::fmt;
@@ -27,8 +26,9 @@ use thiserror::Error;
 use super::api_key::{ApiKeyCredentialData, ApiKeyProtocol, CODEX_AUTHENTICATION_KIND_API_KEY};
 use super::codec::CodexCredentialCodec;
 use super::recovery_log::{CodexOAuthRecoveryOperation, record_oauth_recovery};
+use super::repository::{CodexCredentialRepository, CredentialRepositoryError};
 use super::token_client::{
-    OpenAiTokenClient, PersonalAccessTokenError, RefreshFailure, TokenRefresher,
+    OpenAiTokenClient, PersonalAccessTokenError, RefreshFailure, TokenPair, TokenRefresher,
 };
 use super::types::{
     CODEX_AUTHENTICATION_KIND_OAUTH, CodexAccountProfile, CodexCredentialData, CodexOAuthMetadata,
@@ -348,6 +348,8 @@ pub enum CodexCredentialAdminError {
     MissingRefreshToken,
     #[error("Codex refresh lease is unavailable")]
     RefreshLeaseUnavailable,
+    #[error("Codex credential changed during refresh")]
+    RefreshCredentialChanged,
     #[error("Codex refresh token was rejected")]
     RefreshRejected {
         code: Option<String>,
@@ -381,6 +383,7 @@ impl CodexCredentialAdminError {
             | Self::NotFound
             | Self::MissingRefreshToken
             | Self::RefreshLeaseUnavailable
+            | Self::RefreshCredentialChanged
             | Self::RefreshUnavailable => None,
         }
     }
@@ -815,6 +818,11 @@ pub struct CodexCredentialAdminService {
     diagnostics: Arc<dyn gateway_core::diagnostics::OperationalDiagnostics>,
 }
 
+enum ExistingRefresh<'a> {
+    Stored(&'a CodexCredentialRepository),
+    Replacement(&'a str),
+}
+
 impl fmt::Debug for CodexCredentialAdminService {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
@@ -853,13 +861,18 @@ impl CodexCredentialAdminService {
         self
     }
 
-    /// 官方 RT exchange；结果由 App 在同一 revision/audit 事务中提交
-    pub async fn manual_refresh(
+    /// 刷新已保存的 RT；成功轮换由 App 在同一 revision/audit 事务中提交
+    pub(crate) async fn manual_refresh(
         &self,
         current: LoadedCredential,
+        repository: &CodexCredentialRepository,
     ) -> Result<PreparedCodexCredentialRotation, CodexCredentialAdminError> {
-        self.refresh_existing(current, None, RtProfilePolicy::MatchWorkspaceAndPlan)
-            .await
+        self.refresh_existing(
+            current,
+            ExistingRefresh::Stored(repository),
+            RtProfilePolicy::MatchWorkspaceAndPlan,
+        )
+        .await
     }
 
     pub(crate) async fn replace_refresh_token(
@@ -879,14 +892,18 @@ impl CodexCredentialAdminService {
         {
             return Err(CodexCredentialAdminError::InvalidCredential);
         }
-        self.refresh_existing(current, Some(provided), profile_policy)
-            .await
+        self.refresh_existing(
+            current,
+            ExistingRefresh::Replacement(provided),
+            profile_policy,
+        )
+        .await
     }
 
     async fn refresh_existing(
         &self,
         current: LoadedCredential,
-        supplied: Option<&str>,
+        source: ExistingRefresh<'_>,
         profile_policy: RtProfilePolicy,
     ) -> Result<PreparedCodexCredentialRotation, CodexCredentialAdminError> {
         let account_id = current.account.id().clone();
@@ -900,6 +917,10 @@ impl CodexCredentialAdminService {
             .authentication
             .oauth()
             .ok_or(CodexCredentialAdminError::MissingRefreshToken)?;
+        let supplied = match &source {
+            ExistingRefresh::Stored(_) => None,
+            ExistingRefresh::Replacement(token) => Some(*token),
+        };
         let refresh_token = supplied
             .or_else(|| {
                 oauth
@@ -953,24 +974,16 @@ impl CodexCredentialAdminService {
                 return Err(CodexCredentialAdminError::RefreshLeaseUnavailable);
             }
         };
-        let tokens = self
-            .refresher
-            .refresh_with_proxy(refresh_token, current.account.outbound_proxy())
-            .await;
-        let tokens = match tokens {
-            Ok(tokens) => tokens,
-            Err(error) => {
-                if supplied.is_none() {
-                    super::diagnostics::record_refresh_failure(
-                        self.diagnostics.as_ref(),
-                        &current.account,
-                        "manual_refresh",
-                        &error,
-                    )
-                    .await;
-                }
-                return Err(map_refresh_failure(error));
+        let tokens = match source {
+            ExistingRefresh::Stored(repository) => {
+                self.refresh_saved_credential(repository, &current.account, refresh_token)
+                    .await?
             }
+            ExistingRefresh::Replacement(_) => self
+                .refresher
+                .refresh_with_proxy(refresh_token, current.account.outbound_proxy())
+                .await
+                .map_err(map_supplied_refresh_failure)?,
         };
         let native_refresh_plan = if supplied.is_none() {
             super::refresh::verified_refresh_plan(&current.account, oauth, &tokens)
@@ -1067,6 +1080,48 @@ impl CodexCredentialAdminService {
             _account: account_guard,
         });
         Ok(prepared)
+    }
+
+    async fn refresh_saved_credential(
+        &self,
+        repository: &CodexCredentialRepository,
+        account: &ProviderAccount,
+        refresh_token: &str,
+    ) -> Result<TokenPair, CodexCredentialAdminError> {
+        let observed_at = SystemTime::now();
+        let result = super::refresh::refresh_stored_token(
+            repository,
+            self.refresher.as_ref(),
+            self.diagnostics.as_ref(),
+            account,
+            refresh_token,
+            "manual_refresh",
+        )
+        .await
+        .map_err(map_refresh_repository_error)?;
+        let failure = match result {
+            Ok(tokens) => return Ok(tokens),
+            Err(failure) => failure,
+        };
+        let terminal = match &failure {
+            RefreshFailure::InvalidGrant { .. }
+                if !matches!(
+                    account.credential_state(),
+                    CredentialState::Banned | CredentialState::Invalid
+                ) =>
+            {
+                Some(CredentialState::Expired)
+            }
+            RefreshFailure::Banned { .. } => Some(CredentialState::Banned),
+            _ => None,
+        };
+        if let Some(state) = terminal {
+            repository
+                .apply_terminal_refresh_state(account, state, observed_at, failure.message())
+                .await
+                .map_err(map_refresh_repository_error)?;
+        }
+        Err(map_refresh_failure(failure))
     }
 
     /// 归一导入 OAuth 凭据到唯一 `NewProviderAccount` 写入路径
@@ -1213,7 +1268,7 @@ impl CodexCredentialAdminService {
             .refresher
             .refresh_with_proxy(&refresh_token, proxy)
             .await
-            .map_err(map_refresh_failure)?;
+            .map_err(map_supplied_refresh_failure)?;
         let access_token = tokens
             .access_token
             .ok_or(CodexCredentialAdminError::InvalidCredential)?;
@@ -1323,6 +1378,28 @@ fn cpr_status(account: &ProviderAccount) -> &'static str {
         CredentialState::Banned => "banned",
         CredentialState::Unknown | CredentialState::Ready => "active",
     }
+}
+
+fn map_refresh_repository_error(error: CredentialRepositoryError) -> CodexCredentialAdminError {
+    match error {
+        CredentialRepositoryError::RevisionConflict(_) => {
+            CodexCredentialAdminError::RefreshCredentialChanged
+        }
+        _ => CodexCredentialAdminError::RefreshUnavailable,
+    }
+}
+
+fn map_supplied_refresh_failure(error: RefreshFailure) -> CodexCredentialAdminError {
+    if let Some(upstream) = error.upstream()
+        && upstream.status() == reqwest::StatusCode::UNAUTHORIZED.as_u16()
+    {
+        return CodexCredentialAdminError::RefreshUpstream {
+            status: upstream.status(),
+            code: upstream.code().map(str::to_owned),
+            message: error.message().map(str::to_owned),
+        };
+    }
+    map_refresh_failure(error)
 }
 
 fn map_refresh_failure(error: RefreshFailure) -> CodexCredentialAdminError {

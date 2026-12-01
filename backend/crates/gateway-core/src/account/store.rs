@@ -6,10 +6,11 @@ use crate::error::StoreError;
 use crate::identity::ProviderKind;
 
 use super::{
-    AccountStateChange, CredentialCasOutcome, CredentialCasUpdate, CredentialRevision,
-    LoadedCredential, NewProviderAccount, ProviderAccount, ProviderAccountId,
-    ProviderAccountUpdate, ProviderRefreshQuery, QuotaAccessChange, QuotaObservation,
-    QuotaObservationTouch, QuotaObservationVersion, QuotaWriteOutcome,
+    AccountErrorReason, AccountStateChange, CredentialCasOutcome, CredentialCasUpdate,
+    CredentialRevision, CredentialState, LoadedCredential, NewProviderAccount, PlaintextCredential,
+    ProviderAccount, ProviderAccountId, ProviderAccountUpdate, ProviderRefreshQuery,
+    QuotaAccessChange, QuotaObservation, QuotaObservationTouch, QuotaObservationVersion,
+    QuotaWriteOutcome,
 };
 
 /// 一个账号最后成功的目录观测；正文由 Provider 解释，归属不能按相同正文合并
@@ -47,6 +48,60 @@ pub struct QuotaWarmupStateUpdate<'a> {
     pub expected_version: u64,
     pub expected_quota_observed_at: Option<std::time::SystemTime>,
     pub data: serde_json::Map<String, serde_json::Value>,
+}
+
+/// 自动 OAuth 刷新 200 响应提交：Provider 已用 `CodexCredentialCodec` 预编码凭据，
+/// Store 只在 `FOR UPDATE` 行锁内做状态等级决策与原子提交，绝不解析 OpenAI 私有结构
+pub struct AutomaticRefreshCommit {
+    pub account_id: ProviderAccountId,
+    pub expected_revision: CredentialRevision,
+    pub expected_connection: super::UpstreamConnection,
+    pub observed_at: std::time::SystemTime,
+    /// 由 Provider 按是否存在 `upstream_user_id` 传入 `Ready` 或 `Unknown`
+    pub target_ready_state: CredentialState,
+    /// 恢复 `Ready` 分支写入的新/原 AT + 新/原 RT + 新/原 ID token
+    pub ready_credential: PlaintextCredential,
+    /// 当轮换了新一次性 RT 时构造：保留原 AT，仅替换新 RT + 新/原 ID token
+    pub rt_only_credential: Option<PlaintextCredential>,
+    pub has_new_at: bool,
+    /// 新 AT 的过期时刻（`has_new_at` 为真时使用；无 `exp` 时为 None）
+    pub new_at_expires_at: Option<std::time::SystemTime>,
+    pub has_new_rt: bool,
+    pub native_refresh_plan: Option<String>,
+    /// 仅用于 2b 未换 AT 退避分支的 backoff 尝试次数
+    pub backoff_attempt: u32,
+}
+
+pub enum AutomaticRefreshOutcome {
+    Refreshed { new_revision: CredentialRevision },
+    WindowExhausted,
+    Deferred,
+    Stale,
+}
+
+/// 记录 OAuth 401 被拒的统一入参（固定首次 401 截止窗 + 两小时恢复窗判定）
+pub struct OAuthAccessTokenRejected {
+    pub account_id: ProviderAccountId,
+    pub expected_revision: CredentialRevision,
+    pub expected_connection: super::UpstreamConnection,
+    pub observed_at: std::time::SystemTime,
+    pub message: Option<String>,
+}
+
+pub enum OAuthAccessTokenRejectedOutcome {
+    RetainedForRefresh,
+    WindowExhausted,
+    AlreadyTerminalOrIneligible,
+}
+
+/// 瞬态刷新退避专用原子更新：只推进 `next_refresh_at`，绝不递增 revision 或改写凭据/状态
+pub struct DeferAccountRefresh {
+    pub account_id: ProviderAccountId,
+    pub expected_revision: CredentialRevision,
+    pub expected_connection: super::UpstreamConnection,
+    pub next_refresh_at: std::time::SystemTime,
+    pub error_reason: Option<AccountErrorReason>,
+    pub message: Option<String>,
 }
 
 /// `provider_accounts` 的数据库中立端口
@@ -192,6 +247,15 @@ pub trait ProviderAccountStore: Send + Sync {
 
     async fn apply_state_change(&self, change: AccountStateChange) -> Result<(), StoreError>;
 
+    /// 原子校验预期连接（含出口代理绑定）后写入凭据状态；默认拒绝，避免静默忽略连接条件
+    async fn apply_state_change_for_connection(
+        &self,
+        _change: AccountStateChange,
+        _expected_connection: super::UpstreamConnection,
+    ) -> Result<(), StoreError> {
+        Err(StoreError::new(crate::error::StoreErrorKind::InvalidData))
+    }
+
     async fn update_account(&self, update: ProviderAccountUpdate) -> Result<(), StoreError>;
 
     async fn set_enabled(
@@ -201,4 +265,29 @@ pub trait ProviderAccountStore: Send + Sync {
     ) -> Result<(), StoreError>;
 
     async fn delete_account(&self, account: &ProviderAccountId) -> Result<(), StoreError>;
+
+    /// 单事务原子记录 OAuth 401 被拒，固定首次 401 截止点并判定两小时恢复窗；
+    /// 默认拒绝，避免静默忽略连接/版本条件
+    async fn record_oauth_access_token_rejected(
+        &self,
+        _rejected: OAuthAccessTokenRejected,
+    ) -> Result<OAuthAccessTokenRejectedOutcome, StoreError> {
+        Err(StoreError::new(crate::error::StoreErrorKind::InvalidData))
+    }
+
+    /// 瞬态刷新退避专用原子更新：只推进 `next_refresh_at`，不递增 revision、不改写凭据/状态
+    async fn defer_account_refresh(
+        &self,
+        _defer: DeferAccountRefresh,
+    ) -> Result<bool, StoreError> {
+        Err(StoreError::new(crate::error::StoreErrorKind::InvalidData))
+    }
+
+    /// 自动 OAuth 刷新 200 提交：Provider 预编码凭据，Store 在行锁内做状态等级决策与原子提交
+    async fn commit_automatic_oauth_refresh(
+        &self,
+        _commit: AutomaticRefreshCommit,
+    ) -> Result<AutomaticRefreshOutcome, StoreError> {
+        Err(StoreError::new(crate::error::StoreErrorKind::InvalidData))
+    }
 }

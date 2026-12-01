@@ -405,3 +405,665 @@ async fn compressed_control_responses_keep_errors_and_decoded_size_limits() {
     let error = client.catalog("fixture").await.err().unwrap();
     assert_eq!(error.kind(), ProviderErrorKind::Transport);
 }
+
+#[tokio::test]
+async fn bare_generic_429_classification_enforces_complete_body_and_header_guards() {
+    use crate::transport::GenerateMode;
+    use gateway_core::error::ProviderErrorKind;
+    use tokio::io::AsyncWriteExt;
+    use tokio::net::TcpListener;
+
+    const BARE_BODY: &str =
+        r#"{"error":{"code":429,"message":"Resource has been exhausted (e.g. check quota).","status":"RESOURCE_EXHAUSTED"}}"#;
+
+    let server = MockServer::start().await;
+    let profile =
+        profile::default_profile(&ReleaseService::new(crate::support::profile::cache()).unwrap());
+    let client = CloudCodeClient::new(&server.uri().parse().unwrap(), None, &profile).unwrap();
+
+    // 1. Exact bare 429 HTTP response -> retry prohibited
+    Mock::given(path("/v1internal:generateContent"))
+        .respond_with(ResponseTemplate::new(429).set_body_raw(BARE_BODY, "application/json"))
+        .mount(&server)
+        .await;
+    let bare = client
+        .generate(
+            "proj",
+            "fixture-model",
+            "tok",
+            br#"{"contents":[{"role":"user","parts":[{"text":"hi"}]}]}"#,
+            GenerateMode::Json,
+            &[],
+        )
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(bare.kind(), ProviderErrorKind::RateLimited);
+    assert_eq!(bare.upstream_status(), Some(429));
+    assert!(bare.retry_is_prohibited());
+
+    // 2. HTTP 429 with invalid Retry-After header -> conservative unclassified (not retry_prohibited)
+    server.reset().await;
+    Mock::given(path("/v1internal:generateContent"))
+        .respond_with(
+            ResponseTemplate::new(429)
+                .insert_header("retry-after", "not-a-valid-delay")
+                .set_body_raw(BARE_BODY, "application/json"),
+        )
+        .mount(&server)
+        .await;
+    let invalid_hdr = client
+        .generate(
+            "proj",
+            "fixture-model",
+            "tok",
+            br#"{"contents":[{"role":"user","parts":[{"text":"hi"}]}]}"#,
+            GenerateMode::Json,
+            &[],
+        )
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(invalid_hdr.kind(), ProviderErrorKind::RateLimited);
+    assert!(!invalid_hdr.retry_is_prohibited());
+
+    // 3. HTTP 200 stream with valid Retry-After header + in-stream exact bare 429 -> unclassified
+    server.reset().await;
+    Mock::given(path("/v1internal:streamGenerateContent"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("retry-after", "10")
+                .set_body_raw(format!("data: {BARE_BODY}\n\n"), "text/event-stream"),
+        )
+        .mount(&server)
+        .await;
+    let resp = client
+        .generate(
+            "proj",
+            "fixture-model",
+            "tok",
+            br#"{"contents":[{"role":"user","parts":[{"text":"hi"}]}]}"#,
+            GenerateMode::Stream,
+            &[],
+        )
+        .await
+        .unwrap();
+    let stream_err = transport::events(
+        resp,
+        transport::ResponseContext {
+            stream: true,
+            model: UpstreamModelId::new("fixture-model").unwrap(),
+            deadline: Deadline::default(),
+            cancel: CancellationToken::new(),
+            token: "tok".into(),
+            pricing: None,
+            started_at: std::time::Instant::now(),
+        },
+    )
+    .collect::<Vec<_>>()
+    .await
+    .into_iter()
+    .find_map(Result::err)
+    .unwrap();
+    assert_eq!(stream_err.kind(), ProviderErrorKind::RateLimited);
+    assert_eq!(stream_err.retry_after(), Some(std::time::Duration::from_secs(10)));
+    assert!(!stream_err.retry_is_prohibited());
+
+    // 4. HTTP 200 stream with invalid Retry-After header + in-stream exact bare 429 -> unclassified
+    server.reset().await;
+    Mock::given(path("/v1internal:streamGenerateContent"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("retry-after", "invalid-hdr")
+                .set_body_raw(format!("data: {BARE_BODY}\n\n"), "text/event-stream"),
+        )
+        .mount(&server)
+        .await;
+    let resp = client
+        .generate(
+            "proj",
+            "fixture-model",
+            "tok",
+            br#"{"contents":[{"role":"user","parts":[{"text":"hi"}]}]}"#,
+            GenerateMode::Stream,
+            &[],
+        )
+        .await
+        .unwrap();
+    let stream_err_invalid = transport::events(
+        resp,
+        transport::ResponseContext {
+            stream: true,
+            model: UpstreamModelId::new("fixture-model").unwrap(),
+            deadline: Deadline::default(),
+            cancel: CancellationToken::new(),
+            token: "tok".into(),
+            pricing: None,
+            started_at: std::time::Instant::now(),
+        },
+    )
+    .collect::<Vec<_>>()
+    .await
+    .into_iter()
+    .find_map(Result::err)
+    .unwrap();
+    assert_eq!(stream_err_invalid.kind(), ProviderErrorKind::RateLimited);
+    assert!(!stream_err_invalid.retry_is_prohibited());
+
+    // 5. HTTP 429 with exact JSON bytes but incomplete HTTP body (premature disconnect) -> unclassified
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let handle = tokio::spawn(async move {
+        let (mut sock, _) = listener.accept().await.unwrap();
+        let mut buf = [0u8; 4096];
+        let _ = tokio::io::AsyncReadExt::read(&mut sock, &mut buf).await;
+        // Declare Content-Length larger than actual bytes sent, then drop socket
+        let declared = BARE_BODY.len() + 64;
+        let raw = format!(
+            "HTTP/1.1 429 Too Many Requests\r\nContent-Type: application/json\r\nContent-Length: {declared}\r\nConnection: close\r\n\r\n{BARE_BODY}"
+        );
+        let _ = sock.write_all(raw.as_bytes()).await;
+        let _ = sock.shutdown().await;
+    });
+    let partial_client =
+        CloudCodeClient::new(&format!("http://{addr}").parse().unwrap(), None, &profile).unwrap();
+    let partial_err = partial_client
+        .generate(
+            "proj",
+            "fixture-model",
+            "tok",
+            br#"{"contents":[{"role":"user","parts":[{"text":"hi"}]}]}"#,
+            GenerateMode::Json,
+            &[],
+        )
+        .await
+        .err()
+        .unwrap();
+    let _ = handle.await;
+    assert_eq!(partial_err.kind(), ProviderErrorKind::RateLimited);
+    assert!(!partial_err.retry_is_prohibited());
+}
+
+#[tokio::test]
+async fn bare_generic_429_rejects_extra_envelope_fields_and_non_200_streams() {
+    use crate::transport::GenerateMode;
+    use gateway_core::error::ProviderErrorKind;
+
+    const BARE_BODY: &str =
+        r#"{"error":{"code":429,"message":"Resource has been exhausted (e.g. check quota).","status":"RESOURCE_EXHAUSTED"}}"#;
+
+    let server = MockServer::start().await;
+    let profile =
+        profile::default_profile(&ReleaseService::new(crate::support::profile::cache()).unwrap());
+    let client = CloudCodeClient::new(&server.uri().parse().unwrap(), None, &profile).unwrap();
+
+    // 1. 顶层额外字段（含 null）的 429 -> 非纯 429 信封，retry 不被禁止
+    for extra in [
+        r#"{"error":{"code":429,"message":"Resource has been exhausted (e.g. check quota).","status":"RESOURCE_EXHAUSTED"},"extra":null}"#,
+        r#"{"response":{"error":{"code":429,"message":"Resource has been exhausted (e.g. check quota).","status":"RESOURCE_EXHAUSTED"}},"extra":null}"#,
+    ] {
+        server.reset().await;
+        Mock::given(path("/v1internal:generateContent"))
+            .respond_with(ResponseTemplate::new(429).set_body_raw(extra, "application/json"))
+            .mount(&server)
+            .await;
+        let error = client
+            .generate(
+                "proj",
+                "fixture-model",
+                "tok",
+                br#"{"contents":[{"role":"user","parts":[{"text":"hi"}]}]}"#,
+                GenerateMode::Json,
+                &[],
+            )
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(error.upstream_status(), Some(429));
+        assert!(
+            !error.retry_is_prohibited(),
+            "extra envelope field must not be a bare generic 429"
+        );
+    }
+
+    // 2. 非流式 HTTP 200 内嵌裸 429 -> retry 不被禁止（门控为 stream && 200）
+    server.reset().await;
+    Mock::given(path("/v1internal:generateContent"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(BARE_BODY, "application/json"))
+        .mount(&server)
+        .await;
+    let resp = client
+        .generate(
+            "proj",
+            "fixture-model",
+            "tok",
+            br#"{"contents":[{"role":"user","parts":[{"text":"hi"}]}]}"#,
+            GenerateMode::Json,
+            &[],
+        )
+        .await
+        .unwrap();
+    let nonstream_err = transport::events(
+        resp,
+        transport::ResponseContext {
+            stream: false,
+            model: UpstreamModelId::new("fixture-model").unwrap(),
+            deadline: Deadline::default(),
+            cancel: CancellationToken::new(),
+            token: "tok".into(),
+            pricing: None,
+            started_at: std::time::Instant::now(),
+        },
+    )
+    .collect::<Vec<_>>()
+    .await
+    .into_iter()
+    .find_map(Result::err)
+    .unwrap();
+    assert_eq!(nonstream_err.kind(), ProviderErrorKind::RateLimited);
+    assert!(!nonstream_err.retry_is_prohibited());
+
+    // 3. 流式 HTTP 206 内嵌裸 429 -> retry 不被禁止（状态码非 200）
+    server.reset().await;
+    Mock::given(path("/v1internal:streamGenerateContent"))
+        .respond_with(
+            ResponseTemplate::new(206)
+                .set_body_raw(format!("data: {BARE_BODY}\n\n"), "text/event-stream"),
+        )
+        .mount(&server)
+        .await;
+    let resp = client
+        .generate(
+            "proj",
+            "fixture-model",
+            "tok",
+            br#"{"contents":[{"role":"user","parts":[{"text":"hi"}]}]}"#,
+            GenerateMode::Stream,
+            &[],
+        )
+        .await
+        .unwrap();
+    let stream_206_err = transport::events(
+        resp,
+        transport::ResponseContext {
+            stream: true,
+            model: UpstreamModelId::new("fixture-model").unwrap(),
+            deadline: Deadline::default(),
+            cancel: CancellationToken::new(),
+            token: "tok".into(),
+            pricing: None,
+            started_at: std::time::Instant::now(),
+        },
+    )
+    .collect::<Vec<_>>()
+    .await
+    .into_iter()
+    .find_map(Result::err)
+    .unwrap();
+    assert_eq!(stream_206_err.kind(), ProviderErrorKind::RateLimited);
+    assert!(!stream_206_err.retry_is_prohibited());
+}
+
+#[tokio::test]
+async fn stream_prelude_buffers_pure_placeholders_and_classifies_placeholder_only_eof() {
+    use gateway_core::error::{ProviderDiagnostic, ProviderErrorKind};
+
+    let server = MockServer::start().await;
+    // 1. Pure usageMetadata + empty thought placeholder followed by EOF -> zero client events, placeholder_only_eof
+    let p1 = json!({"response":{"responseId":"r-empty","modelVersion":"gemini-4-hydrogen-medium","usageMetadata":{"promptTokenCount":49982,"cachedContentTokenCount":30399,"totalTokenCount":49982}}});
+    let p2 = json!({"response":{"candidates":[{"index":0,"content":{"role":"model","parts":[{"text":"","thought":true}]}}]}});
+    Mock::given(method("GET"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_raw(format!("data: {p1}\n\ndata: {p2}\n\n"), "text/event-stream"),
+        )
+        .mount(&server)
+        .await;
+    let resp = reqwest::get(server.uri()).await.unwrap();
+    let items = transport::events(
+        resp,
+        transport::ResponseContext {
+            stream: true,
+            model: UpstreamModelId::new("gemini-4-hydrogen-medium").unwrap(),
+            deadline: Deadline::default(),
+            cancel: CancellationToken::new(),
+            token: "tok".into(),
+            pricing: None,
+            started_at: std::time::Instant::now(),
+        },
+    )
+    .collect::<Vec<_>>()
+    .await;
+    assert!(
+        items
+            .iter()
+            .filter_map(|item| item.as_ref().ok())
+            .all(|event| !event.has_client_event()),
+        "placeholder-only stream must not emit client-deliverable events before EOF"
+    );
+    let obs = items
+        .iter()
+        .filter_map(|item| item.as_ref().ok())
+        .find_map(|event| event.response_observation())
+        .expect("internal HTTP 200 observation must still be recorded");
+    assert_eq!(obs.status_code(), Some(200));
+    let err = items.into_iter().find_map(Result::err).unwrap();
+    assert_eq!(err.kind(), ProviderErrorKind::Protocol);
+    assert!(err.retry_is_prohibited());
+    assert!(!err.replay_is_safe());
+    assert_eq!(
+        err.diagnostic().and_then(ProviderDiagnostic::code),
+        Some("placeholder_only_eof")
+    );
+
+    // 2. Placeholder frames (including empty-text thoughtSignature) followed by real text + STOP -> preserves exact frame order
+    server.reset().await;
+    let sig_frame = json!({"response":{"responseId":"r-ok","candidates":[{"index":0,"content":{"role":"model","parts":[{"text":"","thoughtSignature":"sig-order-1"}]}}]}});
+    let body_frame = json!({"response":{"responseId":"r-ok","candidates":[{"index":0,"content":{"role":"model","parts":[{"text":"hello world"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":12,"candidatesTokenCount":2,"totalTokenCount":14}}});
+    Mock::given(method("GET"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(
+            format!("data: {p1}\n\ndata: {sig_frame}\n\ndata: {body_frame}\n\n"),
+            "text/event-stream",
+        ))
+        .mount(&server)
+        .await;
+    let resp = reqwest::get(server.uri()).await.unwrap();
+    let ok_events = transport::events(
+        resp,
+        transport::ResponseContext {
+            stream: true,
+            model: UpstreamModelId::new("gemini-4-hydrogen-medium").unwrap(),
+            deadline: Deadline::default(),
+            cancel: CancellationToken::new(),
+            token: "tok".into(),
+            pricing: None,
+            started_at: std::time::Instant::now(),
+        },
+    )
+    .try_collect::<Vec<_>>()
+    .await
+    .unwrap();
+    let mut validator = EventSequenceValidator::default();
+    for event in &ok_events {
+        for fact in event.canonical_facts() {
+            validator.observe(fact).unwrap();
+        }
+    }
+    validator.finish().unwrap();
+    let wires = ok_events
+        .iter()
+        .filter_map(|e| e.wire_event())
+        .map(|w| w.data().clone())
+        .collect::<Vec<_>>();
+    assert_eq!(wires.len(), 3);
+    assert_eq!(
+        wires[1].pointer("/candidates/0/content/parts/0/thoughtSignature").and_then(|v| v.as_str()),
+        Some("sig-order-1")
+    );
+    assert_eq!(
+        wires[2].pointer("/candidates/0/content/parts/0/text").and_then(|v| v.as_str()),
+        Some("hello world")
+    );
+
+    // 3. Explicit safety block in HTTP 200 stream is delivered immediately as ContentFilter, NOT treated as placeholder EOF
+    server.reset().await;
+    let blocked = json!({"response":{"promptFeedback":{"blockReason":"SAFETY"},"usageMetadata":{"promptTokenCount":8}}});
+    Mock::given(method("GET"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_raw(format!("data: {blocked}\n\n"), "text/event-stream"),
+        )
+        .mount(&server)
+        .await;
+    let resp = reqwest::get(server.uri()).await.unwrap();
+    let blocked_events = transport::events(
+        resp,
+        transport::ResponseContext {
+            stream: true,
+            model: UpstreamModelId::new("gemini-4-hydrogen-medium").unwrap(),
+            deadline: Deadline::default(),
+            cancel: CancellationToken::new(),
+            token: "tok".into(),
+            pricing: None,
+            started_at: std::time::Instant::now(),
+        },
+    )
+    .try_collect::<Vec<_>>()
+    .await
+    .unwrap();
+    assert!(blocked_events.iter().any(|e| e.wire_event().is_some()));
+    assert!(blocked_events.iter().flat_map(|e| e.canonical_facts()).any(|f| {
+        matches!(
+            f,
+            GatewayEvent::Completed(meta)
+                if meta.finish_reason() == Some(gateway_core::event::FinishReason::ContentFilter)
+        )
+    }));
+
+    // 4. Default BLOCK_REASON_UNSPECIFIED without content + EOF -> placeholder_only_eof (not falsely treated as blocked completion)
+    server.reset().await;
+    let unspec = json!({"response":{"promptFeedback":{"blockReason":"BLOCK_REASON_UNSPECIFIED"},"usageMetadata":{"promptTokenCount":8}}});
+    Mock::given(method("GET"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_raw(format!("data: {unspec}\n\n"), "text/event-stream"),
+        )
+        .mount(&server)
+        .await;
+    let resp = reqwest::get(server.uri()).await.unwrap();
+    let unspec_items = transport::events(
+        resp,
+        transport::ResponseContext {
+            stream: true,
+            model: UpstreamModelId::new("gemini-4-hydrogen-medium").unwrap(),
+            deadline: Deadline::default(),
+            cancel: CancellationToken::new(),
+            token: "tok".into(),
+            pricing: None,
+            started_at: std::time::Instant::now(),
+        },
+    )
+    .collect::<Vec<_>>()
+    .await;
+    let unspec_err = unspec_items.into_iter().find_map(Result::err).unwrap();
+    assert_eq!(
+        unspec_err.diagnostic().and_then(ProviderDiagnostic::code),
+        Some("placeholder_only_eof")
+    );
+
+    // 5. Placeholder followed by in-stream error object -> discards uncommitted placeholder wire and surfaces exact upstream error
+    server.reset().await;
+    let in_stream_429 = r#"{"error":{"code":429,"message":"Resource has been exhausted (e.g. check quota).","status":"RESOURCE_EXHAUSTED"}}"#;
+    Mock::given(method("GET"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(
+            format!("data: {p1}\n\ndata: {in_stream_429}\n\n"),
+            "text/event-stream",
+        ))
+        .mount(&server)
+        .await;
+    let resp = reqwest::get(server.uri()).await.unwrap();
+    let err_items = transport::events(
+        resp,
+        transport::ResponseContext {
+            stream: true,
+            model: UpstreamModelId::new("gemini-4-hydrogen-medium").unwrap(),
+            deadline: Deadline::default(),
+            cancel: CancellationToken::new(),
+            token: "tok".into(),
+            pricing: None,
+            started_at: std::time::Instant::now(),
+        },
+    )
+    .collect::<Vec<_>>()
+    .await;
+    assert!(
+        err_items
+            .iter()
+            .filter_map(|i| i.as_ref().ok())
+            .all(|e| !e.has_client_event())
+    );
+    let surfaced = err_items.into_iter().find_map(Result::err).unwrap();
+    assert_eq!(surfaced.kind(), ProviderErrorKind::RateLimited);
+    assert!(surfaced.retry_is_prohibited());
+
+    // 6. Candidate-level groundingMetadata without parts is NOT buffered as placeholder
+    server.reset().await;
+    let grounding_only = json!({"response":{"candidates":[{"index":0,"groundingMetadata":{"webSearchQueries":["rust"]}}]}});
+    Mock::given(method("GET"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(
+            format!("data: {grounding_only}\n\n"),
+            "text/event-stream",
+        ))
+        .mount(&server)
+        .await;
+    let resp = reqwest::get(server.uri()).await.unwrap();
+    let grounding_items = transport::events(
+        resp,
+        transport::ResponseContext {
+            stream: true,
+            model: UpstreamModelId::new("gemini-4-hydrogen-medium").unwrap(),
+            deadline: Deadline::default(),
+            cancel: CancellationToken::new(),
+            token: "tok".into(),
+            pricing: None,
+            started_at: std::time::Instant::now(),
+        },
+    )
+    .collect::<Vec<_>>()
+    .await;
+    assert!(
+        grounding_items
+            .iter()
+            .filter_map(|i| i.as_ref().ok())
+            .any(|e| e.has_client_event()),
+        "candidate grounding metadata must release immediately"
+    );
+    let grounding_err = grounding_items.into_iter().find_map(Result::err).unwrap();
+    assert_eq!(grounding_err.kind(), ProviderErrorKind::Protocol);
+    assert_eq!(
+        grounding_err.diagnostic().and_then(ProviderDiagnostic::code),
+        None
+    );
+
+    // 7. Prelude hold timeout flushes buffered placeholder and still completes stream when content arrives later
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let p1_sse = format!("data: {p1}\n\n");
+    let body_sse = format!("data: {body_frame}\n\n");
+    let server_task = tokio::spawn(async move {
+        use tokio::io::AsyncWriteExt;
+        let (mut sock, _) = listener.accept().await.unwrap();
+        let mut req_buf = [0u8; 2048];
+        let _ = tokio::io::AsyncReadExt::read(&mut sock, &mut req_buf).await;
+        sock.write_all(
+            b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n",
+        )
+        .await
+        .unwrap();
+        sock.write_all(format!("{:X}\r\n{}\r\n", p1_sse.len(), p1_sse).as_bytes())
+            .await
+            .unwrap();
+        sock.flush().await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+        sock.write_all(format!("{:X}\r\n{}\r\n0\r\n\r\n", body_sse.len(), body_sse).as_bytes())
+            .await
+            .unwrap();
+        let _ = sock.shutdown().await;
+    });
+    let slow_resp = reqwest::get(format!("http://{addr}")).await.unwrap();
+    let slow_events = transport::response::events_with_prelude_hold_limit(
+        slow_resp,
+        transport::ResponseContext {
+            stream: true,
+            model: UpstreamModelId::new("gemini-4-hydrogen-medium").unwrap(),
+            deadline: Deadline::default(),
+            cancel: CancellationToken::new(),
+            token: "tok".into(),
+            pricing: None,
+            started_at: std::time::Instant::now(),
+        },
+        std::time::Duration::from_millis(25),
+    )
+    .try_collect::<Vec<_>>()
+    .await
+    .unwrap();
+    server_task.await.unwrap();
+    assert_eq!(
+        slow_events.iter().filter(|e| e.wire_event().is_some()).count(),
+        2
+    );
+}
+
+#[tokio::test]
+async fn five_layer_unknown_null_keys_release_instead_of_being_treated_as_pure_placeholder() {
+    use gateway_core::error::{ProviderDiagnostic, ProviderErrorKind};
+
+    let server = MockServer::start().await;
+    // 五层各自注入未知 null 键：root / promptFeedback / candidate / content / part
+    let bodies = [
+        (
+            "root.extra",
+            json!({"response":{"responseId":"r","candidates":[{"index":0,"content":{"role":"model","parts":[{"text":""}]}}],"extra":null}}),
+        ),
+        (
+            "promptFeedback.extra",
+            json!({"response":{"promptFeedback":{"blockReason":"","extra":null}}}),
+        ),
+        (
+            "candidate.extra",
+            json!({"response":{"candidates":[{"index":0,"content":{"role":"model","parts":[{"text":""}]},"extra":null}]}}),
+        ),
+        (
+            "content.extra",
+            json!({"response":{"candidates":[{"index":0,"content":{"role":"model","parts":[{"text":""}],"extra":null}}]}}),
+        ),
+        (
+            "part.extra",
+            json!({"response":{"candidates":[{"index":0,"content":{"role":"model","parts":[{"text":"","extra":null}]}}]}}),
+        ),
+    ];
+
+    for (label, frame) in bodies {
+        server.reset().await;
+        Mock::given(method("GET"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_raw(format!("data: {frame}\n\n"), "text/event-stream"),
+            )
+            .mount(&server)
+            .await;
+        let resp = reqwest::get(server.uri()).await.unwrap();
+        let items = transport::events(
+            resp,
+            transport::ResponseContext {
+                stream: true,
+                model: UpstreamModelId::new("gemini-4-hydrogen-medium").unwrap(),
+                deadline: Deadline::default(),
+                cancel: CancellationToken::new(),
+                token: "tok".into(),
+                pricing: None,
+                started_at: std::time::Instant::now(),
+            },
+        )
+        .collect::<Vec<_>>()
+        .await;
+        // 未知 null 键必须先按白名单键名拒绝纯占位判定 -> 帧被交付而非被当作纯占位前导丢弃
+        let delivered = items
+            .iter()
+            .filter_map(|item| item.as_ref().ok())
+            .any(|event| event.wire_event().is_some());
+        assert!(
+            delivered,
+            "{label}: frame with unknown null key must be released, not held as placeholder"
+        );
+        // 且不得归类为 placeholder_only_eof
+        if let Some(err) = items.into_iter().find_map(Result::err) {
+            assert!(
+                err.diagnostic().and_then(ProviderDiagnostic::code) != Some("placeholder_only_eof"),
+                "{label}: unknown null key must not collapse to placeholder_only_eof"
+            );
+            // 交付后因无 finishReason 的不完整流仍属协议错误
+            assert_eq!(err.kind(), ProviderErrorKind::Protocol);
+        }
+    }
+}

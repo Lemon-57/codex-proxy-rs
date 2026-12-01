@@ -1,8 +1,11 @@
 //! Core `ProviderAccountStore` 端口适配与 core 投影映射
-
 use super::*;
 use crate::core_store_error;
-
+use gateway_core::account::{
+    state_rank, AutomaticRefreshCommit, AutomaticRefreshOutcome, DeferAccountRefresh,
+    OAuthAccessTokenRejected, OAuthAccessTokenRejectedOutcome, UpstreamConnection,
+};
+use gateway_core::provider_ports::provider_refresh_backoff_at;
 fn loaded_credential_from_record(
     record: ProviderAccountRecord,
 ) -> Result<LoadedCredential, CoreStoreError> {
@@ -495,6 +498,70 @@ impl ProviderAccountStore for PgProviderAccountRepository {
         }
     }
 
+    async fn apply_state_change_for_connection(
+        &self,
+        change: AccountStateChange,
+        expected_connection: gateway_core::account::UpstreamConnection,
+    ) -> Result<(), CoreStoreError> {
+        if expected_connection.account_id != change.account_id
+            || expected_connection.credential_revision != change.expected_revision
+        {
+            return Err(CoreStoreError::new(CoreStoreErrorKind::Conflict));
+        }
+        let update = ProviderAccountStateUpdate {
+            account_id: change.account_id.as_str().to_owned(),
+            expected_revision: Revision::new(change.expected_revision.get())
+                .map_err(core_store_error)?,
+            credential_state: change.credential_state,
+            credential_observed_at: DateTime::<Utc>::from(change.observed_at),
+            error_reason: change.error_reason,
+            message: change.message,
+        };
+        update.validate().map_err(core_store_error)?;
+        let mut transaction = self
+            .pool
+            .begin()
+            .await
+            .map_err(|source| CoreStoreError::caused_by(CoreStoreErrorKind::Unavailable, source))?;
+        // 先锁账号行，再用新语句读取代理投影，保证出口代理切换与状态写入互斥
+        sqlx::query("select id from provider_accounts where id = $1 for update")
+            .bind(&update.account_id)
+            .fetch_optional(&mut *transaction)
+            .await
+            .map_err(|source| CoreStoreError::caused_by(CoreStoreErrorKind::Unavailable, source))?;
+        let row = sqlx::query(rows::ACCOUNT_SELECT)
+            .bind(&update.account_id)
+            .fetch_optional(&mut *transaction)
+            .await
+            .map_err(|source| CoreStoreError::caused_by(CoreStoreErrorKind::Unavailable, source))?;
+        let Some(row) = row else {
+            return Err(CoreStoreError::new(CoreStoreErrorKind::Conflict));
+        };
+        let current = core_account_from_summary(
+            rows::account_record_from_row(row)
+                .map_err(core_store_error)?
+                .summary,
+        )?;
+        if gateway_core::account::UpstreamConnection::for_account(&current) != expected_connection {
+            return Err(CoreStoreError::new(CoreStoreErrorKind::Conflict));
+        }
+        let (updated, state_changed) = self
+            .apply_provider_account_state_on(&mut *transaction, update)
+            .await
+            .map_err(core_store_error)?;
+        if !updated {
+            return Err(CoreStoreError::new(CoreStoreErrorKind::Conflict));
+        }
+        transaction
+            .commit()
+            .await
+            .map_err(|source| CoreStoreError::caused_by(CoreStoreErrorKind::Unavailable, source))?;
+        if state_changed {
+            self.notify_state_change();
+        }
+        Ok(())
+    }
+
     async fn update_account(
         &self,
         update: CoreProviderAccountUpdate,
@@ -530,4 +597,306 @@ impl ProviderAccountStore for PgProviderAccountRepository {
             .map_err(core_store_error)?;
         require_core_update(deleted)
     }
+    async fn record_oauth_access_token_rejected(
+        &self,
+        rejected: OAuthAccessTokenRejected,
+    ) -> Result<OAuthAccessTokenRejectedOutcome, CoreStoreError> {
+        let account_id = rejected.account_id.as_str().to_owned();
+        let expected_revision = to_i64(rejected.expected_revision.get()).map_err(core_store_error)?;
+        let observed_at = DateTime::<Utc>::from(rejected.observed_at);
+        let mut transaction = self
+            .pool
+            .begin()
+            .await
+            .map_err(store_unavailable("record oauth access token rejected"))?;
+        let Some(current) = self
+            .lock_and_read_current(&mut *transaction, &account_id)
+            .await?
+        else {
+            return Ok(OAuthAccessTokenRejectedOutcome::AlreadyTerminalOrIneligible);
+        };
+        if current.revision() != rejected.expected_revision
+            || UpstreamConnection::for_account(&current) != rejected.expected_connection
+        {
+            return Ok(OAuthAccessTokenRejectedOutcome::AlreadyTerminalOrIneligible);
+        }
+        if state_rank(current.credential_state(), current.last_error_reason()) >= 1
+            || !current.has_refresh_token()
+        {
+            return Ok(OAuthAccessTokenRejectedOutcome::AlreadyTerminalOrIneligible);
+        }
+        let effective_expires_at = current
+            .access_token_expires_at()
+            .map(DateTime::<Utc>::from)
+            .map(|expires| expires.min(observed_at))
+            .unwrap_or(observed_at);
+        let exhausted = effective_expires_at + TimeDelta::hours(2) <= observed_at;
+        let new_state = if exhausted {
+            CredentialState::Expired
+        } else {
+            CredentialState::Ready
+        };
+        let result = sqlx::query("update provider_accounts set access_token_expires_at = $3, credential_state = $4, last_error_reason = $5, last_error_message = coalesce($6, last_error_message), credential_observed_at = greatest(coalesce(credential_observed_at, $7), $7), updated_at = greatest(now(), updated_at, $7) where id = $1 and credential_revision = $2")
+            .bind(&account_id)
+            .bind(expected_revision)
+            .bind(effective_expires_at)
+            .bind(new_state.as_str())
+            .bind(AccountErrorReason::AccessTokenExpired.as_str())
+            .bind(rejected.message.as_deref())
+            .bind(observed_at)
+            .execute(&mut *transaction)
+            .await
+            .map_err(store_unavailable("record oauth access token rejected"))?;
+        if result.rows_affected() != 1 {
+            return Ok(OAuthAccessTokenRejectedOutcome::AlreadyTerminalOrIneligible);
+        }
+        transaction
+            .commit()
+            .await
+            .map_err(store_unavailable("record oauth access token rejected"))?;
+        self.notify_state_change();
+        Ok(if exhausted {
+            OAuthAccessTokenRejectedOutcome::WindowExhausted
+        } else {
+            OAuthAccessTokenRejectedOutcome::RetainedForRefresh
+        })
+    }
+
+    async fn defer_account_refresh(
+        &self,
+        defer: DeferAccountRefresh,
+    ) -> Result<bool, CoreStoreError> {
+        let account_id = defer.account_id.as_str().to_owned();
+        let expected_revision = to_i64(defer.expected_revision.get()).map_err(core_store_error)?;
+        let mut transaction = self
+            .pool
+            .begin()
+            .await
+            .map_err(store_unavailable("defer account refresh"))?;
+        let Some(current) = self
+            .lock_and_read_current(&mut *transaction, &account_id)
+            .await?
+        else {
+            return Ok(false);
+        };
+        if current.revision() != defer.expected_revision
+            || UpstreamConnection::for_account(&current) != defer.expected_connection
+            || state_rank(current.credential_state(), current.last_error_reason()) != 0
+        {
+            return Ok(false);
+        }
+        let result = sqlx::query("update provider_accounts set next_refresh_at = $3, last_error_reason = coalesce($4, last_error_reason), last_error_message = coalesce($5, last_error_message), updated_at = greatest(now(), updated_at) where id = $1 and credential_revision = $2")
+            .bind(&account_id)
+            .bind(expected_revision)
+            .bind(DateTime::<Utc>::from(defer.next_refresh_at))
+            .bind(defer.error_reason.map(AccountErrorReason::as_str))
+            .bind(defer.message.as_deref())
+            .execute(&mut *transaction)
+            .await
+            .map_err(store_unavailable("defer account refresh"))?;
+        if result.rows_affected() != 1 {
+            return Ok(false);
+        }
+        transaction
+            .commit()
+            .await
+            .map_err(store_unavailable("defer account refresh"))?;
+        Ok(true)
+    }
+
+    async fn commit_automatic_oauth_refresh(
+        &self,
+        commit: AutomaticRefreshCommit,
+    ) -> Result<AutomaticRefreshOutcome, CoreStoreError> {
+        let account_id = commit.account_id.as_str().to_owned();
+        let expected_revision = to_i64(commit.expected_revision.get()).map_err(core_store_error)?;
+        let observed_at = DateTime::<Utc>::from(commit.observed_at);
+        let ready_json = JsonObject::try_from_value(
+            "provider_credentials_json",
+            serde_json::Value::Object(commit.ready_credential.clone().into_inner()),
+            CREDENTIALS_MAX_BYTES,
+        )
+        .map_err(core_store_error)?;
+        let rt_only_json = match &commit.rt_only_credential {
+            Some(credential) => Some(
+                JsonObject::try_from_value(
+                    "provider_credentials_json",
+                    serde_json::Value::Object(credential.clone().into_inner()),
+                    CREDENTIALS_MAX_BYTES,
+                )
+                .map_err(core_store_error)?,
+            ),
+            None => None,
+        };
+        let mut transaction = self
+            .pool
+            .begin()
+            .await
+            .map_err(store_unavailable("commit automatic oauth refresh"))?;
+        let Some(db_row) = self
+            .lock_and_read_current(&mut *transaction, &account_id)
+            .await?
+        else {
+            return Ok(AutomaticRefreshOutcome::Stale);
+        };
+        if db_row.revision() != commit.expected_revision
+            || UpstreamConnection::for_account(&db_row) != commit.expected_connection
+        {
+            return Ok(AutomaticRefreshOutcome::Stale);
+        }
+        let db_rank = state_rank(db_row.credential_state(), db_row.last_error_reason());
+        if db_rank >= 1 {
+            let Some(rt_only) = rt_only_json else {
+                return Ok(AutomaticRefreshOutcome::Stale);
+            };
+            let saved = sqlx::query("update provider_accounts set provider_credentials_json = $3, credential_revision = credential_revision + 1, updated_at = greatest(now(), updated_at) where id = $1 and credential_revision = $2")
+                .bind(&account_id)
+                .bind(expected_revision)
+                .bind(rt_only.as_value())
+                .execute(&mut *transaction)
+                .await
+                .map_err(store_unavailable("commit automatic oauth refresh"))?;
+            if saved.rows_affected() != 1 {
+                return Ok(AutomaticRefreshOutcome::Stale);
+            }
+            transaction
+                .commit()
+                .await
+                .map_err(store_unavailable("commit automatic oauth refresh"))?;
+            return Ok(AutomaticRefreshOutcome::Stale);
+        }
+        let db_expires = db_row.access_token_expires_at().map(DateTime::<Utc>::from);
+        let requires_new_at = db_row.last_error_reason()
+            == Some(AccountErrorReason::AccessTokenExpired)
+            || db_expires.is_some_and(|expires| expires <= observed_at);
+        if !requires_new_at || commit.has_new_at {
+            let new_expires = if commit.has_new_at {
+                commit.new_at_expires_at.map(DateTime::<Utc>::from)
+            } else {
+                db_expires
+            };
+            let result = sqlx::query("update provider_accounts set provider_credentials_json = $3, credential_revision = credential_revision + 1, access_token_expires_at = $4, credential_state = $5, last_error_reason = null, last_error_message = null, next_refresh_at = null, credential_observed_at = greatest(coalesce(credential_observed_at, $6), $6), updated_at = greatest(now(), updated_at, $6) where id = $1 and credential_revision = $2")
+                .bind(&account_id)
+                .bind(expected_revision)
+                .bind(ready_json.as_value())
+                .bind(new_expires)
+                .bind(commit.target_ready_state.as_str())
+                .bind(observed_at)
+                .execute(&mut *transaction)
+                .await
+                .map_err(store_unavailable("commit automatic oauth refresh"))?;
+            if result.rows_affected() != 1 {
+                return Ok(AutomaticRefreshOutcome::Stale);
+            }
+            if let Some(plan) = commit.native_refresh_plan.as_deref() {
+                sqlx::query("insert into provider_account_native_refresh_plans (account_id, credential_revision, plan_type, observed_at) values ($1, $2, $3, clock_timestamp()) on conflict (account_id) do update set credential_revision = excluded.credential_revision, plan_type = excluded.plan_type, observed_at = excluded.observed_at")
+                    .bind(&account_id)
+                    .bind(expected_revision + 1)
+                    .bind(plan)
+                    .execute(&mut *transaction)
+                    .await
+                    .map_err(store_unavailable("commit automatic oauth refresh plan"))?;
+            }
+            transaction
+                .commit()
+                .await
+                .map_err(store_unavailable("commit automatic oauth refresh"))?;
+            self.notify_state_change();
+            let new_revision = expected_revision
+                .checked_add(1)
+                .and_then(|value| u64::try_from(value).ok())
+                .and_then(|value| CoreCredentialRevision::new(value).ok())
+                .ok_or_else(|| CoreStoreError::new(CoreStoreErrorKind::InvalidData))?;
+            return Ok(AutomaticRefreshOutcome::Refreshed { new_revision });
+        }
+        let effective_expires_at = db_expires;
+        let exhausted = effective_expires_at
+            .is_some_and(|expires| expires + TimeDelta::hours(2) <= observed_at);
+        let next_refresh_at = if exhausted {
+            None
+        } else {
+            provider_refresh_backoff_at(
+                &commit.account_id,
+                commit.observed_at,
+                commit.backoff_attempt.max(1),
+                "automatic_refresh_deferred",
+            )
+            .ok()
+            .map(DateTime::<Utc>::from)
+        };
+        let new_state = if exhausted {
+            CredentialState::Expired
+        } else {
+            CredentialState::Ready
+        };
+        match rt_only_json {
+            Some(rt_only) => {
+                let result = sqlx::query("update provider_accounts set provider_credentials_json = $3, credential_revision = credential_revision + 1, access_token_expires_at = $4, credential_state = $5, last_error_reason = $6, next_refresh_at = $7, updated_at = greatest(now(), updated_at) where id = $1 and credential_revision = $2")
+                    .bind(&account_id)
+                    .bind(expected_revision)
+                    .bind(rt_only.as_value())
+                    .bind(effective_expires_at)
+                    .bind(new_state.as_str())
+                    .bind(AccountErrorReason::AccessTokenExpired.as_str())
+                    .bind(next_refresh_at)
+                    .execute(&mut *transaction)
+                    .await
+                    .map_err(store_unavailable("commit automatic oauth refresh"))?;
+                if result.rows_affected() != 1 {
+                    return Ok(AutomaticRefreshOutcome::Stale);
+                }
+            }
+            None => {
+                let result = sqlx::query("update provider_accounts set credential_state = $3, last_error_reason = $4, next_refresh_at = $5, updated_at = greatest(now(), updated_at) where id = $1 and credential_revision = $2")
+                    .bind(&account_id)
+                    .bind(expected_revision)
+                    .bind(new_state.as_str())
+                    .bind(AccountErrorReason::AccessTokenExpired.as_str())
+                    .bind(next_refresh_at)
+                    .execute(&mut *transaction)
+                    .await
+                    .map_err(store_unavailable("commit automatic oauth refresh"))?;
+                if result.rows_affected() != 1 {
+                    return Ok(AutomaticRefreshOutcome::Stale);
+                }
+            }
+        }
+        transaction
+            .commit()
+            .await
+            .map_err(store_unavailable("commit automatic oauth refresh"))?;
+        Ok(if exhausted {
+            AutomaticRefreshOutcome::WindowExhausted
+        } else {
+            AutomaticRefreshOutcome::Deferred
+        })
+    }
+}
+
+impl PgProviderAccountRepository {
+    async fn lock_and_read_current(
+        &self,
+        conn: &mut sqlx::PgConnection,
+        account_id: &str,
+    ) -> Result<Option<CoreProviderAccount>, CoreStoreError> {
+        sqlx::query("select id from provider_accounts where id = $1 for update")
+            .bind(account_id)
+            .fetch_optional(&mut *conn)
+            .await
+            .map_err(store_unavailable("lock provider account"))?;
+        let row = sqlx::query(rows::ACCOUNT_SELECT)
+            .bind(account_id)
+            .fetch_optional(&mut *conn)
+            .await
+            .map_err(store_unavailable("read provider account"))?;
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        let record = rows::account_record_from_row(row).map_err(core_store_error)?;
+        core_account_from_summary(record.summary).map(Some)
+    }
+}
+
+fn store_unavailable(_operation: &'static str) -> impl FnOnce(sqlx::Error) -> CoreStoreError {
+    move |source| CoreStoreError::caused_by(CoreStoreErrorKind::Unavailable, source)
 }

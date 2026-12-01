@@ -3,7 +3,8 @@
 use super::{
     OAuthPendingFlowPort, ProviderArtifactProfileCachePort, ProviderCatalogCachePort,
     ProviderCooldownPort, ProviderCredentialStatePort, ProviderLeasePort,
-    ProviderRuntimePolicyPort, ProviderSessionAffinityPort, ProviderSessionExclusionPort,
+    NoopProviderRefusalGuardPort, ProviderRefusalGuardPort, ProviderRuntimePolicyPort,
+    ProviderSessionAffinityPort, ProviderSessionExclusionPort,
 };
 use crate::account::{AccountFeedbackStats, ProviderAccountStore};
 use std::{fmt, sync::Arc};
@@ -23,6 +24,7 @@ pub struct ProviderStorePorts {
     runtime_policy: Arc<dyn ProviderRuntimePolicyPort>,
     oauth_pending: Arc<dyn OAuthPendingFlowPort>,
     diagnostics: Arc<dyn crate::diagnostics::OperationalDiagnostics>,
+    refusal_guard: Arc<dyn ProviderRefusalGuardPort>,
 }
 
 impl ProviderStorePorts {
@@ -55,7 +57,20 @@ impl ProviderStorePorts {
             runtime_policy,
             oauth_pending,
             diagnostics,
+            refusal_guard: Arc::new(NoopProviderRefusalGuardPort),
         }
+    }
+
+    /// 注入共享内容级 429 拒绝护栏与脱敏诊断存储端口
+    #[must_use]
+    pub fn with_refusal_guard(mut self, refusal_guard: Arc<dyn ProviderRefusalGuardPort>) -> Self {
+        self.refusal_guard = refusal_guard;
+        self
+    }
+
+    #[must_use]
+    pub fn refusal_guard(&self) -> Arc<dyn ProviderRefusalGuardPort> {
+        Arc::clone(&self.refusal_guard)
     }
 
     #[must_use]

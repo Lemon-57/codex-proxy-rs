@@ -32,6 +32,24 @@ pub(super) fn map_routing_error(error: crate::validation::RoutingError) -> Gatew
             GatewayErrorKind::InvalidRequest,
             "A supported reasoning effort is required for this model group.",
         ),
+        crate::validation::RoutingError::MaxOutputTokensExceeded {
+            model,
+            requested,
+            max_allowed,
+        } => GatewayError::new(
+            GatewayErrorKind::InvalidRequest,
+            "Requested maxOutputTokens exceeds the model maximum output token limit.",
+        )
+        .with_client_code("max_output_tokens_exceeded")
+        .with_client_visible_upstream_error(
+            crate::error::ClientVisibleUpstreamError::new(
+                format!(
+                    "Invalid argument: generationConfig.maxOutputTokens ({requested}) exceeds maximum supported limit ({max_allowed}) for model `{model}`."
+                ),
+                Some("invalid_request_error".to_owned()),
+                Some("max_output_tokens_exceeded".to_owned()),
+            ),
+        ),
         crate::validation::RoutingError::GroupModelDenied => GatewayError::new(
             GatewayErrorKind::PolicyDenied,
             crate::validation::GROUP_MODEL_DENIED_MESSAGE,

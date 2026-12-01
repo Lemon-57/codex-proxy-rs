@@ -8,6 +8,7 @@ use std::{
 
 mod admin_adapter;
 mod authorization;
+mod core_401_recovery;
 mod core_adapter;
 mod deletion;
 mod protection_revision;
@@ -650,9 +651,9 @@ async fn credential_error_message_is_persisted_and_cleared_on_recovery() {
             message: Some("upstream returned 402 payment required".to_owned()),
             account_id: account_id.clone(),
             expected_revision: revision,
-            credential_state: CredentialState::Invalid,
+            credential_state: CredentialState::Ready,
             observed_at: SystemTime::now(),
-            error_reason: Some(AccountErrorReason::CredentialInvalid),
+            error_reason: Some(AccountErrorReason::AccessTokenExpired),
         })
         .await
         .expect("persist error message");
@@ -706,6 +707,90 @@ async fn credential_error_message_is_persisted_and_cleared_on_recovery() {
             .await
             .expect("read cleared error message");
     assert_eq!(cleared, None);
+
+    database.close().await;
+}
+
+#[tokio::test]
+async fn state_change_for_connection_rejects_stale_outbound_proxy_binding() {
+    let Some(database) = TestDatabase::create("provider_account_state_proxy_guard").await else {
+        return;
+    };
+    let repository = PgProviderAccountRepository::new(database.pool.clone());
+    let account_id = ProviderAccountId::new("acct_state_proxy_guard").unwrap();
+    let mut fixture = account(account_id.as_str(), "user-proxy-guard");
+    fixture.outbound_proxy = Some(
+        gateway_core::account::OutboundProxy::parse("http://127.0.0.1:24001").unwrap(),
+    );
+    repository
+        .insert_provider_account(fixture)
+        .await
+        .expect("insert account");
+    let before = repository
+        .get_account(&account_id)
+        .await
+        .expect("read account")
+        .expect("account exists");
+    let expected_connection = gateway_core::account::UpstreamConnection::for_account(&before);
+
+    // 模拟管理员在最后一次重读后、终态写回前切换出口代理（不改变 credential_revision）
+    sqlx::query("update provider_accounts set outbound_proxy_url = $2 where id = $1")
+        .bind(account_id.as_str())
+        .bind("http://127.0.0.1:24002")
+        .execute(&database.pool)
+        .await
+        .expect("switch outbound proxy");
+
+    let err = repository
+        .apply_state_change_for_connection(
+            AccountStateChange {
+                account_id: account_id.clone(),
+                expected_revision: before.revision(),
+                credential_state: CredentialState::Expired,
+                observed_at: SystemTime::now(),
+                error_reason: Some(AccountErrorReason::CredentialExpired),
+                message: Some("stale proxy 401".to_owned()),
+            },
+            expected_connection,
+        )
+        .await
+        .expect_err("stale proxy must be rejected");
+    assert_eq!(err.kind(), gateway_core::error::StoreErrorKind::Conflict);
+
+    let after = repository
+        .get_account(&account_id)
+        .await
+        .expect("read account after conflict")
+        .expect("account exists");
+    assert_eq!(after.credential_state(), CredentialState::Ready);
+    assert_eq!(after.last_error_reason(), None);
+
+    // 连接匹配时应正常提交终态
+    let matched_connection = gateway_core::account::UpstreamConnection::for_account(&after);
+    repository
+        .apply_state_change_for_connection(
+            AccountStateChange {
+                account_id: account_id.clone(),
+                expected_revision: after.revision(),
+                credential_state: CredentialState::Expired,
+                observed_at: SystemTime::now(),
+                error_reason: Some(AccountErrorReason::CredentialExpired),
+                message: Some("matched proxy 401".to_owned()),
+            },
+            matched_connection,
+        )
+        .await
+        .expect("matched proxy must commit state change");
+    let committed = repository
+        .get_account(&account_id)
+        .await
+        .expect("read committed account")
+        .expect("account exists");
+    assert_eq!(committed.credential_state(), CredentialState::Expired);
+    assert_eq!(
+        committed.last_error_reason(),
+        Some(AccountErrorReason::CredentialExpired)
+    );
 
     database.close().await;
 }

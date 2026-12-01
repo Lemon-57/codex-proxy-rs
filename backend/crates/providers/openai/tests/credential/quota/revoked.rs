@@ -37,13 +37,14 @@ async fn revoked_quota_worker_preserves_pause_and_snapshot_without_marking_banne
         if enabled {
             let summary = service.synchronize().await.unwrap();
             assert_eq!(summary.banned, 0);
-            assert_eq!(summary.stale, 1);
+            assert_eq!(summary.revoked, 1);
+            assert_eq!(summary.stale, 0);
             assert_eq!(summary.transient, 0);
         } else {
             assert!(service.refresh_account(before.id()).await.is_err());
         }
         let current = store.account(&id).unwrap();
-        assert_eq!(current.credential_state(), CredentialState::Invalid);
+        assert_eq!(current.credential_state(), CredentialState::Ready);
         assert_eq!(current.enabled(), enabled);
         assert_eq!(current.revision(), before.revision());
         assert_eq!(current.quota(), before.quota());
@@ -51,9 +52,14 @@ async fn revoked_quota_worker_preserves_pause_and_snapshot_without_marking_banne
         assert_eq!(current.name(), before.name());
         assert_eq!(current.email(), before.email());
         assert_eq!(current.outbound_proxy(), before.outbound_proxy());
+        let expected_status = if enabled {
+            AccountStatus::Error
+        } else {
+            AccountStatus::Disabled
+        };
         assert_eq!(
             current.status_projection(SystemTime::now(), None).status,
-            AccountStatus::Error
+            expected_status
         );
     }
 }

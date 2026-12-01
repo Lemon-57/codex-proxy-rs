@@ -1581,3 +1581,34 @@ pub struct AccountStateChange {
     /// 刷新成功或其他无失败事实的 Ready 写入必须清空
     pub message: Option<String>,
 }
+
+/// 凭据状态等级偏序（零例外、永不降级）：
+/// - 0：`unknown` / `ready`（含 `ready + access_token_expired`）
+/// - 1：`expired`（`last_error_reason` 为 null 或 `access_token_expired`，两小时恢复窗耗尽止损 / 无 RT 账号 AT 过期终态）
+/// - 2：`invalid`，或 `expired` 且 `last_error_reason` ∈ {`credential_expired`, `credential_invalid`, `account_unverified`}
+/// - 3：`banned`，或 `last_error_reason = account_banned`（最高权威封禁终态）
+///
+/// 在相同 `credential_revision` 与一致的出口代理绑定前提下单调不降。
+#[must_use]
+pub fn state_rank(state: CredentialState, reason: Option<AccountErrorReason>) -> u8 {
+    if state == CredentialState::Banned || reason == Some(AccountErrorReason::AccountBanned) {
+        return 3;
+    }
+    if state == CredentialState::Invalid
+        || (state == CredentialState::Expired
+            && matches!(
+                reason,
+                Some(
+                    AccountErrorReason::CredentialExpired
+                        | AccountErrorReason::CredentialInvalid
+                        | AccountErrorReason::AccountUnverified
+                )
+            ))
+    {
+        return 2;
+    }
+    if state == CredentialState::Expired {
+        return 1;
+    }
+    0
+}

@@ -6,16 +6,19 @@ use std::time::SystemTime;
 use gateway_core::error::ErrorSource;
 
 use gateway_core::account::{
-    AccountErrorReason, AccountStateChange, CredentialCasOutcome, CredentialCasUpdate,
-    CredentialRevision, CredentialState, LoadedCredential, ProviderAccount, ProviderAccountId,
-    ProviderAccountStore, ProviderAccountUpdate, ProviderRefreshQuery,
+    AccountErrorReason, AccountStateChange, AutomaticRefreshCommit, AutomaticRefreshOutcome,
+    CredentialCasOutcome, CredentialCasUpdate, CredentialRevision, CredentialState,
+    DeferAccountRefresh, LoadedCredential, OAuthAccessTokenRejected, OAuthAccessTokenRejectedOutcome,
+    ProviderAccount, ProviderAccountId, ProviderAccountStore, ProviderAccountUpdate,
+    ProviderRefreshQuery, UpstreamConnection,
 };
 use gateway_core::routing::ProviderKind;
 use secrecy::ExposeSecret;
 use thiserror::Error;
 
 use super::codec::{CodexCredentialCodec, CodexCredentialDataError, CodexRuntimeCredential};
-use super::types::{CodexCredentialData, CodexOAuthSecret};
+use super::token_client::TokenPair;
+use super::types::{CodexCredentialData, CodexOAuthSecret, parse_access_token_expiration};
 
 const PROVIDER_NAME: &str = "openai";
 
@@ -264,6 +267,134 @@ impl CodexCredentialRepository {
         cas_revision(self.store.compare_and_swap_credential(update).await?)
     }
 
+    /// OAuth 401 被拒统一入口：委托 Store 在单事务行锁内固定首次 401 截止点并判窗
+    pub async fn record_oauth_access_token_rejected(
+        &self,
+        account: &ProviderAccount,
+        observed_at: SystemTime,
+        message: Option<String>,
+    ) -> Result<OAuthAccessTokenRejectedOutcome, CredentialRepositoryError> {
+        let outcome = self
+            .store
+            .record_oauth_access_token_rejected(OAuthAccessTokenRejected {
+                account_id: account.id().clone(),
+                expected_revision: account.revision(),
+                expected_connection: UpstreamConnection::for_account(account),
+                observed_at,
+                message,
+            })
+            .await?;
+        Ok(outcome)
+    }
+
+    /// 瞬态退避专用原子更新：只推进 next_refresh_at，不递增 revision
+    pub async fn defer_account_refresh(
+        &self,
+        account: &ProviderAccount,
+        next_refresh_at: SystemTime,
+        error_reason: Option<AccountErrorReason>,
+        message: Option<String>,
+    ) -> Result<bool, CredentialRepositoryError> {
+        let deferred = self
+            .store
+            .defer_account_refresh(DeferAccountRefresh {
+                account_id: account.id().clone(),
+                expected_revision: account.revision(),
+                expected_connection: UpstreamConnection::for_account(account),
+                next_refresh_at,
+                error_reason,
+                message,
+            })
+            .await?;
+        Ok(deferred)
+    }
+
+    /// 自动 RT 200 响应提交：Provider 预先编码凭据，Store 在行锁内做状态等级决策与原子提交
+    pub async fn commit_automatic_oauth_refresh(
+        &self,
+        account: &ProviderAccount,
+        tokens: TokenPair,
+        native_refresh_plan: Option<String>,
+        backoff_attempt: u32,
+    ) -> Result<AutomaticRefreshOutcome, CredentialRepositoryError> {
+        let loaded = self
+            .store
+            .load_credential(account.id(), account.revision())
+            .await?;
+        let mut data = CodexCredentialCodec::decode_complete(&loaded.credential)?;
+        let oauth = data
+            .oauth_mut()
+            .ok_or(CredentialRepositoryError::InvalidCredentialData(None))?;
+        let current_at = oauth.access_token.clone();
+        let current_rt = oauth.refresh_token.clone();
+        let has_new_at = tokens
+            .access_token
+            .as_deref()
+            .is_some_and(|value| value != current_at);
+        let has_new_rt = tokens
+            .refresh_token
+            .as_deref()
+            .is_some_and(|value| current_rt.as_deref() != Some(value));
+        let new_at_expires_at = tokens
+            .access_token
+            .as_deref()
+            .and_then(parse_access_token_expiration)
+            .map(SystemTime::from);
+        let ready_data = {
+            let mut ready = data.clone();
+            if let Some(oauth) = ready.oauth_mut() {
+                oauth.access_token = tokens
+                    .access_token
+                    .clone()
+                    .unwrap_or_else(|| current_at.clone());
+                if tokens.refresh_token.is_some() {
+                    oauth.refresh_token = tokens.refresh_token.clone();
+                }
+                if tokens.id_token.is_some() {
+                    oauth.id_token = tokens.id_token.clone();
+                }
+            }
+            ready
+        };
+        let rt_only_data = if has_new_rt {
+            let mut rt_only = data.clone();
+            if let Some(oauth) = rt_only.oauth_mut() {
+                oauth.access_token = current_at.clone();
+                oauth.refresh_token = tokens.refresh_token.clone();
+                if tokens.id_token.is_some() {
+                    oauth.id_token = tokens.id_token.clone();
+                }
+            }
+            Some(rt_only)
+        } else {
+            None
+        };
+        let ready_credential = CodexCredentialCodec::encode_complete(ready_data)?;
+        let rt_only_credential = match rt_only_data {
+            Some(rt_only) => Some(CodexCredentialCodec::encode_complete(rt_only)?),
+            None => None,
+        };
+        let target_ready_state = oauth_account_state(account, CredentialState::Ready);
+        let outcome = self
+            .store
+            .commit_automatic_oauth_refresh(AutomaticRefreshCommit {
+                account_id: account.id().clone(),
+                expected_revision: account.revision(),
+                expected_connection: UpstreamConnection::for_account(account),
+                observed_at: SystemTime::now(),
+                target_ready_state,
+                ready_credential,
+                rt_only_credential,
+                has_new_at,
+                new_at_expires_at,
+                has_new_rt,
+                native_refresh_plan,
+                backoff_attempt,
+            })
+            .await?;
+        Ok(outcome)
+    }
+
     pub async fn apply_state(
         &self,
         account: &ProviderAccount,
@@ -280,6 +411,21 @@ impl CodexCredentialRepository {
         .await
     }
 
+    pub(super) async fn apply_terminal_refresh_state(
+        &self,
+        account: &ProviderAccount,
+        state: CredentialState,
+        observed_at: SystemTime,
+        message: Option<&str>,
+    ) -> Result<(), CredentialRepositoryError> {
+        let message = message
+            .filter(|message| !message.trim().is_empty())
+            .or_else(|| account.last_error_message())
+            .map(str::to_owned);
+        self.apply_state_with_reason(account, state, observed_at, state.error_reason(), message)
+            .await
+    }
+
     /// 写入凭据事实及其稳定错误原因；额度事实不经过此入口
     pub async fn apply_state_with_reason(
         &self,
@@ -292,19 +438,22 @@ impl CodexCredentialRepository {
         let credential_state = oauth_account_state(account, credential_state);
         let message = message.filter(|value| !value.trim().is_empty());
         let error_reason = if credential_state == CredentialState::Ready {
-            message.as_ref().and(error_reason)
+            error_reason
         } else {
             error_reason.or_else(|| credential_state.error_reason())
         };
         self.store
-            .apply_state_change(AccountStateChange {
-                account_id: account.id().clone(),
-                expected_revision: account.revision(),
-                credential_state,
-                observed_at,
-                error_reason,
-                message,
-            })
+            .apply_state_change_for_connection(
+                AccountStateChange {
+                    account_id: account.id().clone(),
+                    expected_revision: account.revision(),
+                    credential_state,
+                    observed_at,
+                    error_reason,
+                    message,
+                },
+                gateway_core::account::UpstreamConnection::for_account(account),
+            )
             .await?;
         Ok(())
     }
@@ -357,7 +506,10 @@ impl From<CodexCredentialDataError> for CredentialRepositoryError {
 
 /// OAuth 未取得用户身份时保留未验证状态；通用账号层不解释认证类型
 fn oauth_account_state(account: &ProviderAccount, observed: CredentialState) -> CredentialState {
-    if account.authentication_kind() == super::CODEX_AUTHENTICATION_KIND_OAUTH
+    // 仅 Ready 在缺少 upstream_user_id 时才降为 Unknown；Expired/Banned/Invalid
+    // 等终态即使缺少身份也必须原样持久化
+    if observed == CredentialState::Ready
+        && account.authentication_kind() == super::CODEX_AUTHENTICATION_KIND_OAUTH
         && account.upstream_user_id().is_none()
     {
         CredentialState::Unknown

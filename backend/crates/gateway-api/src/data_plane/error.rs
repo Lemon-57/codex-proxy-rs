@@ -148,6 +148,11 @@ pub fn engine_error_response(error: &EngineError) -> Response {
             if suppress_retry_after && is_retry_after_header(header.name()) {
                 continue;
             }
+            if crate::data_plane::headers::is_internal_gateway_control_response_header(
+                header.name(),
+            ) {
+                continue;
+            }
             let Ok(name) = HeaderName::from_bytes(header.name().as_bytes()) else {
                 continue;
             };
@@ -163,6 +168,7 @@ pub fn engine_error_response(error: &EngineError) -> Response {
         {
             response.headers_mut().insert("x-request-id", value);
         }
+        apply_authoritative_refusal_control_headers(response.headers_mut(), error);
         return response;
     }
     let mut response = gateway_error_response(&gateway_error_from_engine(error));
@@ -176,5 +182,27 @@ pub fn engine_error_response(error: &EngineError) -> Response {
     {
         response.headers_mut().insert("x-request-id", value);
     }
+    if let EngineError::Provider(provider_error) = error {
+        apply_authoritative_refusal_control_headers(response.headers_mut(), provider_error);
+    }
     response
+}
+
+fn apply_authoritative_refusal_control_headers(
+    headers: &mut axum::http::HeaderMap,
+    error: &gateway_core::error::ProviderError,
+) {
+    let Some(origin) = error.refusal_origin() else {
+        return;
+    };
+    headers.insert("x-should-retry", HeaderValue::from_static("false"));
+    if let Ok(value) = HeaderValue::from_str(origin) {
+        headers.insert("x-cpr-refusal-origin", value);
+    }
+    if let Some(delay) = error.retry_after() {
+        let secs = delay.as_secs().max(1);
+        if let Ok(value) = HeaderValue::from_str(&secs.to_string()) {
+            headers.insert("retry-after", value);
+        }
+    }
 }

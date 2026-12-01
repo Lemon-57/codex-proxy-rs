@@ -56,11 +56,15 @@ pub(crate) fn request_headers(
 pub(super) fn managed_header(name: &str) -> bool {
     let name = name.to_ascii_lowercase();
     is_transport_managed_request_header(&name)
+        || name.starts_with("x-cpr-")
+        || name.starts_with("x-newapi-")
+        || name.starts_with("x-stainless-")
         || matches!(
             name.as_str(),
             "authorization" | "cookie" | "cookie2" | "content-type" | "accept"
             | "user-agent" | "x-api-key" | "x-goog-api-key" | "x-goog-user-project"
             | "x-goog-api-client" | "x-goog-ext-525006001-bin"
+            | "x-should-retry" | "x-fingerprint" | "x-client-trace-id"
             // 跨协议入口的账号身份不能成为 AGY 账号或客户端身份
             | "chatgpt-account-id" | "chatgpt-project-id" | "openai-organization"
             | "openai-project" | "x-openai-actor-authorization" | "x-codex-installation-id"

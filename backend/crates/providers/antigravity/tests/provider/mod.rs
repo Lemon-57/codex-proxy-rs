@@ -4,5 +4,6 @@ mod affinity;
 mod execution;
 mod headers;
 mod middleware;
+mod refusal_guard;
 mod round_robin;
 mod selection;

@@ -794,16 +794,14 @@ mod errors {
     }
 
     #[tokio::test]
-    async fn manual_refresh_preserves_banned_evidence_without_promoting_401_to_terminal() {
-        for (status, kind, message) in [
-            (400, Kind::Invalid, "上游账号已停用"),
-            (401, Kind::BadGateway, "令牌刷新被拒绝，请检查账号授权"),
-        ] {
+    async fn manual_refresh_persists_explicit_deactivation_without_retrying() {
+        for status in [400, 401] {
             let server = MockServer::start().await;
             Mock::given(method("POST"))
                 .and(path("/oauth/token"))
                 .respond_with(ResponseTemplate::new(status).set_body_json(json!({
                     "error": {
+                        "code": "account_deactivated",
                         "message": "account has been deactivated: raw-secret-marker"
                     }
                 })))
@@ -819,32 +817,39 @@ mod errors {
                 })
                 .await
                 .unwrap_err();
-            assert_eq!(error.kind(), kind);
-            assert_eq!(error.public_message(), Some(message));
+            assert_eq!(error.kind(), Kind::Invalid);
+            assert_eq!(error.public_message(), Some("上游账号已停用"));
             assert!(!format!("{error:?} {error}").contains("raw-secret-marker"));
-            assert_eq!(store.account("acct_refresh_error").unwrap(), before);
+            let current = store.account("acct_refresh_error").unwrap();
+            assert_eq!(current.credential_state(), CredentialState::Banned);
+            assert_eq!(
+                current.last_error_reason(),
+                CredentialState::Banned.error_reason()
+            );
+            assert_eq!(current.revision(), before.revision());
+            assert_eq!(current.enabled(), before.enabled());
         }
     }
 
     #[tokio::test]
-    async fn manual_refresh_reports_known_upstream_failures_without_changing_account_state() {
+    async fn manual_refresh_reports_and_persists_only_confirmed_terminal_failures() {
         for (status, code, expected_kind, expected_message) in [
             (
                 401,
                 "refresh_token_reused",
-                Kind::BadGateway,
+                Kind::Invalid,
                 "刷新令牌已被使用，请重新授权",
             ),
             (
                 401,
                 "refresh_token_expired",
-                Kind::BadGateway,
+                Kind::Invalid,
                 "刷新令牌已过期，请重新授权",
             ),
             (
                 401,
                 "refresh_token_invalidated",
-                Kind::BadGateway,
+                Kind::Invalid,
                 "刷新令牌已被撤销，请重新授权",
             ),
             (
@@ -902,7 +907,16 @@ mod errors {
                 .respond_with(ResponseTemplate::new(status).set_body_json(json!({
                     "error": {"code": code, "message": "raw-secret-marker"}
                 })))
-                .expect(1)
+                .expect(
+                    if status == 401
+                        && expected_kind == Kind::Invalid
+                        && code != "refresh_token_reused"
+                    {
+                    2
+                } else {
+                    1
+                    },
+                )
                 .mount(&server)
                 .await;
             let (bundle, store, _config) = refresh_fixture(&server, false, true).await;
@@ -917,7 +931,18 @@ mod errors {
             assert_eq!(error.kind(), expected_kind, "HTTP {status} {code}");
             assert_eq!(error.public_message(), Some(expected_message));
             assert!(!format!("{error:?} {error}").contains("raw-secret-marker"));
-            assert_eq!(store.account("acct_refresh_error").unwrap(), before);
+            let current = store.account("acct_refresh_error").unwrap();
+            if expected_kind == Kind::Invalid {
+                assert_eq!(current.credential_state(), CredentialState::Expired);
+                assert_eq!(
+                    current.last_error_reason(),
+                    CredentialState::Expired.error_reason()
+                );
+                assert_eq!(current.revision(), before.revision());
+                assert_eq!(current.enabled(), before.enabled());
+            } else {
+                assert_eq!(current, before);
+            }
         }
     }
 
@@ -1064,6 +1089,7 @@ mod errors {
             ("import_cross_wrong_subject", false, true),
             ("subject", false, true),
             ("rejected", false, true),
+            ("rejected_401", false, true),
             ("stale", false, false),
         ] {
             let server = MockServer::start().await;
@@ -1146,12 +1172,16 @@ mod errors {
             prepared.account = prepared.account.with_outbound_proxy(Some(proxy));
             store.create_account(prepared).await.unwrap();
             let before = store.account("acct_fixed_rt").unwrap();
-            let response = if scenario == "rejected" {
-                ResponseTemplate::new(400).set_body_json(json!({"error":"invalid_grant"}))
-            } else {
-                ResponseTemplate::new(200).set_body_json(
+            let response = match scenario {
+                "rejected" => {
+                    ResponseTemplate::new(400).set_body_json(json!({"error":"invalid_grant"}))
+                }
+                "rejected_401" => ResponseTemplate::new(401).set_body_json(json!({
+                    "error": {"code": "refresh_token_invalidated"}
+                })),
+                _ => ResponseTemplate::new(200).set_body_json(
                     json!({"access_token":access,"id_token":next,"refresh_token":"rotated-rt"}),
-                )
+                ),
             };
             Mock::given(method("POST"))
                 .and(path("/oauth/token"))
@@ -1207,6 +1237,10 @@ mod errors {
                         .and_then(|identity| identity.upstream_account_id()),
                     workspace_changed.then_some("other-workspace"),
                 );
+            } else if scenario == "rejected_401" {
+                let error = result.expect_err("supplied RT was rejected");
+                assert_eq!(error.kind(), Kind::BadGateway);
+                assert_eq!(error.public_message(), Some("刷新令牌已被撤销，请重新授权"));
             } else {
                 assert!(result.is_err(), "scenario: {scenario}");
             }

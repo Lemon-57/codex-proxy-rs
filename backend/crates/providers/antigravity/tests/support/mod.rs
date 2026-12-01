@@ -128,6 +128,25 @@ impl Fixture {
     }
 
     fn with_accounts(origin: &str, names: &[&str]) -> Self {
+        Self::with_accounts_and_guard(
+            origin,
+            names,
+            Arc::new(gateway_core::provider_ports::NoopProviderRefusalGuardPort),
+        )
+    }
+
+    pub(crate) fn with_refusal_guard(
+        origin: &str,
+        refusal_guard: Arc<dyn gateway_core::provider_ports::ProviderRefusalGuardPort>,
+    ) -> Self {
+        Self::with_accounts_and_guard(origin, &["fixture"], refusal_guard)
+    }
+
+    fn with_accounts_and_guard(
+        origin: &str,
+        names: &[&str],
+        refusal_guard: Arc<dyn gateway_core::provider_ports::ProviderRefusalGuardPort>,
+    ) -> Self {
         let kind = ProviderKind::new("antigravity").unwrap();
         let oauth = Arc::new(GoogleOAuth::for_provider().unwrap());
         let accounts = names
@@ -214,7 +233,8 @@ impl Fixture {
             store.clone(),
             store.clone(),
             store.clone(),
-        );
+        )
+        .with_refusal_guard(refusal_guard);
         let release = Arc::new(ReleaseService::new(crate::support::profile::cache()).unwrap());
         let credentials = Arc::new(CredentialService::new(
             kind.clone(),

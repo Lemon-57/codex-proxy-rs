@@ -1670,6 +1670,7 @@ impl RuntimeSnapshot {
         let mut invalid_variant = false;
         let mut group_model_denied = false;
         let mut search_unavailable = false;
+        let mut max_output_tokens_exceeded: Option<(u64, u64)> = None;
         for provider in &providers {
             if !self.providers.contains(provider) {
                 continue;
@@ -1840,24 +1841,37 @@ impl RuntimeSnapshot {
                 if let (Some(requested), Some(model)) =
                     (requirements.requested_output_tokens(), capabilities)
                 {
+                    let mut exceeded_max_limit: Option<u64> = None;
                     let mut excluded = model
                         .account_metadata
                         .iter()
                         .filter_map(|(id, metadata)| {
-                            (metadata
-                                .max_output_tokens
-                                .is_some_and(|limit| requested > limit)
+                            if let Some(limit) = metadata.max_output_tokens
+                                && requested > limit
                                 && !contributions
                                     .iter()
                                     .any(|adapter| adapter.accounts.contains(id))
-                                && candidate_scope.allows(id))
-                            .then_some(id)
+                                && candidate_scope.allows(id)
+                            {
+                                exceeded_max_limit = Some(
+                                    exceeded_max_limit.map_or(limit, |prev| prev.max(limit)),
+                                );
+                                Some(id)
+                            } else {
+                                None
+                            }
                         })
                         .peekable();
                     if excluded.peek().is_some() {
                         let mut narrowed = candidate_scope.as_ref().clone();
                         narrowed.exclude_accounts(excluded.cloned());
                         if !narrowed.allows_provider_model(provider, upstream_model.as_str()) {
+                            if let Some(max_limit) = exceeded_max_limit {
+                                max_output_tokens_exceeded = Some(match max_output_tokens_exceeded {
+                                    Some((req, prev)) => (req, prev.max(max_limit)),
+                                    None => (requested, max_limit),
+                                });
+                            }
                             continue;
                         }
                         candidate_scope = Arc::new(narrowed);
@@ -1939,6 +1953,13 @@ impl RuntimeSnapshot {
             }
             if invalid_variant {
                 return Err(RoutingError::InvalidReasoningVariant);
+            }
+            if let Some((requested, max_allowed)) = max_output_tokens_exceeded {
+                return Err(RoutingError::MaxOutputTokensExceeded {
+                    model: public_model.as_str().to_owned(),
+                    requested,
+                    max_allowed,
+                });
             }
             // 模型存在性必须包含被请求路由限制排除的 Provider；目录未知时不能断言模型不存在
             let mut scoped_providers = providers.intersection(&self.providers).peekable();

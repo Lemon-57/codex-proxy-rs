@@ -123,6 +123,16 @@ pub enum RoutingError {
         /// 客户端提交的模型名称
         model: String,
     },
+    /// 显式请求的 maxOutputTokens 超出全部候选账号声明的模型输出上限
+    #[error("requested maxOutputTokens ({requested}) exceeds model `{model}` maximum limit ({max_allowed})")]
+    MaxOutputTokensExceeded {
+        /// 请求的模型名称
+        model: String,
+        /// 请求的 maxOutputTokens
+        requested: u64,
+        /// 候选账号支持的最高 maxOutputTokens
+        max_allowed: u64,
+    },
     /// 固定 Provider 的原生端点当前不可执行
     #[error("provider endpoint `{provider}` is unavailable")]
     NoCapableProviderEndpoint {

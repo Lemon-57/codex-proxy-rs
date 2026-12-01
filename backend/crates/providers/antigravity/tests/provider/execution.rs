@@ -1190,3 +1190,189 @@ async fn chat_search_uses_catalog_target_and_delivers_grounded_terminal() {
     drop(stream);
     released(&fixture).await;
 }
+
+#[tokio::test]
+async fn bare_generic_429_prohibits_retry_skips_cooldown_and_preserves_account_health() {
+    use gateway_core::engine::provider::ProviderStream;
+    const BARE_BODY: &str =
+        r#"{"error":{"code":429,"message":"Resource has been exhausted (e.g. check quota).","status":"RESOURCE_EXHAUSTED"}}"#;
+    let upstream = MockServer::start().await;
+    Mock::given(path("/v1internal:generateContent"))
+        .respond_with(ResponseTemplate::new(429).set_body_raw(BARE_BODY, "application/json"))
+        .expect(1)
+        .mount(&upstream)
+        .await;
+    let fixture = Fixture::new(&upstream.uri());
+    let stream: ProviderStream = fixture
+        .provider
+        .clone()
+        .execute(
+            request(false),
+            context(frozen_profile(), CancellationToken::new()),
+        )
+        .await
+        .unwrap();
+    let error = stream.try_collect::<Vec<_>>().await.unwrap_err();
+    assert_eq!(error.kind(), ProviderErrorKind::RateLimited);
+    assert_eq!(error.upstream_status(), Some(429));
+    assert!(error.retry_is_prohibited());
+    assert!(!error.replay_is_safe());
+    assert!(!error.allows_pre_delivery_retry());
+    // Must NOT write shared cooldown
+    assert!(fixture.store.cooldowns.lock().unwrap().is_empty());
+    // Must NOT penalize account failure rate
+    let account_id = gateway_core::account::ProviderAccountId::new("acct_fixture").unwrap();
+    let (failure_bps, _) = fixture
+        .feedback
+        .scheduling_signals(&ProviderKind::new("antigravity").unwrap(), &account_id);
+    assert_eq!(failure_bps, None);
+    released(&fixture).await;
+    // Subsequent normal request on the same account still succeeds immediately
+    upstream.reset().await;
+    Mock::given(path("/v1internal:generateContent"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "response": {
+                "responseId": "ok-1",
+                "candidates": [{"content": {"parts": [{"text": "OK"}]}, "finishReason": "STOP"}],
+                "usageMetadata": {"promptTokenCount": 5, "candidatesTokenCount": 1}
+            }
+        })))
+        .expect(1)
+        .mount(&upstream)
+        .await;
+    let ok_stream = fixture
+        .provider
+        .clone()
+        .execute(
+            request(false),
+            context(frozen_profile(), CancellationToken::new()),
+        )
+        .await
+        .unwrap();
+    let events = ok_stream.try_collect::<Vec<_>>().await.unwrap();
+    assert!(!events.is_empty());
+    upstream.verify().await;
+    released(&fixture).await;
+}
+
+#[tokio::test]
+async fn placeholder_only_stream_eof_emits_no_client_wire_skips_cooldown_and_preserves_account_health() {
+    use gateway_core::error::ProviderDiagnostic;
+    use gateway_core::operation::{GenerateRequest, Operation, ProtocolPayload};
+    use gateway_core::engine::provider::ProviderRequest;
+
+    let upstream = MockServer::start().await;
+    let placeholder = json!({
+        "response": {
+            "responseId": "r-placeholder-eof",
+            "modelVersion": "fixture-model",
+            "usageMetadata": {
+                "promptTokenCount": 49982,
+                "totalTokenCount": 49982
+            }
+        }
+    });
+    Mock::given(path("/v1internal:streamGenerateContent"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_raw(format!("data: {placeholder}\n\n"), "text/event-stream"),
+        )
+        .expect(2)
+        .mount(&upstream)
+        .await;
+    let fixture = Fixture::new(&upstream.uri());
+
+    // 1. Native GenAI streaming request
+    let mut genai_stream = fixture
+        .provider
+        .clone()
+        .execute(
+            request(true),
+            context(frozen_profile(), CancellationToken::new()),
+        )
+        .await
+        .unwrap();
+    let mut genai_client_events = 0usize;
+    let mut genai_err = None;
+    while let Some(item) = genai_stream.next().await {
+        match item {
+            Ok(event) => {
+                if event.has_client_event() {
+                    genai_client_events += 1;
+                }
+            }
+            Err(err) => {
+                genai_err = Some(err);
+                break;
+            }
+        }
+    }
+    drop(genai_stream);
+    assert_eq!(genai_client_events, 0);
+    let genai_err = genai_err.expect("placeholder-only GenAI stream must fail before committing");
+    assert_eq!(genai_err.kind(), ProviderErrorKind::Protocol);
+    assert!(genai_err.retry_is_prohibited());
+    assert!(!genai_err.replay_is_safe());
+    assert_eq!(
+        genai_err.diagnostic().and_then(ProviderDiagnostic::code),
+        Some("placeholder_only_eof")
+    );
+    released(&fixture).await;
+
+    // 2. Translated Chat Completions streaming request (must NOT emit early assistant role chunk)
+    let chat_body = json!({
+        "model": "fixture-model",
+        "stream": true,
+        "messages": [{"role": "user", "content": "hi"}]
+    });
+    let chat_op = Operation::Generate(
+        GenerateRequest::from_protocol_payload(
+            ProtocolPayload::json_object(
+                "chat_completions",
+                chat_body.as_object().unwrap().clone(),
+            )
+            .unwrap(),
+        ),
+    );
+    let chat_req = ProviderRequest::new(chat_op, request(true).candidate().clone());
+    let mut chat_stream = fixture
+        .provider
+        .clone()
+        .execute(
+            chat_req,
+            context(frozen_profile(), CancellationToken::new()),
+        )
+        .await
+        .unwrap();
+    let mut chat_client_events = 0usize;
+    let mut chat_err = None;
+    while let Some(item) = chat_stream.next().await {
+        match item {
+            Ok(event) => {
+                if event.has_client_event() {
+                    chat_client_events += 1;
+                }
+            }
+            Err(err) => {
+                chat_err = Some(err);
+                break;
+            }
+        }
+    }
+    drop(chat_stream);
+    assert_eq!(chat_client_events, 0);
+    let chat_err = chat_err.expect("placeholder-only Chat stream must fail before emitting assistant chunk");
+    assert_eq!(chat_err.kind(), ProviderErrorKind::Protocol);
+    assert!(chat_err.retry_is_prohibited());
+    assert!(fixture.store.cooldowns.lock().unwrap().is_empty());
+    let account_id = gateway_core::account::ProviderAccountId::new("acct_fixture").unwrap();
+    let (failure_bps, _) = fixture
+        .feedback
+        .scheduling_signals(&ProviderKind::new("antigravity").unwrap(), &account_id);
+    assert_eq!(
+        failure_bps, None,
+        "placeholder_only_eof must not penalize account failure rate"
+    );
+    upstream.verify().await;
+    released(&fixture).await;
+}

@@ -1355,9 +1355,9 @@ fn credential_expired_failure_marks_unified_account_expired() {
             .account("acct_primary")
             .expect("account")
             .credential_state(),
-        CredentialState::Expired
+        CredentialState::Ready
     );
-    let account = store.account("acct_primary").expect("expired account");
+    let account = store.account("acct_primary").expect("retained account");
     assert_eq!(
         account.last_error_reason(),
         Some(AccountErrorReason::AccessTokenExpired)
@@ -1572,7 +1572,31 @@ fn rate_limited_failure_does_not_overwrite_stale_authentication_state() {
 
 #[test]
 fn successful_upstream_response_recovers_non_quota_terminal_states() {
-    for stale in [
+    // Rank 0（Unknown / Ready+AccessTokenExpired）经 record_success 恢复为干净 Ready
+    for recoverable in [
+        CredentialState::Unknown,
+        CredentialState::Ready,
+    ] {
+        let store = Arc::new(MemoryAccountStore::default());
+        create_account(&store, "acct_primary", "at-primary");
+        let account = store.account("acct_primary").expect("account");
+        persist_credential_state(&store, &account, recoverable);
+        let current = store.account("acct_primary").expect("rank0 account");
+        let selector = selector(&store, Arc::new(TestLeaseCoordinator::default()));
+
+        block_on(selector.record_success(&current));
+
+        let recovered = store.account("acct_primary").expect("recovered account");
+        assert_eq!(
+            recovered.credential_state(),
+            CredentialState::Ready,
+            "rank0 state {recoverable:?}"
+        );
+        assert_eq!(recovered.last_error_reason(), None);
+        assert_eq!(recovered.last_error_message(), None);
+    }
+    // Rank >= 1（含同时间戳 AccessTokenExpired→CredentialExpired 升级）经 record_success 严格保持原终态
+    for terminal in [
         CredentialState::Expired,
         CredentialState::Invalid,
         CredentialState::Banned,
@@ -1580,8 +1604,8 @@ fn successful_upstream_response_recovers_non_quota_terminal_states() {
         let store = Arc::new(MemoryAccountStore::default());
         create_account(&store, "acct_primary", "at-primary");
         let account = store.account("acct_primary").expect("account");
-        persist_credential_state(&store, &account, stale);
-        let current = store.account("acct_primary").expect("stale account");
+        persist_credential_state(&store, &account, terminal);
+        let current = store.account("acct_primary").expect("terminal account");
         let selector = selector(&store, Arc::new(TestLeaseCoordinator::default()));
 
         block_on(selector.record_success(&current));
@@ -1589,10 +1613,40 @@ fn successful_upstream_response_recovers_non_quota_terminal_states() {
         assert_eq!(
             store
                 .account("acct_primary")
-                .expect("recovered account")
+                .expect("terminal account intact")
                 .credential_state(),
-            CredentialState::Ready,
-            "stale state {stale:?}",
+            terminal,
+            "terminal state {terminal:?} must never be recovered"
+        );
+    }
+}
+
+#[test]
+fn in_flight_success_from_ready_account_does_not_overwrite_newly_confirmed_terminal_state() {
+    for terminal in [
+        CredentialState::Expired,
+        CredentialState::Banned,
+        CredentialState::Invalid,
+    ] {
+        let store = Arc::new(MemoryAccountStore::default());
+        create_account(&store, "acct_primary", "at-primary");
+        // 推理发起时的账号快照为 Ready
+        let started_account = store.account("acct_primary").expect("ready account");
+        assert_eq!(started_account.credential_state(), CredentialState::Ready);
+        // 推理在途期间，RT 刷新确认终态（不增 credential_revision）
+        persist_credential_state(&store, &started_account, terminal);
+        let selector = selector(&store, Arc::new(TestLeaseCoordinator::default()));
+
+        // 旧 AT 的推理成功响应迟到
+        block_on(selector.record_success(&started_account));
+
+        assert_eq!(
+            store
+                .account("acct_primary")
+                .expect("terminal account must remain intact")
+                .credential_state(),
+            terminal,
+            "terminal state {terminal:?} must not be overwritten by in-flight success",
         );
     }
 }

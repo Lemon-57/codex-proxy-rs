@@ -173,7 +173,7 @@ pub async fn initialize(
     ));
     let core = Arc::new(
         CodexProvider::new(
-            selector,
+            Arc::clone(&selector),
             Arc::clone(&catalog),
             Arc::clone(&quota),
             account_feedback,
@@ -215,6 +215,10 @@ pub async fn initialize(
         Arc::clone(&runtime_policy),
         ports.diagnostics(),
     ));
+    // 仅当 openai.auth.refresh_enabled == true 时注入刷新服务，使 401 自动恢复刷新与定时预刷新一致开启
+    if config.oauth_refresh_enabled() {
+        selector.set_refresh_service(&refresh);
+    }
     let pending = Arc::new(OpenAiOAuthPendingStore::new(
         ports.oauth_pending(),
         provider_kind.clone(),

@@ -376,42 +376,14 @@ impl ProviderAccountRepository for PgProviderAccountRepository {
         &self,
         update: ProviderAccountStateUpdate,
     ) -> StoreResult<bool> {
-        update.validate()?;
-        let result = sqlx::query(
-            "with previous as (
-                 select id, credential_state, last_error_reason from provider_accounts
-                 where id = $1 and credential_revision = $2
-                   and (credential_observed_at is null or credential_observed_at <= $4)
-                 for update
-             )
-             update provider_accounts a
-             set credential_state = $3,
-                 credential_observed_at = $4,
-                 last_error_reason = $5,
-                 last_error_message = $6,
-                 updated_at = greatest(now(), a.updated_at, $4)
-             from previous p where a.id = p.id
-             returning p.credential_state is distinct from $3
-                    or p.last_error_reason is distinct from $5 as state_changed",
-        )
-        .bind(update.account_id)
-        .bind(to_i64(update.expected_revision.get())?)
-        .bind(update.credential_state.as_str())
-        .bind(update.credential_observed_at)
-        .bind(update.error_reason.map(AccountErrorReason::as_str))
-        .bind(update.message.as_deref())
-        .fetch_optional(&self.pool)
-        .await
-        .map_err(|source| postgres_unavailable("apply provider account state", source))?;
-        if let Some(row) = &result
-            && row
-                .try_get::<bool, _>("state_changed")
-                .map_err(|source| postgres_unavailable("decode account state change", source))?
-            && let Some(notifications) = &self.state_notifications
-        {
-            notifications.notify();
-        }
-        Ok(result.is_some())
+        self.apply_provider_account_state_on(&self.pool, update)
+            .await
+            .map(|(updated, changed)| {
+                if changed && let Some(notifications) = &self.state_notifications {
+                    notifications.notify();
+                }
+                updated
+            })
     }
 
     async fn set_provider_account_enabled(&self, id: &str, enabled: bool) -> StoreResult<bool> {
@@ -1465,4 +1437,82 @@ where
     .await
     .map_err(|source| postgres_unavailable("compare and swap provider quota", source))?;
     Ok(result.rows_affected() == 1)
+}
+
+impl PgProviderAccountRepository {
+    pub(super) async fn apply_provider_account_state_on<'e, E>(
+        &self,
+        executor: E,
+        update: ProviderAccountStateUpdate,
+    ) -> StoreResult<(bool, bool)>
+    where
+        E: sqlx::Executor<'e, Database = sqlx::Postgres>,
+    {
+        update.validate()?;
+        let result = sqlx::query(
+            "with previous as (
+                 select id, credential_state, last_error_reason, credential_observed_at
+                 from provider_accounts
+                 where id = $1 and credential_revision = $2
+                 for update
+             ),
+             ranked as (
+                 select id,
+                   case
+                     when credential_state = 'banned' or last_error_reason = 'account_banned' then 3
+                     when credential_state = 'invalid'
+                       or (credential_state = 'expired' and last_error_reason in ('credential_expired','credential_invalid','account_unverified')) then 2
+                     when credential_state = 'expired' then 1
+                     else 0
+                   end as prev_rank
+                 from previous
+             ),
+             new_ranked as (
+                 select case
+                     when $3 = 'banned' or $5 = 'account_banned' then 3
+                     when $3 = 'invalid'
+                       or ($3 = 'expired' and $5 in ('credential_expired','credential_invalid','account_unverified')) then 2
+                     when $3 = 'expired' then 1
+                     else 0
+                   end as new_rank
+             )
+             update provider_accounts a
+             set credential_state = $3,
+                 credential_observed_at = greatest(coalesce(a.credential_observed_at, $4), $4),
+                 last_error_reason = $5,
+                 last_error_message = $6,
+                 updated_at = greatest(now(), a.updated_at, $4)
+             from previous p, ranked r, new_ranked n
+             where a.id = p.id and r.id = p.id
+               and (
+                 n.new_rank > r.prev_rank
+                 or (n.new_rank = r.prev_rank
+                     and (p.credential_observed_at is null or p.credential_observed_at <= $4))
+               )
+             returning p.credential_state is distinct from $3
+                    or p.last_error_reason is distinct from $5 as state_changed",
+        )
+        .bind(update.account_id)
+        .bind(to_i64(update.expected_revision.get())?)
+        .bind(update.credential_state.as_str())
+        .bind(update.credential_observed_at)
+        .bind(update.error_reason.map(AccountErrorReason::as_str))
+        .bind(update.message.as_deref())
+        .fetch_optional(executor)
+        .await
+        .map_err(|source| postgres_unavailable("apply provider account state", source))?;
+        let Some(row) = result else {
+            return Ok((false, false));
+        };
+        let changed = row
+            .try_get::<bool, _>("state_changed")
+            .map_err(|source| postgres_unavailable("decode account state change", source))?;
+        Ok((true, changed))
+    }
+
+    pub(super) fn notify_state_change(&self) {
+        if let Some(notifications) = &self.state_notifications {
+            notifications.notify();
+        }
+    }
 }

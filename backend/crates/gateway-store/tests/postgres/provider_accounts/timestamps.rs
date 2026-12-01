@@ -57,7 +57,7 @@ async fn committed_state_transitions_notify_without_replaying_identical_or_stale
     );
     assert!(changes.next().now_or_never().is_none());
     repository
-        .apply_state_change(change(3, CredentialState::Ready))
+        .apply_state_change(change(3, CredentialState::Banned))
         .await
         .unwrap();
     assert_eq!(changes.next().now_or_never(), Some(Some(())));
@@ -166,9 +166,9 @@ async fn cross_kind_observations_preserve_time_bounds_and_stale_observation_fenc
             .apply_state_change(AccountStateChange {
                 account_id: account_id.clone(),
                 expected_revision: revision,
-                credential_state: CredentialState::Invalid,
+                credential_state: CredentialState::Ready,
                 observed_at: SystemTime::from(anchor),
-                error_reason: Some(AccountErrorReason::CredentialInvalid),
+                error_reason: None,
                 message: None,
             })
             .await

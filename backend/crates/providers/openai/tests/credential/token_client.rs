@@ -544,7 +544,7 @@ async fn unauthorized_should_preserve_upstream_details_and_remain_retryable() {
         message, upstream, ..
     } = failure
     else {
-        panic!("production policy gives every 401 a bounded recovery window");
+        panic!("a generic 401 must remain retryable");
     };
     assert_eq!(message.as_deref(), Some("Invalid refresh token."));
     let upstream = upstream.expect("complete upstream failure");
@@ -555,41 +555,85 @@ async fn unauthorized_should_preserve_upstream_details_and_remain_retryable() {
 }
 
 #[tokio::test]
-async fn unauthorized_should_back_off_even_with_a_recognized_refresh_code() {
-    let failure = refresh_failure(
-        401,
-        r#"{"error":{"code":"refresh_token_expired","message":"Refresh token expired."}}"#,
-    )
-    .await;
+async fn unauthorized_with_an_explicit_refresh_code_should_classify_as_invalid_grant() {
+    for code in [
+        "refresh_token_expired",
+        "refresh_token_reused",
+        "refresh_token_invalidated",
+    ] {
+        let body = serde_json::json!({"error": {"code": code, "message": "Refresh rejected."}})
+            .to_string();
+        let failure = refresh_failure(401, &body).await;
+        let RefreshFailure::InvalidGrant { message, upstream } = failure else {
+            panic!("explicit refresh rejection {code} must classify as invalid grant");
+        };
+        assert_eq!(message.as_deref(), Some("Refresh rejected."));
+        let upstream = upstream.expect("complete upstream failure");
+        assert_eq!(upstream.status(), 401);
+        assert_eq!(upstream.code(), Some(code));
+        assert_eq!(upstream.body(), body);
+    }
+}
 
-    assert_transport_failure(
-        &failure,
-        401,
-        Some("Refresh token expired."),
-        r#"{"error":{"code":"refresh_token_expired","message":"Refresh token expired."}}"#,
-    );
+#[tokio::test]
+async fn unauthorized_without_structured_terminal_evidence_should_remain_retryable() {
+    for (body, message) in [
+        ("", None),
+        ("<html>refresh_token_invalidated</html>", None),
+        (
+            r#"{"error":{"code":"unknown","message":"refresh_token_invalidated"}}"#,
+            Some("refresh_token_invalidated"),
+        ),
+    ] {
+        let failure = refresh_failure(401, body).await;
+        assert_transport_failure(&failure, 401, message, body);
+    }
 }
 
 #[tokio::test]
 async fn deactivated_account_should_be_classified_as_banned() {
-    let failure = refresh_failure(
-        403,
-        r#"{"error":{"code":"access_denied","message":"account has been deactivated"}}"#,
-    )
-    .await;
-
-    let RefreshFailure::Banned { message, upstream } = failure else {
-        panic!("deactivated account must be banned");
-    };
-    assert_eq!(message.as_deref(), Some("account has been deactivated"));
-    assert_eq!(upstream.expect("complete upstream failure").status(), 403);
+    // 结构化 code 精确匹配 account_deactivated/deactivated_workspace/workspace_deactivated 才判 Banned
+    for status in [400, 401, 403] {
+        for code in [
+            "account_deactivated",
+            "deactivated_workspace",
+            "workspace_deactivated",
+        ] {
+            let body = format!(
+                r#"{{"error":{{"code":"{code}","message":"account has been deactivated"}}}}"#
+            );
+            let failure = refresh_failure(status, &body).await;
+            let RefreshFailure::Banned { message, upstream } = failure else {
+                panic!("structured deactivation code {code} must be banned for HTTP {status}");
+            };
+            assert_eq!(message.as_deref(), Some("account has been deactivated"));
+            assert_eq!(
+                upstream.expect("complete upstream failure").status(),
+                status
+            );
+        }
+    }
+    // 泛化 access_denied + 停用文案不再误判 Banned，必须保持 transport 失败
+    for status in [401, 403] {
+        let body = r#"{"error":{"code":"access_denied","message":"account has been deactivated"}}"#;
+        let failure = refresh_failure(status, body).await;
+        assert_transport_failure(
+            &failure,
+            status,
+            Some("account has been deactivated"),
+            body,
+        );
+    }
 }
 
 #[tokio::test]
 async fn generic_banned_text_should_not_impersonate_the_deactivation_contract() {
     let failure = refresh_failure(403, "account is banned").await;
-
     assert_transport_failure(&failure, 403, None, "account is banned");
+
+    let body = r#"{"error":{"message":"account is banned"}}"#;
+    let failure = refresh_failure(401, body).await;
+    assert_transport_failure(&failure, 401, Some("account is banned"), body);
 }
 
 #[tokio::test]
@@ -614,17 +658,11 @@ async fn token_revoked_text_without_invalid_grant_should_remain_temporary() {
 }
 
 #[tokio::test]
-async fn recognized_refresh_code_should_be_permanent_on_non_unauthorized_status() {
+async fn server_error_or_rate_limit_must_not_be_promoted_to_terminal_even_with_refresh_code() {
+    let body = r#"{"error":{"code":"refresh_token_expired","message":"Refresh token expired."}}"#;
     for status in [500, 502, 503, 429] {
-        let failure = refresh_failure(
-            status,
-            r#"{"error":{"code":"refresh_token_expired","message":"Refresh token expired."}}"#,
-        )
-        .await;
-        assert!(
-            matches!(failure, RefreshFailure::InvalidGrant { .. }),
-            "official refresh code must take precedence for status {status}"
-        );
+        let failure = refresh_failure(status, body).await;
+        assert_transport_failure(&failure, status, Some("Refresh token expired."), body);
     }
 }
 

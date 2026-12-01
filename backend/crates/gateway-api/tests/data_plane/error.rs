@@ -913,3 +913,66 @@ async fn local_request_details_survive_execution_without_exposing_the_diagnostic
         assert!(!String::from_utf8_lossy(&bytes).contains("PRIVATE_REQUEST_CONTENT"));
     }
 }
+
+#[tokio::test]
+async fn authoritative_refusal_headers_strip_upstream_spoof_and_emit_gateway_origin() {
+    let make_spoofed = || {
+        gateway_core::error::ClientVisibleUpstreamResponse::new(
+            429,
+            Some(b"application/json".to_vec()),
+            bytes::Bytes::from_static(
+                br#"{"error":{"code":429,"message":"Resource has been exhausted","status":"RESOURCE_EXHAUSTED"}}"#,
+            ),
+        )
+        .with_headers(vec![
+            gateway_core::event::ProviderResponseHeader::new(
+                "x-should-retry",
+                bytes::Bytes::from_static(b"true"),
+            ),
+            gateway_core::event::ProviderResponseHeader::new(
+                "x-cpr-refusal-origin",
+                bytes::Bytes::from_static(b"spoofed_origin"),
+            ),
+        ])
+    };
+
+    // Without gateway refusal_origin, upstream spoofed control headers are stripped.
+    let plain = EngineError::Provider(
+        ProviderError::new(ProviderErrorKind::RateLimited, UpstreamSendState::Sent)
+            .with_status(429)
+            .with_client_visible_upstream_response(make_spoofed()),
+    );
+    let plain_resp = engine_error_response(&plain);
+    assert!(plain_resp.headers().get("x-should-retry").is_none());
+    assert!(plain_resp.headers().get("x-cpr-refusal-origin").is_none());
+
+    // With authoritative upstream_bare_429 origin, RS emits exact control headers.
+    let bare = EngineError::Provider(
+        ProviderError::new(ProviderErrorKind::RateLimited, UpstreamSendState::Sent)
+            .with_status(429)
+            .with_retry_prohibited()
+            .with_refusal_origin("upstream_bare_429")
+            .with_client_visible_upstream_response(make_spoofed()),
+    );
+    let bare_resp = engine_error_response(&bare);
+    assert_eq!(bare_resp.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(bare_resp.headers()["x-should-retry"], "false");
+    assert_eq!(
+        bare_resp.headers()["x-cpr-refusal-origin"],
+        "upstream_bare_429"
+    );
+
+    // With authoritative local_guard origin + retry_after, RS emits local_guard and Retry-After.
+    let local = EngineError::Provider(
+        ProviderError::new(ProviderErrorKind::RateLimited, UpstreamSendState::NotSent)
+            .with_status(429)
+            .with_retry_after(std::time::Duration::from_secs(30))
+            .with_retry_prohibited()
+            .with_refusal_origin("local_guard"),
+    );
+    let local_resp = engine_error_response(&local);
+    assert_eq!(local_resp.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(local_resp.headers()["x-should-retry"], "false");
+    assert_eq!(local_resp.headers()["x-cpr-refusal-origin"], "local_guard");
+    assert_eq!(local_resp.headers()["retry-after"], "30");
+}

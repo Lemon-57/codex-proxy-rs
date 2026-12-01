@@ -533,6 +533,7 @@ pub struct ProviderError {
     failure_observation: Option<Box<ProviderErrorFailureObservation>>,
     replay_safe: bool,
     retry_prohibited: bool,
+    refusal_origin: Option<&'static str>,
     same_account_retry_blocked: bool,
     connection_rotation_allowed: bool,
     pre_delivery_retry: Option<Box<PreDeliveryRetry>>,
@@ -590,6 +591,7 @@ impl ProviderError {
             failure_observation: None,
             replay_safe: false,
             retry_prohibited: false,
+            refusal_origin: None,
             same_account_retry_blocked: false,
             connection_rotation_allowed: false,
             pre_delivery_retry: None,
@@ -789,6 +791,19 @@ impl ProviderError {
     #[must_use]
     pub const fn retry_is_prohibited(&self) -> bool {
         self.retry_prohibited
+    }
+
+    /// 标记由网关自身签发的权威拒绝来源（如 `upstream_bare_429` 或 `local_guard`）
+    #[must_use]
+    pub const fn with_refusal_origin(mut self, origin: &'static str) -> Self {
+        self.refusal_origin = Some(origin);
+        self
+    }
+
+    /// 返回网关签发的权威拒绝来源标记
+    #[must_use]
+    pub const fn refusal_origin(&self) -> Option<&'static str> {
+        self.refusal_origin
     }
 
     /// 保留已选择的耗尽策略，但禁止执行同账号退避和传输恢复
@@ -1155,6 +1170,7 @@ impl ProviderError {
             failure_observation: self.failure_observation.clone(),
             replay_safe: self.replay_safe,
             retry_prohibited: self.retry_prohibited,
+            refusal_origin: self.refusal_origin,
             same_account_retry_blocked: self.same_account_retry_blocked,
             connection_rotation_allowed: self.connection_rotation_allowed,
             pre_delivery_retry: self.pre_delivery_retry.clone(),
@@ -1185,6 +1201,7 @@ impl fmt::Debug for ProviderError {
             )
             .field("retry_after", &self.retry_after)
             .field("retry_prohibited", &self.retry_prohibited)
+            .field("refusal_origin", &self.refusal_origin)
             .field(
                 "same_account_retry_blocked",
                 &self.same_account_retry_blocked,

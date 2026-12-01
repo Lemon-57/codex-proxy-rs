@@ -137,3 +137,90 @@ async fn native_and_translated_requests_forward_business_headers_with_account_id
         }
     }
 }
+
+#[tokio::test]
+async fn outbound_headers_strip_internal_and_fingerprint_headers_before_google() {
+    use futures::StreamExt;
+    use gateway_core::{
+        lifecycle::CancellationToken,
+        operation::{GenerateRequest, ProtocolPayload},
+    };
+    use wiremock::matchers::method;
+
+    let upstream = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "response": {
+                "candidates": [{
+                    "content": {"role": "model", "parts": [{"text": "ok"}]},
+                    "finishReason": "STOP"
+                }]
+            }
+        })))
+        .expect(1)
+        .mount(&upstream)
+        .await;
+
+    let fixture = Fixture::new(&upstream.uri());
+    let profile = crate::profile::Selection::parse(&crate::profile::object(json!({
+        "client":"cli", "platform":"linux", "versionMode":"fixed", "clientVersion":"1.5.17"
+    })))
+    .unwrap()
+    .resolve("1.5.17")
+    .frozen();
+    let mut payload_ctx = serde_json::Map::new();
+    payload_ctx.insert("stream".into(), json!(false));
+    let encode = |v: &str| STANDARD.encode(v);
+    payload_ctx.insert(
+        "opaque_request_headers".into(),
+        json!([
+            ["x-cpr-tenant-id", encode("t_abc")],
+            ["x-newapi-billing-proof", encode("secret")],
+            ["x-stainless-os", encode("Linux")],
+            ["x-fingerprint", encode("fp-123")],
+            ["x-client-trace-id", encode("trace-123")],
+            ["x-should-retry", encode("false")],
+            ["x-custom-biz", encode("keep-me")]
+        ]),
+    );
+    let body = json!({"contents": [{"role": "user", "parts": [{"text": "hi"}]}]});
+    let op = Operation::Generate(
+        GenerateRequest::from_protocol_payload(
+            ProtocolPayload::json_object("genai", body.as_object().unwrap().clone())
+                .unwrap()
+                .with_context(payload_ctx),
+        )
+        .requiring_native_protocol(),
+    );
+    let candidate = request(false).candidate().clone();
+    let mut stream = fixture
+        .provider
+        .clone()
+        .execute(
+            ProviderRequest::new(op, candidate),
+            context(profile, CancellationToken::new()),
+        )
+        .await
+        .unwrap();
+    while let Some(item) = stream.next().await {
+        let _ = item.unwrap();
+    }
+    let requests = upstream.received_requests().await.unwrap();
+    assert_eq!(requests.len(), 1);
+    let headers = &requests[0].headers;
+    for forbidden in [
+        "x-cpr-tenant-id",
+        "x-newapi-billing-proof",
+        "x-stainless-os",
+        "x-fingerprint",
+        "x-client-trace-id",
+        "x-should-retry",
+    ] {
+        assert!(
+            headers.get(forbidden).is_none(),
+            "header `{forbidden}` must never be forwarded to Google"
+        );
+    }
+    assert_eq!(headers.get("x-custom-biz").unwrap(), "keep-me");
+}
+

@@ -10,6 +10,12 @@ use serde_json::{Map, Value};
 pub(crate) fn response_header_is_forwardable(name: &str, connection_options: &[String]) -> bool {
     gateway_protocol::http::response_header_is_forwardable(name, connection_options)
         && !gateway_protocol::openai::is_private_response_header(name)
+        && !is_internal_gateway_control_response_header(name)
+}
+
+pub(crate) fn is_internal_gateway_control_response_header(name: &str) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
+    matches!(lower.as_str(), "x-should-retry" | "x-cpr-refusal-origin")
 }
 
 pub(crate) fn response_connection_options(headers: &[ProviderResponseHeader]) -> Vec<String> {
@@ -59,6 +65,17 @@ fn passthrough_header_name(name: &str, connection_headers: &[String]) -> bool {
         .iter()
         .any(|connection_header| connection_header.eq_ignore_ascii_case(name))
         || is_transport_managed_request_header(name)
+    {
+        return false;
+    }
+    let lower = name.to_ascii_lowercase();
+    if lower.starts_with("x-cpr-")
+        || lower.starts_with("x-newapi-")
+        || lower.starts_with("x-stainless-")
+        || matches!(
+            lower.as_str(),
+            "x-should-retry" | "x-fingerprint" | "x-client-trace-id"
+        )
     {
         return false;
     }

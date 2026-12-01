@@ -7,11 +7,14 @@ use std::time::{Duration, SystemTime};
 
 use chrono::{DateTime, Utc};
 use futures::{StreamExt as _, stream};
+use gateway_core::diagnostics::OperationalDiagnostics;
 use gateway_core::error::ErrorSource;
 
 use gateway_core::account::{
-    AccountErrorReason, CredentialState, ProviderAccount, ProviderAccountId, ProviderRefreshQuery,
+    AccountErrorReason, AutomaticRefreshOutcome, CredentialRevision, CredentialState, ProviderAccount,
+    ProviderAccountId, ProviderRefreshQuery, state_rank,
 };
+use gateway_core::error::StoreError as CoreStoreError;
 use gateway_core::provider_ports::{
     ProviderCredentialStatePort, ProviderLeaseAcquisition, ProviderLeasePort, ProviderLeaseRequest,
     ProviderRefreshCapacityRequest, ProviderRefreshLeaseRequest, ProviderRefreshPolicy,
@@ -19,14 +22,14 @@ use gateway_core::provider_ports::{
     provider_refresh_retry_at,
 };
 use gateway_core::routing::ProviderKind;
-use secrecy::{ExposeSecret, SecretString};
+use secrecy::ExposeSecret;
 use thiserror::Error;
 
 use super::admin::{RtProfilePolicy, verify_replacement_claims};
 use super::recovery_log::{CodexOAuthRecoveryOperation, record_oauth_recovery};
 use super::repository::{CodexCredentialRepository, CredentialRepositoryError};
 use super::token_client::{RefreshFailure, RefreshUpstreamFailure, TokenPair, TokenRefresher};
-use super::types::{CodexOAuthSecret, decode_jwt_payload, parse_access_token_expiration};
+use super::types::{CodexOAuthSecret, decode_jwt_payload};
 
 const PROVIDER_NAME: &str = "openai";
 const MAX_REFRESH_BATCH: u32 = 1_000;
@@ -38,6 +41,58 @@ const REFRESH_BACKOFF_MAX_ATTEMPTS: u32 = 5;
 const REFRESH_RECOVERY_DELAY: Duration = Duration::from_secs(10 * 60);
 /// 过期 AT 仍允许 RT 恢复的最长窗口
 const REFRESH_RECOVERY_WINDOW: Duration = Duration::from_secs(2 * 60 * 60);
+
+pub(super) async fn refresh_stored_token(
+    repository: &CodexCredentialRepository,
+    refresher: &dyn TokenRefresher,
+    diagnostics: &dyn OperationalDiagnostics,
+    account: &ProviderAccount,
+    refresh_token: &str,
+    operation: &'static str,
+) -> Result<Result<TokenPair, RefreshFailure>, CredentialRepositoryError> {
+    // 在持有刷新租约后先重读一次当前账号状态，避免使用取租约前已过期的 RT 或旧出口代理
+    let current = repository.store().get_account(account.id()).await?;
+    if !current.is_some_and(|current| {
+        current.provider() == account.provider()
+            && current.revision() == account.revision()
+            && current.credential_state() == account.credential_state()
+            && current.outbound_proxy() == account.outbound_proxy()
+    }) {
+        return Err(CredentialRepositoryError::RevisionConflict(None));
+    }
+    let mut confirming = false;
+    loop {
+        let result = refresher
+            .refresh_with_proxy(refresh_token, account.outbound_proxy())
+            .await;
+        let Err(failure) = &result else {
+            return Ok(result);
+        };
+        super::diagnostics::record_refresh_failure(diagnostics, account, operation, failure).await;
+        let current = repository.store().get_account(account.id()).await?;
+        if !current.is_some_and(|current| {
+            current.provider() == account.provider()
+                && current.revision() == account.revision()
+                && current.credential_state() == account.credential_state()
+                && current.outbound_proxy() == account.outbound_proxy()
+        }) {
+            return Err(CredentialRepositoryError::RevisionConflict(None));
+        }
+        let is_reconfirmable_401 = matches!(
+            failure,
+            RefreshFailure::InvalidGrant { upstream: Some(upstream), .. }
+                if upstream.status() == reqwest::StatusCode::UNAUTHORIZED.as_u16()
+                    && upstream.code().is_some_and(|code| {
+                        code.eq_ignore_ascii_case("refresh_token_expired")
+                            || code.eq_ignore_ascii_case("refresh_token_invalidated")
+                    })
+        );
+        if confirming || !is_reconfirmable_401 {
+            return Ok(result);
+        }
+        confirming = true;
+    }
+}
 
 pub(super) fn verified_refresh_plan(
     account: &ProviderAccount,
@@ -244,6 +299,8 @@ pub enum CodexCredentialRefreshError {
     Repository(#[from] CredentialRepositoryError),
     #[error(transparent)]
     Lease(#[from] ProviderStoreError),
+    #[error("provider account store is unavailable")]
+    Store(#[from] CoreStoreError),
     #[error("Codex refresh response is invalid")]
     InvalidRefreshResponse,
 }
@@ -328,17 +385,40 @@ impl CodexCredentialRefreshService {
         }
         Ok(outcomes)
     }
-
     async fn refresh_one_with_policy(
         &self,
         due: DueCodexCredential,
         policy: ProviderRefreshPolicy,
     ) -> Result<CodexCredentialRefreshOutcome, CodexCredentialRefreshError> {
-        let account_id = due.account.id().to_string();
-        let recovery_window_exhausted = refresh_recovery_window_exhausted(
-            due.account.access_token_expires_at(),
-            SystemTime::now(),
-        );
+        self.execute_refresh(
+            due.account.id().clone(),
+            due.account.revision(),
+            policy,
+            "scheduled_refresh",
+        )
+        .await
+    }
+
+    /// 即时（401 被保留待刷新后）触发一次权威 RT；与定时路径共用租约内复查闭环
+    pub async fn refresh_rejected_access_token(
+        &self,
+        account_id: ProviderAccountId,
+        expected_revision: CredentialRevision,
+    ) -> Result<CodexCredentialRefreshOutcome, CodexCredentialRefreshError> {
+        let policy = self.runtime_policy.load_refresh_policy().await?;
+        self.execute_refresh(account_id, expected_revision, policy, "rejected_access_token")
+            .await
+    }
+
+    /// 定时与即时两路共用的租约内最新行复查 + RT + 提交
+    async fn execute_refresh(
+        &self,
+        account_id: ProviderAccountId,
+        expected_revision: CredentialRevision,
+        policy: ProviderRefreshPolicy,
+        operation: &'static str,
+    ) -> Result<CodexCredentialRefreshOutcome, CodexCredentialRefreshError> {
+        let account_id_s = account_id.to_string();
         let capacity = self
             .leases
             .try_acquire(ProviderLeaseRequest::RefreshCapacity(
@@ -348,137 +428,166 @@ impl CodexCredentialRefreshService {
         let _capacity_guard = match capacity {
             ProviderLeaseAcquisition::Acquired(guard) => guard,
             ProviderLeaseAcquisition::Busy { .. } => {
-                return Ok(CodexCredentialRefreshOutcome::LeaseUnavailable { account_id });
+                return Ok(CodexCredentialRefreshOutcome::LeaseUnavailable { account_id: account_id_s });
             }
         };
         let acquisition = self
             .leases
             .try_acquire(ProviderLeaseRequest::Refresh(
-                ProviderRefreshLeaseRequest::new(due.account.id().clone(), due.account.revision()),
+                ProviderRefreshLeaseRequest::new(account_id.clone(), expected_revision),
             ))
             .await?;
         let _guard = match acquisition {
             ProviderLeaseAcquisition::Acquired(guard) => guard,
             ProviderLeaseAcquisition::Busy { .. } => {
-                return Ok(CodexCredentialRefreshOutcome::LeaseUnavailable { account_id });
+                return Ok(CodexCredentialRefreshOutcome::LeaseUnavailable { account_id: account_id_s });
             }
         };
-        let refresh_token = due
-            .secret
-            .refresh_token
-            .as_ref()
-            .ok_or(CodexCredentialRefreshError::InvalidRefreshResponse)?;
+        // 获取租约后重读最新账号/凭据，避免使用取租约前的旧快照
+        let loaded = self
+            .repository
+            .store()
+            .load_current_credential(&account_id)
+            .await
+            .map_err(|source| CoreStoreError::from(source))?;
+        let fresh_account = loaded.account.clone();
+        if fresh_account.revision() != expected_revision {
+            return Ok(CodexCredentialRefreshOutcome::Stale { account_id: account_id_s });
+        }
+        if state_rank(
+            fresh_account.credential_state(),
+            fresh_account.last_error_reason(),
+        ) != 0
+        {
+            return Ok(CodexCredentialRefreshOutcome::Stale { account_id: account_id_s });
+        }
+        let runtime = self.repository.decode_runtime_credential(&loaded)?;
+        let Some(secret) = runtime.authentication.oauth().cloned() else {
+            return Ok(CodexCredentialRefreshOutcome::Stale { account_id: account_id_s });
+        };
+        let Some(refresh_token) = secret.refresh_token.clone() else {
+            return Ok(CodexCredentialRefreshOutcome::Stale { account_id: account_id_s });
+        };
+        let now = SystemTime::now();
+        let recovery_window_exhausted =
+            refresh_recovery_window_exhausted(fresh_account.access_token_expires_at(), now);
+        if !recovery_window_exhausted {
+            // 定时先取 Ready 快照、即时先写退避时，本轮直接跳过，避免重复发 RT
+            if fresh_account
+                .next_refresh_at()
+                .is_some_and(|until| until > now)
+            {
+                return Ok(CodexCredentialRefreshOutcome::Transient { account_id: account_id_s });
+            }
+            let due_ok = fresh_account.last_error_reason()
+                == Some(AccountErrorReason::AccessTokenExpired)
+                || fresh_account.access_token_expires_at().is_some_and(|expires| {
+                    policy.is_refresh_due_staggered(fresh_account.id(), expires, now)
+                });
+            if !due_ok {
+                return Ok(CodexCredentialRefreshOutcome::Stale { account_id: account_id_s });
+            }
+        }
         let observed_at = SystemTime::now();
-        let refresh_result = self
-            .refresher
-            .refresh_with_proxy(refresh_token.expose_secret(), due.account.outbound_proxy())
-            .await;
-        if let Err(failure) = &refresh_result {
-            super::diagnostics::record_refresh_failure(
-                self.diagnostics.as_ref(),
-                &due.account,
-                "scheduled_refresh",
-                failure,
-            )
-            .await;
-        }
-        if recovery_window_exhausted && let Err(failure) = &refresh_result {
-            let message = failure.message().map(str::to_owned);
-            let upstream = failure.upstream();
-            return match failure {
-                RefreshFailure::Banned { .. } => {
-                    self.persist_terminal(
-                        &due.account,
-                        CredentialState::Banned,
-                        AccountErrorReason::AccountBanned,
-                        RefreshFailureContext::new(
-                            observed_at,
-                            "refresh_recovery_window_exhausted",
-                            message,
-                            upstream,
-                        ),
-                        CodexCredentialRefreshOutcome::Banned { account_id },
-                    )
-                    .await
-                }
-                RefreshFailure::InvalidGrant { .. }
-                | RefreshFailure::RetryableTransport { .. }
-                | RefreshFailure::Transport { .. } => {
-                    self.persist_terminal(
-                        &due.account,
-                        CredentialState::Expired,
-                        AccountErrorReason::CredentialExpired,
-                        RefreshFailureContext::new(
-                            observed_at,
-                            "refresh_recovery_window_exhausted",
-                            message,
-                            upstream,
-                        ),
-                        CodexCredentialRefreshOutcome::Invalidated { account_id },
-                    )
-                    .await
-                }
-            };
-        }
+        let refresh_result = match refresh_stored_token(
+            &self.repository,
+            self.refresher.as_ref(),
+            self.diagnostics.as_ref(),
+            &fresh_account,
+            refresh_token.expose_secret(),
+            operation,
+        )
+        .await
+        {
+            Ok(result) => result,
+            Err(CredentialRepositoryError::RevisionConflict(_)) => {
+                return Ok(CodexCredentialRefreshOutcome::Stale { account_id: account_id_s });
+            }
+            Err(error) => return Err(error.into()),
+        };
         match refresh_result {
-            Ok(tokens) => self.persist_success(due, tokens).await,
+            Ok(tokens) => {
+                let current_access_token = secret.access_token.clone();
+                let has_new_at = tokens
+                    .access_token
+                    .as_deref()
+                    .is_some_and(|value| value != current_access_token.expose_secret());
+                let backoff_attempt = if has_new_at {
+                    1
+                } else {
+                    self.credential_state
+                        .record_refresh_backoff(&account_id, REFRESH_BACKOFF_WINDOW)
+                        .await
+                        .unwrap_or(1)
+                };
+                self.persist_success(&fresh_account, secret, tokens, backoff_attempt)
+                    .await
+            }
             Err(RefreshFailure::InvalidGrant { message, upstream }) => {
                 self.persist_terminal(
-                    &due.account,
+                    &fresh_account,
                     CredentialState::Expired,
-                    AccountErrorReason::CredentialExpired,
                     RefreshFailureContext::new(
                         observed_at,
                         "refresh_invalid_grant",
                         message,
                         upstream.as_deref(),
                     ),
-                    CodexCredentialRefreshOutcome::Invalidated { account_id },
+                    CodexCredentialRefreshOutcome::Invalidated { account_id: account_id_s },
                 )
                 .await
             }
             Err(RefreshFailure::Banned { message, upstream }) => {
                 self.persist_terminal(
-                    &due.account,
+                    &fresh_account,
                     CredentialState::Banned,
-                    AccountErrorReason::AccountBanned,
                     RefreshFailureContext::new(
                         observed_at,
                         "account_banned",
                         message,
                         upstream.as_deref(),
                     ),
-                    CodexCredentialRefreshOutcome::Banned { account_id },
+                    CodexCredentialRefreshOutcome::Banned { account_id: account_id_s },
+                )
+                .await
+            }
+            Err(failure) if recovery_window_exhausted => {
+                self.persist_terminal(
+                    &fresh_account,
+                    CredentialState::Expired,
+                    RefreshFailureContext::new(
+                        observed_at,
+                        "refresh_recovery_window_exhausted",
+                        failure.message().map(str::to_owned),
+                        failure.upstream(),
+                    ),
+                    CodexCredentialRefreshOutcome::Invalidated { account_id: account_id_s },
                 )
                 .await
             }
             Err(RefreshFailure::RetryableTransport { message, .. }) => {
                 if self
-                    .defer_refresh(&due.account, "transport-not-sent", Some(&message), None)
+                    .defer_refresh(&fresh_account, "transport-not-sent", Some(&message), None)
                     .await?
                 {
-                    Ok(CodexCredentialRefreshOutcome::Transient { account_id })
+                    Ok(CodexCredentialRefreshOutcome::Transient { account_id: account_id_s })
                 } else {
-                    Ok(CodexCredentialRefreshOutcome::Stale { account_id })
+                    Ok(CodexCredentialRefreshOutcome::Stale { account_id: account_id_s })
                 }
             }
-            Err(RefreshFailure::Transport {
-                message, upstream, ..
-            }) => {
-                // 上游瞬态（401/429/5xx/超时/畸形响应等）保留现有凭据、
-                // 记录最近一次失败并推进有界退避
+            Err(RefreshFailure::Transport { message, upstream, .. }) => {
                 if self
                     .defer_refresh(
-                        &due.account,
+                        &fresh_account,
                         "transport-ambiguous",
                         message.as_deref(),
                         upstream.as_deref(),
                     )
                     .await?
                 {
-                    Ok(CodexCredentialRefreshOutcome::Transient { account_id })
+                    Ok(CodexCredentialRefreshOutcome::Transient { account_id: account_id_s })
                 } else {
-                    Ok(CodexCredentialRefreshOutcome::Stale { account_id })
+                    Ok(CodexCredentialRefreshOutcome::Stale { account_id: account_id_s })
                 }
             }
         }
@@ -552,83 +661,48 @@ impl CodexCredentialRefreshService {
 
     async fn persist_success(
         &self,
-        due: DueCodexCredential,
+        account: &ProviderAccount,
+        current_secret: CodexOAuthSecret,
         tokens: TokenPair,
+        backoff_attempt: u32,
     ) -> Result<CodexCredentialRefreshOutcome, CodexCredentialRefreshError> {
-        let native_refresh_plan = verified_refresh_plan(&due.account, &due.secret, &tokens);
-        let TokenPair {
-            access_token,
-            refresh_token: rotated_refresh_token,
-            id_token: rotated_id_token,
-        } = tokens;
-        let access_token_expires_at = match access_token.as_deref() {
-            Some(access_token) => parse_access_token_expiration(access_token).map(SystemTime::from),
-            None => due.account.access_token_expires_at(),
-        };
-        let CodexOAuthSecret {
-            access_token: current_access_token,
-            refresh_token: current_refresh_token,
-            id_token: current_id_token,
-        } = due.secret;
-        let refresh_token = rotated_refresh_token
-            .map(SecretString::from)
-            .or(current_refresh_token);
-        let secret = CodexOAuthSecret {
-            access_token: access_token
-                .map(SecretString::from)
-                .unwrap_or(current_access_token),
-            refresh_token,
-            id_token: rotated_id_token
-                .map(SecretString::from)
-                .or(current_id_token),
-        };
+        let native_refresh_plan = verified_refresh_plan(account, &current_secret, &tokens);
         record_oauth_recovery(
             CodexOAuthRecoveryOperation::ScheduledRefresh,
-            Some(due.account.id().as_str()),
-            secret.access_token.expose_secret(),
-            secret
+            Some(account.id().as_str()),
+            tokens
+                .access_token
+                .as_deref()
+                .unwrap_or_else(|| current_secret.access_token.expose_secret()),
+            tokens
                 .refresh_token
-                .as_ref()
-                .map(ExposeSecret::expose_secret),
+                .as_deref()
+                .or_else(|| current_secret.refresh_token.as_ref().map(ExposeSecret::expose_secret)),
         );
-        // 成功轮换清掉仅用于失败退避的 retry-not-before；正常预刷新窗口由
-        // worker 结合当前 runtime policy 动态判断，不写入账号时间字段
-        let next_refresh_at = None;
-        let result = self
+        let outcome = self
             .repository
-            .rotate_refreshed_oauth_secret(
-                &due.account,
-                secret,
-                access_token_expires_at,
-                next_refresh_at,
-                native_refresh_plan,
-            )
-            .await;
-        match result {
-            Ok(revision) => {
-                // 凭据完整成功轮换后清零连续失败计数，退避窗口重新从 base 起步
-                let _ = self
-                    .credential_state
-                    .clear_refresh_backoff(due.account.id())
-                    .await;
+            .commit_automatic_oauth_refresh(account, tokens, native_refresh_plan, backoff_attempt)
+            .await
+            .map_err(CodexCredentialRefreshError::from);
+        match outcome {
+            Ok(AutomaticRefreshOutcome::Refreshed { new_revision }) => {
+                let _ = self.credential_state.clear_refresh_backoff(account.id()).await;
                 tracing::info!(
-                    account_id = %due.account.id(),
-                    credential_revision = revision.get(),
-                    access_token_expires_at = ?access_token_expires_at.map(DateTime::<Utc>::from),
-                    refresh_retry_not_before = ?next_refresh_at.map(DateTime::<Utc>::from),
+                    account_id = %account.id(),
+                    credential_revision = new_revision.get(),
                     "OpenAI OAuth refresh succeeded"
                 );
                 Ok(CodexCredentialRefreshOutcome::Refreshed {
-                    account_id: due.account.id().to_string(),
-                    credential_revision: revision.get(),
+                    account_id: account.id().to_string(),
+                    credential_revision: new_revision.get(),
                 })
             }
-            Err(CredentialRepositoryError::RevisionConflict(_)) => {
-                Ok(CodexCredentialRefreshOutcome::Stale {
-                    account_id: due.account.id().to_string(),
-                })
-            }
-            Err(error) => Err(error.into()),
+            Ok(AutomaticRefreshOutcome::WindowExhausted)
+            | Ok(AutomaticRefreshOutcome::Deferred)
+            | Ok(AutomaticRefreshOutcome::Stale) => Ok(CodexCredentialRefreshOutcome::Stale {
+                account_id: account.id().to_string(),
+            }),
+            Err(error) => Err(error),
         }
     }
 
@@ -636,7 +710,6 @@ impl CodexCredentialRefreshService {
         &self,
         account: &ProviderAccount,
         credential_state: CredentialState,
-        error_reason: AccountErrorReason,
         failure: RefreshFailureContext<'_>,
         outcome: CodexCredentialRefreshOutcome,
     ) -> Result<CodexCredentialRefreshOutcome, CodexCredentialRefreshError> {
@@ -647,20 +720,13 @@ impl CodexCredentialRefreshService {
             upstream,
         } = failure;
         // 用 RT 请求开始时间和凭据版本原子写入，避免额度观测使同一 RT 的永久拒绝丢失
-        let persisted_message = message
-            .as_ref()
-            .filter(|message| !message.trim().is_empty())
-            .map(String::as_str)
-            .or_else(|| account.last_error_message())
-            .map(str::to_owned);
         match self
             .repository
-            .apply_state_with_reason(
+            .apply_terminal_refresh_state(
                 account,
                 credential_state,
                 observed_at,
-                Some(error_reason),
-                persisted_message,
+                message.as_deref(),
             )
             .await
         {
@@ -721,10 +787,10 @@ impl CodexCredentialRefreshService {
         });
         match self
             .repository
-            .defer_refresh(account, retry_at, error_reason, message)
+            .defer_account_refresh(account, retry_at, error_reason, message)
             .await
         {
-            Ok(_) => {
+            Ok(true) => {
                 log_refresh_deferred(
                     account.id(),
                     account.access_token_expires_at(),
@@ -735,6 +801,7 @@ impl CodexCredentialRefreshService {
                 );
                 Ok(true)
             }
+            Ok(false) => Ok(false),
             Err(CredentialRepositoryError::RevisionConflict(_)) => Ok(false),
             Err(error) => Err(error.into()),
         }

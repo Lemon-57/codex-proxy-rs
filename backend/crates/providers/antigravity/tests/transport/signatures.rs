@@ -189,16 +189,22 @@ async fn native_signature_round_trip_preserves_own_thoughts_and_removes_foreign_
                     .unwrap();
                 let request = sent(&server).await;
                 assert_eq!(request["labels"], json!({"cascade_id":"conversation"}));
-                assert_eq!(
+                assert!(
                     request["systemInstruction"]["parts"]
                         .as_array()
                         .unwrap()
-                        .last(),
-                    Some(&history["systemInstruction"]["parts"][0])
+                        .last()
+                        .and_then(|part| part["text"].as_str())
+                        .is_some_and(|text| text.contains("CALLER-MANAGED"))
                 );
-                assert_eq!(request["contents"][0], history["contents"][0]);
-                assert_eq!(request["contents"][2], history["contents"][2]);
-                let parts = &request["contents"][1]["parts"];
+                assert_eq!(request["contents"][0]["role"], "user");
+                assert_eq!(
+                    request["contents"][0]["parts"][1],
+                    history["systemInstruction"]["parts"][0]
+                );
+                assert_eq!(request["contents"][1], history["contents"][0]);
+                assert_eq!(request["contents"][3], history["contents"][2]);
+                let parts = &request["contents"][2]["parts"];
                 if target == source {
                     assert_eq!(parts[0], history["contents"][1]["parts"][0]);
                     assert_eq!(
@@ -216,11 +222,11 @@ async fn native_signature_round_trip_preserves_own_thoughts_and_removes_foreign_
             let request = sent(&server).await;
             assert!(request.get("labels").is_none());
             assert_eq!(
-                request["contents"][1]["parts"][0],
+                request["contents"][2]["parts"][0],
                 history["contents"][1]["parts"][0]
             );
             assert_eq!(
-                request["contents"][1]["parts"][1]["thoughtSignature"],
+                request["contents"][2]["parts"][1]["thoughtSignature"],
                 original
             );
         }

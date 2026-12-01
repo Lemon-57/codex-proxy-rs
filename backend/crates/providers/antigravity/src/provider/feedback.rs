@@ -22,6 +22,9 @@ impl AntigravityProvider {
     ) -> ProviderError {
         let is_retryable_503 =
             error.kind() == Kind::Unavailable && error.upstream_status() == Some(503);
+        if crate::transport::is_bare_generic_429(&error) {
+            return error;
+        }
         if error.send_state() != UpstreamSendState::Sent
             || !(matches!(error.kind(), Kind::Unauthorized | Kind::RateLimited) || is_retryable_503)
         {

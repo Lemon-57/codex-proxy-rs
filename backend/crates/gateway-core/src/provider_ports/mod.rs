@@ -37,5 +37,10 @@ pub use oauth::{
     NewOAuthPendingFlow, OAuthPendingBinding, OAuthPendingClaimOutcome, OAuthPendingConsumeOutcome,
     OAuthPendingFlowPort, OAuthPendingPutOutcome, OAuthPendingReleaseOutcome,
 };
+mod refusal_guard;
+pub use refusal_guard::{
+    NoopProviderRefusalGuardPort, ProviderRefusalGuardPort, RefusalGuardDecision,
+    RefusalGuardRecord,
+};
 mod bundle;
 pub use bundle::ProviderStorePorts;

@@ -440,6 +440,8 @@ fn response_header_is_forwardable(name: &str, connection_options: &[String]) -> 
             | "keep-alive"
             | "upgrade"
             | "trailer"
+            | "x-should-retry"
+            | "x-cpr-refusal-origin"
     ) && !name.starts_with("proxy-")
         && !connection_options.iter().any(|option| option == &name)
 }

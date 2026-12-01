@@ -7,12 +7,14 @@ mod headers;
 mod json;
 mod pool;
 mod request;
-mod response;
+pub(crate) mod response;
 mod signatures;
 mod tool_ids;
 pub(crate) use client::{Catalog, CloudCodeClient, GenerateMode, Model, unwrap_frame};
 pub(crate) use count::count_events;
-pub(crate) use failure::{sent, unsent};
+pub(crate) use failure::{
+    is_bare_generic_429, is_placeholder_only_eof, local_guard_429, sent, unsent,
+};
 pub(crate) use headers::request_headers;
 pub(crate) use pool::ClientPool;
 pub(crate) use response::{ResponseContext, events};

@@ -32,7 +32,10 @@ pub(in crate::postgres::provider_accounts) async fn accounts_used_since_quota(
         "select s.id from unnest($1::text[], $2::timestamptz[]) as s(id, observed_at)
              where exists (select 1 from request_analytics_facts r
                  where r.provider_account_ref = s.id and r.completed_at > s.observed_at
-                 and r.outcome = 'succeeded' and r.operation = 'generate')",
+                 and r.outcome = 'succeeded' and r.operation = 'generate')
+             or exists (select 1 from model_requests mr
+                 where mr.provider_account_ref = s.id and mr.completed_at > s.observed_at
+                 and mr.outcome = 'succeeded' and mr.operation = 'generate')",
     )
     .bind(ids)
     .bind(times)

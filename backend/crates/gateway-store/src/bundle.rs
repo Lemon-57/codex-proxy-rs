@@ -307,7 +307,11 @@ async fn connect(
         runtime_policy,
         oauth_pending,
         diagnostics.clone(),
-    );
+    )
+    .with_refusal_guard(Arc::new(redis::RedisProviderRefusalGuardRepository::new(
+        redis_connection.clone(),
+        REDIS_NAMESPACE,
+    )?));
     let worker_leader_lease = Arc::new(redis::worker_lease::RedisWorkerLeaderLeasePort::new(
         credential_leases,
     ));

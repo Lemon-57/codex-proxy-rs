@@ -95,6 +95,15 @@ fn incomplete_candidates_and_blocked_prompts_have_different_outcomes() {
     assert!(has_finish_signal(&response));
     assert_eq!(blocked.finish(), Some(GenerationFinish::Blocked));
     assert!(!has_finish_signal(
+        &json!({"promptFeedback":{"blockReason":"BLOCK_REASON_UNSPECIFIED"}})
+    ));
+    assert!(!has_finish_signal(
+        &json!({"promptFeedback":{"blockReason":"BLOCKED_REASON_UNSPECIFIED"}})
+    ));
+    assert!(!has_finish_signal(
+        &json!({"promptFeedback":{"blockReason":""}})
+    ));
+    assert!(!has_finish_signal(
         &json!({"usageMetadata":{"totalTokenCount":2}})
     ));
     assert!(has_finish_signal(
@@ -109,4 +118,33 @@ fn probe_shows_visible_primary_text_without_leaking_thoughts_or_tool_payloads() 
         {"index":1,"content":{"parts":[{"text":"alternative"}]}}
     ]});
     assert_eq!(primary_text_parts(&response).collect::<String>(), "PONG");
+}
+
+#[test]
+fn blocked_prompt_with_only_empty_placeholder_candidate_finishes_blocked() {
+    // 空壳占位 candidate（无实际输出、无 finishReason）+ promptFeedback.blockReason=SAFETY + EOF
+    // -> finish() 返回 Blocked（安全阻断收口），而非“不完整流”
+    let mut observation = GenerateContentObservation::default();
+    observation.observe(&json!({"promptFeedback":{"blockReason":"SAFETY"}}));
+    observation.observe(&json!({"candidates":[{"index":0,"content":{"role":"model","parts":[{"text":""}]}}]}));
+    assert_eq!(observation.finish(), Some(GenerationFinish::Blocked));
+}
+
+#[test]
+fn blocked_prompt_with_real_output_and_no_finish_reason_remains_incomplete() {
+    // 非空文本 candidate（无 finishReason）+ promptFeedback.blockReason=SAFETY + EOF
+    // -> finish() 仍返回 None（不完整流）
+    let mut observation = GenerateContentObservation::default();
+    observation.observe(&json!({"promptFeedback":{"blockReason":"SAFETY"}}));
+    observation.observe(&json!({"candidates":[{"index":0,"content":{"role":"model","parts":[{"text":"partial answer"}]}}]}));
+    assert_eq!(observation.finish(), None);
+}
+
+#[test]
+fn blocked_prompt_with_tool_call_output_remains_incomplete() {
+    // functionCall 属于实际输出载荷（has_output=true），即便无 finishReason 也不按空壳阻断收口
+    let mut observation = GenerateContentObservation::default();
+    observation.observe(&json!({"promptFeedback":{"blockReason":"SAFETY"}}));
+    observation.observe(&json!({"candidates":[{"index":0,"content":{"role":"model","parts":[{"functionCall":{"name":"f","args":{}}}]}}]}));
+    assert_eq!(observation.finish(), None);
 }

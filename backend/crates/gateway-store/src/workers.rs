@@ -422,6 +422,14 @@ impl RequestAnalyticsCycle {
                     Ok(Err(error)) => {
                         if analytics_maintenance_timed_out(&error) {
                             self.reduce_batch_size(batch_size);
+                            if total.projected_requests > 0
+                                || total.backfilled_requests > 0
+                                || total.rebuilt_buckets > 0
+                                || total.advanced_buckets > 0
+                                || total.reset_progress
+                            {
+                                return Ok(total);
+                            }
                         }
                         return Err(error);
                     }
@@ -459,8 +467,9 @@ impl RequestAnalyticsCycle {
                 || result.backfilled_requests >= u64::from(batch_size))
                 && started.elapsed() < Duration::from_secs(2)
             {
+                let grown = (batch_size + (batch_size / 2).max(1)).min(1_000);
                 self.batch_size
-                    .store((batch_size * 2).min(1_000), Ordering::Relaxed);
+                    .store(grown, Ordering::Relaxed);
             }
             if idle {
                 return Ok(total);

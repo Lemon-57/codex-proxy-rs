@@ -95,6 +95,12 @@ impl PgRequestAnalyticsRepository {
                     .execute(&mut *transaction).await.map_err(|error| postgres_unavailable("set analytics projection work_mem", error))?;
             }
             let mut result = AnalyticsMaintenance::default();
+            if self.purge_fully_expired_hour_bucket(&mut transaction, batch_size).await? {
+                result.advanced_buckets += 1;
+                publish_generation(&mut transaction, true).await?;
+                transaction.commit().await.map_err(|error| postgres_unavailable("publish analytics expired bucket purge", error))?;
+                return Ok(result);
+            }
             // 历史删除可能一次排入大量旧任务，给仍存在的请求预留半批名额，避免实时统计饥饿
             // 其余名额仍按最早入队消费，两类任务都能前进；同一快照内选版本，沿用精确版本 ACK
             let rows = sqlx::query("with live as materialized (
@@ -189,6 +195,102 @@ impl PgRequestAnalyticsRepository {
         // 事实、已发布汇总与构建前缀在同一事务中撤销和添加，重试不会重复计数
         super::incremental::update_summaries(tx, &previous, &current).await?;
         Ok(())
+    }
+
+    /// 整小时内所有源记录均已过期删除且无任意存活行时，批量清理对应统计与 pending 行，
+    /// 避免逐条撤销放大写负载；边界小时或仍有任意源行的小时继续走精确增量路径。
+    async fn purge_fully_expired_hour_bucket(
+        &self,
+        tx: &mut sqlx::Transaction<'_, Postgres>,
+        batch_size: u32,
+    ) -> StoreResult<bool> {
+        let candidate_hour: Option<DateTime<Utc>> = sqlx::query_scalar(
+            "select date_bin(interval '1 hour', f.started_at, timestamptz '2000-01-01 UTC') as hour_start
+             from request_analytics_facts f
+             join request_analytics_pending_requests p on p.request_id = f.id
+             where not exists (select 1 from model_requests mr where mr.id = f.id)
+             group by 1
+             having count(*) >= 256
+             order by 1 asc
+             limit 1",
+        )
+        .fetch_optional(&mut **tx)
+        .await
+        .map_err(|error| postgres_unavailable("find expired analytics hour bucket", error))?;
+        let Some(hour_start) = candidate_hour else {
+            return Ok(false);
+        };
+        let hour_end = hour_start + chrono::TimeDelta::hours(1);
+        // 严格验证：该小时内无任何存活源行（覆盖晚完成/并发写入/重启），且不触碰当前两小时边界
+        let has_live_source: bool = sqlx::query_scalar(
+            "select ($2 >= clock_timestamp() - interval '2 hours')
+             or exists (
+                 select 1 from model_requests mr
+                 where mr.started_at >= $1 and mr.started_at < $2
+             )
+             or exists (
+                 select 1 from model_requests mr
+                 where mr.completed_at >= $1 and mr.completed_at < $2
+             )",
+        )
+        .bind(hour_start)
+        .bind(hour_end)
+        .fetch_one(&mut **tx)
+        .await
+        .map_err(|error| postgres_unavailable("verify expired analytics hour bucket", error))?;
+        if has_live_source {
+            return Ok(false);
+        }
+        let limit = i64::from(batch_size.max(256));
+        let removed_facts = sqlx::query(
+            "with doomed as (
+                 select id from request_analytics_facts
+                 where started_at >= $1 and started_at < $2
+                 limit $3
+             ), del_pending as (
+                 delete from request_analytics_pending_requests p
+                 using doomed d
+                 where p.request_id = d.id
+             )
+             delete from request_analytics_facts f
+             using doomed d
+             where f.id = d.id",
+        )
+        .bind(hour_start)
+        .bind(hour_end)
+        .bind(limit)
+        .execute(&mut **tx)
+        .await
+        .map_err(|error| postgres_unavailable("purge expired analytics facts batch", error))?
+        .rows_affected();
+        let remaining_facts: bool = sqlx::query_scalar(
+            "select exists (select 1 from request_analytics_facts where started_at >= $1 and started_at < $2)",
+        )
+        .bind(hour_start)
+        .bind(hour_end)
+        .fetch_one(&mut **tx)
+        .await
+        .map_err(|error| postgres_unavailable("check remaining expired analytics facts", error))?;
+        if !remaining_facts {
+            sqlx::query("delete from request_analytics_15m where bucket_start >= $1 and bucket_start < $2")
+                .bind(hour_start)
+                .bind(hour_end)
+                .execute(&mut **tx)
+                .await
+                .map_err(|error| postgres_unavailable("purge expired 15m analytics buckets", error))?;
+            sqlx::query("delete from request_analytics_1h where bucket_start = $1 and collection <> 'usage_contribution'")
+                .bind(hour_start)
+                .execute(&mut **tx)
+                .await
+                .map_err(|error| postgres_unavailable("purge expired 1h analytics bucket", error))?;
+            sqlx::query("delete from request_analytics_pending_buckets where bucket_start >= $1 and bucket_start < $2")
+                .bind(hour_start)
+                .bind(hour_end)
+                .execute(&mut **tx)
+                .await
+                .map_err(|error| postgres_unavailable("purge expired pending analytics buckets", error))?;
+        }
+        Ok(removed_facts > 0 || !remaining_facts)
     }
 
     async fn backfill(

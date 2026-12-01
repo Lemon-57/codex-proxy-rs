@@ -16,7 +16,12 @@ fn prompt_is_blocked(value: &Value) -> bool {
     value
         .pointer("/promptFeedback/blockReason")
         .and_then(Value::as_str)
-        .is_some_and(|reason| !matches!(reason, "" | "BLOCKED_REASON_UNSPECIFIED"))
+        .is_some_and(|reason| {
+            !matches!(
+                reason,
+                "" | "BLOCK_REASON_UNSPECIFIED" | "BLOCKED_REASON_UNSPECIFIED"
+            )
+        })
 }
 
 /// 当前帧携带终止依据时，响应中间件的改写需保留该语义
@@ -66,7 +71,52 @@ pub struct GenerateContentObservation {
 #[derive(Default)]
 struct Candidate {
     tool_call: bool,
+    has_output: bool,
     reason: Option<String>,
+}
+
+/// 候选是否已携带真实输出载荷（非空文本含思考文本、工具调用、媒体/代码、
+/// 引用/联网元数据等）；仅空壳占位候选返回 false
+fn candidate_has_output(candidate: &Value) -> bool {
+    if candidate
+        .get("groundingMetadata")
+        .is_some_and(|value| !value.is_null())
+    {
+        return true;
+    }
+    if candidate
+        .get("citationMetadata")
+        .is_some_and(|value| !value.is_null())
+    {
+        return true;
+    }
+    if candidate
+        .get("logprobsResult")
+        .is_some_and(|value| !value.is_null())
+    {
+        return true;
+    }
+    let Some(parts) = candidate
+        .pointer("/content/parts")
+        .and_then(Value::as_array)
+    else {
+        return false;
+    };
+    parts.iter().any(|part| {
+        part.get("functionCall").is_some_and(Value::is_object)
+            || part.get("inlineData").is_some_and(|value| !value.is_null())
+            || part.get("fileData").is_some_and(|value| !value.is_null())
+            || part
+                .get("executableCode")
+                .is_some_and(|value| !value.is_null())
+            || part
+                .get("codeExecutionResult")
+                .is_some_and(|value| !value.is_null())
+            || part
+                .get("text")
+                .and_then(Value::as_str)
+                .is_some_and(|text| !text.is_empty())
+    })
 }
 
 /// Google 的提示阻断和候选完成都能使请求完整结束
@@ -100,6 +150,7 @@ impl GenerateContentObservation {
                         .iter()
                         .any(|part| part.get("functionCall").is_some_and(Value::is_object))
                 });
+            state.has_output |= candidate_has_output(candidate);
             if let Some(reason) = candidate_finish_reason(candidate) {
                 state.reason = Some(reason.to_owned());
             }
@@ -111,7 +162,13 @@ impl GenerateContentObservation {
 
     /// 仅在完整 JSON 已读完或 SSE 正常 EOF 时调用
     pub fn finish(&self) -> Option<GenerationFinish<'_>> {
-        if self.blocked && self.candidates.is_empty() {
+        // 提示被阻断且此前仅出现过无实际输出且无结束原因的空壳占位候选 → 安全阻断收口
+        if self.blocked
+            && self
+                .candidates
+                .values()
+                .all(|c| !c.has_output && c.reason.is_none())
+        {
             return Some(GenerationFinish::Blocked);
         }
         if self.candidates.values().any(|c| c.reason.is_none()) {

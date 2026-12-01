@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeSet, HashMap};
 use std::fmt;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, SystemTime};
 
 use super::api_key::ApiKeyProtocol;
@@ -14,6 +14,7 @@ use gateway_core::account::{
     AccountCooldownKind, AccountErrorReason, AccountFeedbackStats, AccountModelAccessMode,
     AccountQuotaSignals, AccountRuntimeSignals, AccountSchedulingBlocker, AccountSelectionContext,
     AccountSelectionPolicy, AccountSelector, AccountStatus, CredentialState,
+    OAuthAccessTokenRejectedOutcome,
     PreferredAccountSelection, ProviderAccount, ProviderAccountId, QuotaEvidence, QuotaState,
     RotationStrategy,
 };
@@ -42,7 +43,6 @@ use super::codec::CodexRuntimeAuthentication;
 use super::cookie::CodexCookiePolicy;
 use super::eligibility::CodexSelectionModel;
 use super::quota::CodexCredentialQuotaService;
-use super::refresh::refresh_recovery_deadline;
 use super::repository::{CodexCredentialRepository, CredentialRepositoryError};
 use super::scheduling_projection::{SchedulingProjectionCache, SchedulingProjectionKey};
 use super::types::{
@@ -162,6 +162,8 @@ pub struct CodexCredentialSelector {
     scheduling_projection: SchedulingProjectionCache,
     endpoint_protocols:
         Mutex<lru::LruCache<ProviderAccountId, (CredentialRevision, ApiKeyProtocol)>>,
+    /// 401 自动恢复闭环：refresh_enabled 为真时注入刷新服务，用于即时触发 RT
+    refresh_trigger: OnceLock<Weak<super::refresh::CodexCredentialRefreshService>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -343,7 +345,16 @@ impl CodexCredentialSelector {
             endpoint_protocols: Mutex::new(lru::LruCache::new(
                 std::num::NonZeroUsize::new(8192).expect("positive capacity"),
             )),
+            refresh_trigger: OnceLock::new(),
         }
+    }
+
+    /// 组合根在 `refresh_enabled == true` 时注入刷新服务，用于 401 即时触发 RT
+    pub(crate) fn set_refresh_service(
+        &self,
+        service: &Arc<super::refresh::CodexCredentialRefreshService>,
+    ) {
+        let _ = self.refresh_trigger.set(Arc::downgrade(service));
     }
 
     pub async fn select(
@@ -1973,29 +1984,26 @@ impl CodexCredentialSelector {
             CodexAccountFailure::CredentialExpired => {
                 if account.authentication_kind() == CODEX_AUTHENTICATION_KIND_OAUTH
                     && account.has_refresh_token()
-                    && account
-                        .access_token_expires_at()
-                        .is_some_and(|expires_at| expires_at <= now)
-                    && refresh_recovery_deadline(account.access_token_expires_at())
-                        .is_some_and(|deadline| deadline > now)
                 {
-                    tracing::info!(
-                        account_id = %account.id(),
-                        access_token_expires_at = ?account.access_token_expires_at()
-                            .map(chrono::DateTime::<chrono::Utc>::from),
-                        recovery_deadline = ?refresh_recovery_deadline(account.access_token_expires_at())
-                            .map(chrono::DateTime::<chrono::Utc>::from),
-                        "OpenAI access token expired; retaining account for bounded OAuth refresh recovery"
-                    );
-                    return self
-                        .apply_credential_state(
-                            account,
-                            CredentialState::Ready,
-                            AccountErrorReason::AccessTokenExpired,
-                            now,
-                            message,
-                        )
-                        .await;
+                    // 统一汇聚到 record_oauth_access_token_rejected：单事务固定首次 401 截止点、
+                    // 两小时恢复窗判定、永不把已止损 Rank 1 回退；Retained 且注入刷新服务则即时触发 RT
+                    let outcome = self
+                        .repository
+                        .record_oauth_access_token_rejected(account, now, message.clone())
+                        .await
+                        .map_err(|source| CredentialSelectionError::Store(ErrorSource::new(source)))?;
+                    match outcome {
+                        OAuthAccessTokenRejectedOutcome::RetainedForRefresh => {
+                            self.spawn_immediate_refresh(account);
+                            return Ok(());
+                        }
+                        OAuthAccessTokenRejectedOutcome::WindowExhausted => {
+                            return Ok(());
+                        }
+                        OAuthAccessTokenRejectedOutcome::AlreadyTerminalOrIneligible => {
+                            return Ok(());
+                        }
+                    }
                 }
                 self.apply_credential_state(
                     account,
@@ -2131,7 +2139,12 @@ impl CodexCredentialSelector {
             return;
         }
         let observed_at = SystemTime::now();
-        if current.credential_state() != CredentialState::Ready
+        // 严格不恢复任何 Rank >= 1 状态（Expired / Invalid / Banned，含 expired+access_token_expired）：
+        // 仅当前仍处于 Unknown 或 Ready（如 Ready + AccessTokenExpired）时才写回干净的 Ready。
+        let current_rank =
+            gateway_core::account::state_rank(current.credential_state(), current.last_error_reason());
+        if current_rank == 0
+            && current.credential_state() != CredentialState::Ready
             && let Err(error) = self
                 .repository
                 .apply_state(&current, CredentialState::Ready, observed_at)
@@ -2141,6 +2154,19 @@ impl CodexCredentialSelector {
                 account_id = %account.id(),
                 error = %error,
                 "OpenAI credential recovery after successful upstream response failed"
+            );
+        }
+        if current.credential_state() == CredentialState::Ready
+            && current.last_error_reason().is_some()
+            && let Err(error) = self
+                .repository
+                .apply_state(&current, CredentialState::Ready, observed_at)
+                .await
+        {
+            tracing::warn!(
+                account_id = %account.id(),
+                error = %error,
+                "OpenAI credential cleanup after successful upstream response failed"
             );
         }
         if let Err(error) = self
@@ -2154,6 +2180,18 @@ impl CodexCredentialSelector {
                 "OpenAI quota recovery after successful upstream response failed"
             );
         }
+    }
+
+    /// 401 被保留待刷新后，若已注入刷新服务则异步即时触发一次 RT；严格遵守 backoff/next_refresh_at 退避
+    fn spawn_immediate_refresh(&self, account: &ProviderAccount) {
+        let Some(service) = self.refresh_trigger.get().and_then(Weak::upgrade) else {
+            return;
+        };
+        let account_id = account.id().clone();
+        let revision = account.revision();
+        tokio::spawn(async move {
+            let _ = service.refresh_rejected_access_token(account_id, revision).await;
+        });
     }
 
     pub async fn current_account(

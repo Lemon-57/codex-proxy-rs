@@ -13,6 +13,7 @@ use gateway_core::account::{
     AccountErrorReason, AccountStateChange, AccountStatus, CredentialState, ProviderAccountId,
     ProviderAccountStore, QuotaAccessChange, QuotaEvidence, QuotaState, QuotaWriteOutcome,
 };
+use gateway_core::diagnostics::{OperationalDiagnostics, OperationalFailure};
 use gateway_core::policy::ClientApiKeyId;
 use gateway_core::provider_ports::{
     ProviderCredentialState, ProviderCredentialStatePort, ProviderLeaseAcquisition,
@@ -585,9 +586,177 @@ async fn scheduled_refresh_persists_the_original_upstream_error_message() {
 }
 
 #[tokio::test]
+async fn scheduled_refresh_requires_confirmation_before_expiring_on_a_specific_401() {
+    enum ConfirmationOutcome {
+        Expired,
+        Deferred,
+        Refreshed,
+    }
+
+    let revoked = ResponseTemplate::new(401).set_body_json(serde_json::json!({
+        "error": {"code": "refresh_token_invalidated", "message": "Refresh token revoked."}
+    }));
+    for (confirmation, expected) in [
+        (revoked.clone(), ConfirmationOutcome::Expired),
+        (ResponseTemplate::new(401), ConfirmationOutcome::Deferred),
+        (
+            ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "access_token": "confirmed-access-token"
+            })),
+            ConfirmationOutcome::Refreshed,
+        ),
+    ] {
+        let store = Arc::new(MemoryAccountStore::default());
+        let server = MockServer::start().await;
+        let requests = AtomicUsize::new(0);
+        let first = revoked.clone();
+        Mock::given(method("POST"))
+            .and(path("/oauth/token"))
+            .respond_with(move |_: &wiremock::Request| {
+                if requests.fetch_add(1, Ordering::SeqCst) == 0 {
+                    first.clone()
+                } else {
+                    confirmation.clone()
+                }
+            })
+            .expect(2)
+            .mount(&server)
+            .await;
+        let account_id = "acct_confirm_unauthorized";
+        let now = SystemTime::now();
+        let expired_at = now
+            .checked_sub(Duration::from_secs(60))
+            .expect("past expiry");
+        seed_refreshable_account(&store, account_id, expired_at, None).await;
+        let before = store.account(account_id).expect("seeded account");
+        let service = refresh_service_with_token_endpoint(
+            &store,
+            &server,
+            Arc::new(crate::RecordingDiagnostics::default()),
+        );
+
+        let outcomes = service.refresh_due().await.expect("refresh cycle");
+        let current = store.account(account_id).expect("account after refresh");
+        match (expected, outcomes.as_slice()) {
+            (ConfirmationOutcome::Expired, [CodexCredentialRefreshOutcome::Invalidated { .. }]) => {
+                assert_eq!(current.credential_state(), CredentialState::Expired);
+                assert_eq!(
+                    current.last_error_reason(),
+                    Some(AccountErrorReason::CredentialExpired)
+                );
+                assert_eq!(current.last_error_message(), Some("Refresh token revoked."));
+                assert_eq!(current.revision(), before.revision());
+                assert!(service.refresh_due().await.expect("next scan").is_empty());
+            }
+            (ConfirmationOutcome::Deferred, [CodexCredentialRefreshOutcome::Transient { .. }]) => {
+                assert_eq!(current.credential_state(), CredentialState::Ready);
+                assert_eq!(
+                    current.access_token_expires_at(),
+                    before.access_token_expires_at()
+                );
+                assert_eq!(
+                    current.status_projection(now, None).error_reason,
+                    Some(AccountErrorReason::AccessTokenExpired)
+                );
+                assert!(current.next_refresh_at().is_some());
+            }
+            (ConfirmationOutcome::Refreshed, [CodexCredentialRefreshOutcome::Refreshed { .. }]) => {
+                assert_eq!(current.credential_state(), CredentialState::Ready);
+                assert!(current.revision().get() > before.revision().get());
+                assert!(current.next_refresh_at().is_none());
+            }
+            _ => panic!("unexpected refresh outcomes: {outcomes:?}"),
+        }
+    }
+}
+
+struct RotateAfterRefreshFailure(Arc<MemoryAccountStore>);
+
+#[async_trait]
+impl OperationalDiagnostics for RotateAfterRefreshFailure {
+    async fn record_failure(
+        &self,
+        failure: OperationalFailure,
+    ) -> Result<(), gateway_core::error::StoreError> {
+        let account = self
+            .0
+            .account(failure.account_id.as_ref().expect("account ID").as_str())
+            .expect("account before rotation");
+        self.0
+            .repository()
+            .rotate_refreshed_oauth_secret(
+                &account,
+                secret("newly-authorized-access-token"),
+                account.access_token_expires_at(),
+                None,
+                None,
+            )
+            .await
+            .expect("concurrent rotation");
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn scheduled_refresh_does_not_confirm_against_an_old_credential_revision() {
+    let store = Arc::new(MemoryAccountStore::default());
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/oauth/token"))
+        .respond_with(ResponseTemplate::new(401).set_body_json(serde_json::json!({
+            "error": {"code": "refresh_token_reused", "message": "Refresh token already used."}
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let account_id = "acct_replaced_during_refresh";
+    seed_refreshable_account(&store, account_id, SystemTime::now(), None).await;
+    let before = store.account(account_id).expect("seeded account");
+    let service = refresh_service_with_token_endpoint(
+        &store,
+        &server,
+        Arc::new(RotateAfterRefreshFailure(Arc::clone(&store))),
+    );
+
+    assert!(matches!(
+        service
+            .refresh_due()
+            .await
+            .expect("refresh cycle")
+            .as_slice(),
+        [CodexCredentialRefreshOutcome::Stale { .. }]
+    ));
+    let current = store.account(account_id).expect("rotated account");
+    assert_eq!(current.credential_state(), CredentialState::Ready);
+    assert!(current.revision().get() > before.revision().get());
+}
+
+fn refresh_service_with_token_endpoint(
+    store: &Arc<MemoryAccountStore>,
+    server: &MockServer,
+    diagnostics: Arc<dyn OperationalDiagnostics>,
+) -> CodexCredentialRefreshService {
+    CodexCredentialRefreshService::new(
+        store.repository(),
+        Arc::new(OpenAiTokenClient::new(
+            reqwest::Client::builder().no_proxy().build().unwrap(),
+            TokenClientConfig {
+                client_id: "test-public-client".to_owned(),
+                token_endpoint: format!("{}/oauth/token", server.uri()),
+            },
+            provider_openai::profile::CodexWireProfileState::new(Default::default()),
+            crate::support::runtime_policy(),
+        )),
+        Arc::new(RefreshLeases),
+        Arc::new(RefreshCredentialState),
+        MutableRuntimePolicy::new(Duration::from_secs(5 * 60)),
+        diagnostics,
+    )
+}
+
+#[tokio::test]
 async fn scheduled_refresh_persists_retryable_message_inside_the_two_hour_window() {
     let store = Arc::new(MemoryAccountStore::default());
-    let policy = MutableRuntimePolicy::new(Duration::from_secs(5 * 60));
     let upstream_message = "Invalid refresh token.";
     let server = MockServer::start().await;
     Mock::given(method("POST"))
@@ -602,23 +771,9 @@ async fn scheduled_refresh_persists_retryable_message_inside_the_two_hour_window
         .expect(1)
         .mount(&server)
         .await;
-    let service = CodexCredentialRefreshService::new(
-        store.repository(),
-        Arc::new(OpenAiTokenClient::new(
-            reqwest::Client::builder()
-                .no_proxy()
-                .build()
-                .expect("test HTTP client"),
-            TokenClientConfig {
-                client_id: "test-public-client".to_owned(),
-                token_endpoint: format!("{}/oauth/token", server.uri()),
-            },
-            provider_openai::profile::CodexWireProfileState::new(Default::default()),
-            crate::support::runtime_policy(),
-        )),
-        Arc::new(RefreshLeases),
-        Arc::new(RefreshCredentialState),
-        policy,
+    let service = refresh_service_with_token_endpoint(
+        &store,
+        &server,
         Arc::new(crate::RecordingDiagnostics::default()),
     );
     let account_id = "acct_retryable_unauthorized";
@@ -1067,4 +1222,235 @@ async fn scheduled_refresh_records_native_failure_once_and_keeps_retry_state() {
             .contains("PRIVATE_OAUTH_NATIVE_CAUSE")
     );
     assert!(!format!("{:?}", failures[0]).contains("PRIVATE_OAUTH_NATIVE_CAUSE"));
+}
+
+// ---------------------------------------------------------------------------
+// 401 恢复闭环：固定首次 401 截止窗 + 两小时恢复窗 + 租约繁忙回退兜底
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn no_exp_oauth_401_pins_first_deadline_and_does_not_extend_window() {
+    let store = Arc::new(MemoryAccountStore::default());
+    let account_id = "acct_no_exp";
+    // 无 exp（access_token_expires_at = None）的 OAuth 账号
+    let mut verified_account = profile("chatgpt-acct_no_exp");
+    verified_account.access_token_expires_at = None;
+    store
+        .seed_oauth_credential(ImportCodexOAuthCredential {
+            account_id: account_id.to_owned(),
+            name: account_id.to_owned(),
+            secret: secret("access-acct_no_exp"),
+            verified_account,
+            next_refresh_at: None,
+            enabled: true,
+        })
+        .await;
+    let account = store.account(account_id).expect("seeded account");
+    let repo = store.repository();
+
+    let t1 = SystemTime::now();
+    let first = repo
+        .record_oauth_access_token_rejected(&account, t1, None)
+        .await
+        .expect("first 401");
+    assert!(matches!(
+        first,
+        gateway_core::account::OAuthAccessTokenRejectedOutcome::RetainedForRefresh
+    ));
+    let after_first = store.account(account_id).expect("retained");
+    assert_eq!(after_first.credential_state(), CredentialState::Ready);
+    assert_eq!(
+        after_first.last_error_reason(),
+        Some(AccountErrorReason::AccessTokenExpired)
+    );
+    // 首次 401 截止点固定为 T1（无 exp -> 收敛到 T1）
+    let pinned = after_first
+        .access_token_expires_at()
+        .expect("expiry pinned");
+    let pinned_ms = pinned
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .unwrap()
+        .as_millis();
+    let t1_ms = t1.duration_since(SystemTime::UNIX_EPOCH).unwrap().as_millis();
+    assert_eq!(pinned_ms, t1_ms, "first 401 must pin expiry to its instant");
+
+    // 重复 401（稍晚 t2）绝不延长截止窗
+    let t2 = t1 + Duration::from_secs(60);
+    let second = repo
+        .record_oauth_access_token_rejected(&account, t2, Some("again".into()))
+        .await
+        .expect("second 401");
+    assert!(matches!(
+        second,
+        gateway_core::account::OAuthAccessTokenRejectedOutcome::RetainedForRefresh
+    ));
+    let after_second = store.account(account_id).expect("still retained");
+    assert_eq!(
+        after_second.access_token_expires_at().map(|t| t
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap()
+            .as_millis()),
+        Some(pinned_ms),
+        "repeated 401 must not extend the pinned deadline"
+    );
+}
+
+#[tokio::test]
+async fn future_exp_oauth_401_with_rotation_recovers_ready() {
+    let store = Arc::new(MemoryAccountStore::default());
+    let account_id = "acct_future_exp";
+    seed_refreshable_account(
+        &store,
+        account_id,
+        SystemTime::now() + Duration::from_secs(3600),
+        None,
+    )
+    .await;
+    let refresher = SingleUseRefresher::new();
+    let service = refresh_service(
+        &store,
+        Arc::clone(&refresher),
+        MutableRuntimePolicy::new(Duration::from_secs(5 * 60)),
+    );
+    let account = store.account(account_id).expect("seeded account");
+    let repo = store.repository();
+    let first = repo
+        .record_oauth_access_token_rejected(&account, SystemTime::now(), None)
+        .await
+        .expect("401");
+    assert!(matches!(
+        first,
+        gateway_core::account::OAuthAccessTokenRejectedOutcome::RetainedForRefresh
+    ));
+
+    // 即时刷新（RT 返回全新 AT/RT）恢复干净 Ready
+    let outcome = service
+        .refresh_rejected_access_token(
+            account.id().clone(),
+            store.account(account_id).unwrap().revision(),
+        )
+        .await
+        .expect("immediate refresh");
+    assert!(matches!(
+        outcome,
+        CodexCredentialRefreshOutcome::Refreshed { .. }
+    ));
+    let recovered = store.account(account_id).expect("recovered account");
+    assert_eq!(recovered.credential_state(), CredentialState::Ready);
+    assert_eq!(recovered.last_error_reason(), None);
+    assert_eq!(refresher.calls(), 1);
+}
+
+#[tokio::test]
+async fn future_exp_oauth_401_with_permanent_rejection_goes_terminal() {
+    let store = Arc::new(MemoryAccountStore::default());
+    let account_id = "acct_reject";
+    seed_refreshable_account(
+        &store,
+        account_id,
+        SystemTime::now() + Duration::from_secs(3600),
+        None,
+    )
+    .await;
+    let service = CodexCredentialRefreshService::new(
+        store.repository(),
+        Arc::new(FailingRefresher {
+            failure: RefreshFailure::InvalidGrant {
+                message: None,
+                upstream: None,
+            },
+        }),
+        Arc::new(RefreshLeases),
+        Arc::new(RefreshCredentialState),
+        MutableRuntimePolicy::new(Duration::from_secs(5 * 60)),
+        Arc::new(crate::RecordingDiagnostics::default()),
+    );
+    let account = store.account(account_id).expect("seeded account");
+    store
+        .repository()
+        .record_oauth_access_token_rejected(&account, SystemTime::now(), None)
+        .await
+        .expect("401");
+    let outcome = service
+        .refresh_rejected_access_token(
+            account.id().clone(),
+            store.account(account_id).unwrap().revision(),
+        )
+        .await
+        .expect("immediate refresh");
+    assert!(matches!(
+        outcome,
+        CodexCredentialRefreshOutcome::Invalidated { .. }
+    ));
+    let terminal = store.account(account_id).expect("terminal account");
+    assert_eq!(terminal.credential_state(), CredentialState::Expired);
+    assert_eq!(
+        terminal.last_error_reason(),
+        Some(AccountErrorReason::CredentialExpired)
+    );
+    // 终态后再次即时刷新被拒绝（Stale），不再发 RT
+    let again = service
+        .refresh_rejected_access_token(account.id().clone(), terminal.revision())
+        .await
+        .expect("second immediate refresh");
+    assert!(matches!(again, CodexCredentialRefreshOutcome::Stale { .. }));
+}
+
+#[tokio::test]
+async fn busy_refresh_lease_defers_and_scheduled_refresh_falls_back() {
+    let store = Arc::new(MemoryAccountStore::default());
+    let account_id = "acct_busy";
+    seed_refreshable_account(&store, account_id, SystemTime::now(), None).await;
+    let refresher = SingleUseRefresher::new();
+    let busy = Arc::new(BusyRefreshLeases);
+    let service = CodexCredentialRefreshService::new(
+        store.repository(),
+        Arc::clone(&refresher) as Arc<dyn TokenRefresher>,
+        busy,
+        Arc::new(RefreshCredentialState),
+        MutableRuntimePolicy::new(Duration::from_secs(5 * 60)),
+        Arc::new(crate::RecordingDiagnostics::default()),
+    );
+    let account = store.account(account_id).expect("seeded account");
+    store
+        .repository()
+        .record_oauth_access_token_rejected(&account, SystemTime::now(), None)
+        .await
+        .expect("401");
+
+    // 租约繁忙 -> LeaseUnavailable，不发 RT
+    let outcome = service
+        .refresh_rejected_access_token(account.id().clone(), account.revision())
+        .await
+        .expect("busy immediate refresh");
+    assert!(matches!(
+        outcome,
+        CodexCredentialRefreshOutcome::LeaseUnavailable { .. }
+    ));
+    assert_eq!(refresher.calls(), 0);
+}
+
+struct BusyRefreshLeases;
+
+impl ProviderLeasePort for BusyRefreshLeases {
+    fn load_state<'a>(
+        &'a self,
+        _: &'a ClientApiKeyId,
+        _: &'a ProviderKind,
+        _: &'a [ProviderAccountId],
+        _pool: gateway_core::provider_ports::ProviderConcurrencyPool,
+    ) -> BoxFuture<'a, Result<ProviderSchedulingState, ProviderStoreError>> {
+        Box::pin(async { panic!("scheduled credential refresh does not load scheduling state") })
+    }
+
+    fn try_acquire(
+        &self,
+        _request: ProviderLeaseRequest,
+    ) -> BoxFuture<'_, Result<ProviderLeaseAcquisition, ProviderStoreError>> {
+        Box::pin(async {
+            Ok(ProviderLeaseAcquisition::Busy {
+                retry_after: Some(Duration::from_millis(25)),
+            })
+        })
+    }
 }

@@ -7651,6 +7651,79 @@ fn larger_rotation_budget_reaches_a_healthy_account_after_four_failures() {
 }
 
 #[test]
+fn retry_prohibited_rate_limit_stops_at_first_attempt_even_with_spare_account_and_rotation_budget() {
+    let operation = generate_operation();
+    let route_plan = plan_with_policy(
+        &operation,
+        AccountSelectionPolicy::new(RotationStrategy::Smart, NonZeroU32::new(2).unwrap())
+            .with_max_account_rotations(3),
+    );
+    // 对照组：同一个可换号 429 在不带 with_retry_prohibited() 时会换到备用账号并成功（2 次出站）
+    let (control_coordinator, _, control_provider) = coordinator(vec![
+        Script::Stream {
+            account_id: ROTATION_TEST_ACCOUNTS[0],
+            items: vec![Err(ProviderError::new(
+                ProviderErrorKind::RateLimited,
+                UpstreamSendState::Sent,
+            )
+            .with_status(429)
+            .with_replay_safe()
+            .with_pre_delivery_retry())],
+        },
+        Script::Stream {
+            account_id: ROTATION_TEST_ACCOUNTS[1],
+            items: complete_stream(None),
+        },
+    ]);
+    let mut control_session = block_on(control_coordinator.start(
+        model_request(&operation, SystemTime::now() + Duration::from_secs(30)),
+        operation.clone(),
+        route_plan.clone(),
+        None,
+        None,
+        CancellationToken::new(),
+    ))
+    .unwrap();
+    block_on(control_session.collect_uncommitted()).unwrap();
+    assert_eq!(control_provider.contexts.lock().unwrap().len(), 2);
+
+    // 实验组：加上 with_retry_prohibited() 后硬门禁立即终止换号（严格 1 次出站）
+    let (prohibited_coordinator, _, prohibited_provider) = coordinator(vec![
+        Script::Stream {
+            account_id: ROTATION_TEST_ACCOUNTS[0],
+            items: vec![Err(ProviderError::new(
+                ProviderErrorKind::RateLimited,
+                UpstreamSendState::Sent,
+            )
+            .with_status(429)
+            .with_replay_safe()
+            .with_pre_delivery_retry()
+            .with_retry_prohibited())],
+        },
+        Script::Stream {
+            account_id: ROTATION_TEST_ACCOUNTS[1],
+            items: complete_stream(None),
+        },
+    ]);
+    let mut prohibited_session = block_on(prohibited_coordinator.start(
+        model_request(&operation, SystemTime::now() + Duration::from_secs(30)),
+        operation,
+        route_plan,
+        None,
+        None,
+        CancellationToken::new(),
+    ))
+    .unwrap();
+    let failure = block_on(prohibited_session.collect_uncommitted()).unwrap_err();
+    assert!(matches!(
+        failure,
+        EngineError::Provider(ref err)
+            if err.kind() == ProviderErrorKind::RateLimited && err.upstream_status() == Some(429)
+    ));
+    assert_eq!(prohibited_provider.contexts.lock().unwrap().len(), 1);
+}
+
+#[test]
 fn zero_rotation_budget_still_allows_retrying_the_same_account() {
     let operation = generate_operation();
     let route_plan = plan_with_policy(
