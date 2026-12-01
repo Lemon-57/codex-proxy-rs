@@ -17,6 +17,17 @@ pub(crate) const REFUSAL_DIAG_MAX_ENTRIES: usize = 512;
 pub(crate) const REFUSAL_DIAG_TTL: Duration = Duration::from_secs(6 * 3600);
 pub(crate) const REWRITE_PROFILE_VERSION: &str = "agy-sysuser-v1";
 
+pub(crate) const fn rewrite_profile_version(
+    compat: crate::transport::WireCompatOptions,
+) -> &'static str {
+    match (compat.force_upstream_sse, compat.normalize_wire_format) {
+        (false, false) => REWRITE_PROFILE_VERSION,
+        (true, false) => "agy-sysuser-v2-sse",
+        (false, true) => "agy-sysuser-v2-compat",
+        (true, true) => "agy-sysuser-v2-sse-compat",
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct RefusalGuardPolicy {
     pub shadow_enabled: bool,
@@ -221,11 +232,12 @@ impl GuardInputs {
     }
 
     /// 与选号后终端路径完全一致的键推导（租户回退客户端 Key 引用、操作名随流式标志）
-    pub(crate) fn key(
+    pub(crate) fn key_with_version(
         &self,
         client_key_ref: &str,
         pool: &str,
         final_model: &str,
+        rewrite_version: &str,
     ) -> GuardKeyMaterial {
         let tenant_scope = self.trusted_tenant.as_deref().unwrap_or(client_key_ref);
         let operation = if self.stream {
@@ -238,7 +250,7 @@ impl GuardInputs {
             pool,
             final_model,
             operation,
-            REWRITE_PROFILE_VERSION,
+            rewrite_version,
             &self.body,
         )
     }

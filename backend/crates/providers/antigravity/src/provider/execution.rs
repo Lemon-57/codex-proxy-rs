@@ -44,6 +44,8 @@ impl AntigravityProvider {
             super::affinity::session_key(request.operation(), ctx.client_api_key_ref(), &model);
         let search = request.candidate().uses_dedicated_web_search();
         let guard_policy = self.refusal_guard_policy;
+        let rewrite_version =
+            super::refusal_guard::rewrite_profile_version(self.tuning.wire_compat);
         // 选号前护栏：入站已是原生 GenAI 的生成请求在占用账号与并发租约前先判定，
         // 强制拒绝时零账号/配额查询、零租约占用
         let is_diagnostic_probe =
@@ -54,10 +56,11 @@ impl AntigravityProvider {
             && let Some(inputs) =
                 super::refusal_guard::GuardInputs::from_operation(request.operation())
         {
-            let key = inputs.key(
+            let key = inputs.key_with_version(
                 ctx.client_api_key_ref().as_str(),
                 self.kind.as_str(),
                 model.as_str(),
+                rewrite_version,
             );
             let probe_generation = match self
                 .refusal_guard
@@ -134,9 +137,11 @@ impl AntigravityProvider {
         let terminal_context = ctx.clone();
         let wire_compat = self.tuning.wire_compat;
         let account_pacing = self.tuning.account_pacing;
+        let sample_include_body = self.tuning.sample_capture_include_body;
         let pacer = self.pacer.clone();
         let sample_capture = self.sample_capture.clone();
         let selected_account_id = selected.account.id().clone();
+        let account_switched = selected.account_switch;
         ctx.execute_middleware(
             request.operation().clone(),
             self.kind.clone(),
@@ -195,7 +200,7 @@ impl AntigravityProvider {
                         provider_kind.as_str(),
                         model.as_str(),
                         guard_op_name,
-                        super::refusal_guard::REWRITE_PROFILE_VERSION,
+                        rewrite_version,
                         &body,
                     )
                 });
@@ -204,21 +209,50 @@ impl AntigravityProvider {
                 let pre_checked = pre_selection_guard.filter(|pre| {
                     guard_key.as_ref().is_some_and(|key| pre.matches(key))
                 });
-                // 显式会话沿用亲和键派生的上游会话；线协议兼容开启时，无会话请求按租户与模型
-                // 派生稳定会话标识，计数与搜索请求不携带
-                let derived_session_id = match affinity.as_ref() {
-                    Some(key) => Some(super::affinity::upstream_session_id(key)),
-                    None if wire_compat.normalize_wire_format && !counted && !search => {
-                        let scope = trusted_tenant.as_deref().unwrap_or(client_key_ref.as_str());
-                        let digest = super::refusal_guard::keyed_hmac_hex(
-                            "agy-session-fallback/v1",
-                            format!("{scope}\x1f{}", model.as_str()).as_bytes(),
-                        );
-                        gateway_core::provider_ports::ProviderSessionAffinityKey::try_new(digest)
+                // 会话标识按出站账号严格隔离，避免突发跨号分流时不同 Google 账号共享同一 sessionId；
+                // 计数、独立搜索和诊断探针均不携带会话标识
+                let derived_session_id = if counted || search || is_diagnostic_probe {
+                    None
+                } else {
+                    match affinity.as_ref() {
+                        Some(key) if !account_switched => {
+                            Some(super::affinity::upstream_session_id(key))
+                        }
+                        Some(key) => {
+                            let digest = super::refusal_guard::keyed_hmac_hex(
+                                "agy-session-switch/v1",
+                                format!(
+                                    "{}\x1f{}",
+                                    selected_account_id.as_str(),
+                                    key.expose_to_store()
+                                )
+                                .as_bytes(),
+                            );
+                            gateway_core::provider_ports::ProviderSessionAffinityKey::try_new(
+                                digest,
+                            )
                             .ok()
-                            .map(|key| super::affinity::upstream_session_id(&key))
+                            .map(|isolated| super::affinity::upstream_session_id(&isolated))
+                        }
+                        None if wire_compat.normalize_wire_format => {
+                            let scope = trusted_tenant.as_deref().unwrap_or(client_key_ref.as_str());
+                            let digest = super::refusal_guard::keyed_hmac_hex(
+                                "agy-session-fallback/v1",
+                                format!(
+                                    "{}\x1f{scope}\x1f{}",
+                                    selected_account_id.as_str(),
+                                    model.as_str()
+                                )
+                                .as_bytes(),
+                            );
+                            gateway_core::provider_ports::ProviderSessionAffinityKey::try_new(
+                                digest,
+                            )
+                            .ok()
+                            .map(|isolated| super::affinity::upstream_session_id(&isolated))
+                        }
+                        None => None,
                     }
-                    None => None,
                 };
                 let mode = if search {
                     crate::transport::GenerateMode::WebSearch
@@ -316,12 +350,21 @@ impl AntigravityProvider {
                                             provider_kind.as_str(),
                                             model.as_str(),
                                             guard_op_name,
-                                            super::refusal_guard::REWRITE_PROFILE_VERSION,
+                                            rewrite_version,
                                             &body,
                                         );
                                         &fallback_key
                                     }
                                 };
+                                let structural_summary =
+                                    super::refusal_guard::build_redacted_diagnostic_json(
+                                        model.as_str(),
+                                        guard_op_name,
+                                        "upstream_bare_429",
+                                        &body,
+                                        &key.content_hmac,
+                                        &key.tenant_hash,
+                                    );
                                 let redact_ref = redact_token.as_deref();
                                 capture.try_capture(&super::pacing::Bare429Sample {
                                     model: model.as_str(),
@@ -335,7 +378,9 @@ impl AntigravityProvider {
                                     upstream_error: recorded
                                         .raw_upstream_error()
                                         .map(gateway_core::error::RawUpstreamError::as_str),
+                                    structural_summary: &structural_summary,
                                     inbound_body: &body,
+                                    include_body: sample_include_body,
                                     redact: redact_ref.as_slice(),
                                 });
                             }

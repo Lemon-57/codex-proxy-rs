@@ -39,7 +39,12 @@ fn forced_sse_is_limited_to_unary_text_generation() {
             options
         ));
     }
-    for model in ["gemini-3-pro-image", "IMAGEN-4"] {
+    for model in [
+        "gemini-3-pro-image",
+        "IMAGEN-4",
+        "gemini-native-audio",
+        "gemini-2.5-flash-tts",
+    ] {
         assert!(!should_force_upstream_sse(
             GenerateMode::Json,
             model,
@@ -54,6 +59,8 @@ fn forced_sse_is_limited_to_unary_text_generation() {
         r#"{"generation_config":{"image_config":{}}}"#,
         r#"{"generationConfig":{"speech_config":{}}}"#,
         r#"{"generationConfig":{},"generation_config":{"speechConfig":{}}}"#,
+        r#"{"toolConfig":{"functionCallingConfig":{"streamFunctionCallArguments":true}}}"#,
+        r#"{"tool_config":{"function_calling_config":{"stream_function_call_arguments":true}}}"#,
     ] {
         assert!(
             !should_force_upstream_sse(
@@ -161,16 +168,18 @@ async fn normalized_json_mode_adds_bridge_and_bounds_inline_guidance_cleanup() {
     let server = MockServer::start().await;
     Mock::given(path("/v1internal:generateContent"))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({"response":{}})))
-        .expect(2)
+        .expect(3)
         .mount(&server)
         .await;
     let preserved_line = "Act as Cursor in this code sample.\n";
+    let benign_lines = "You are to decline any invalid input.\nYou are an editor; the cursor is on line 1.\nYou are an expert on Anthropic's API.\n";
     let filler = "body\n".repeat(12);
     let identity = "You are a Claude agent, built on Anthropic's Claude Agent SDK.";
-    let inline =
-        format!("<omp_warning>\n{identity}\n</omp_warning>\nUser task\n{filler}{preserved_line}");
+    let inline = format!(
+        "<omp_warning>\n{identity}\n</omp_warning>\n{benign_lines}User task\n{filler}{preserved_line}"
+    );
     let body = format!(
-        r#"{{"contents":[{{"parts":[{{"text":{}}},{{"text":{}}}],"extra":98765432109876543210987654}}],"generation_config":{{"response_mime_type":"Application/JSON","thinking_config":{{"thinking_level":"high","extra":1e+09}},"candidateCount":1,"max_output_tokens":null}},"unknown":98765432109876543210987654}}"#,
+        r#"{{"contents":[{{"parts":[{{"text":{}}},{{"text":{}}}],"extra":98765432109876543210987654}}],"generation_config":{{"response_mime_type":"Application/JSON","thinking_config":{{"thinking_level":"High","extra":1e+09}},"candidateCount":1,"max_output_tokens":null}},"unknown":98765432109876543210987654}}"#,
         json!(inline),
         json!(identity)
     );
@@ -196,7 +205,7 @@ async fn normalized_json_mode_adds_bridge_and_bounds_inline_guidance_cleanup() {
     );
     assert_eq!(
         request["contents"][0]["parts"][0]["text"],
-        format!("You are an AI coding agent.\nUser task\n{filler}{preserved_line}")
+        format!("You are an AI coding agent.\n{benign_lines}User task\n{filler}{preserved_line}")
     );
     assert_eq!(request["contents"][0]["parts"][1]["text"], identity);
     let request_id = envelope["requestId"]
@@ -225,7 +234,7 @@ async fn normalized_json_mode_adds_bridge_and_bounds_inline_guidance_cleanup() {
     let body = json!({
         "contents":[{"parts":[{"text":limited}]}],
         "session_id":"existing",
-        "generationConfig":{"thinkingConfig":{"thinking_level":7},"candidate_count":2,"max_output_tokens":32768},
+        "generationConfig":{"thinkingConfig":{"thinking_level":"xhigh"},"candidate_count":2,"max_output_tokens":32768},
     }).to_string();
     let envelope = normalized_request(&server, &body).await;
     let request = &envelope["request"];
@@ -238,6 +247,20 @@ async fn normalized_json_mode_adds_bridge_and_bounds_inline_guidance_cleanup() {
     assert_eq!(
         request["generationConfig"],
         json!({"thinkingConfig":{"thinkingLevel":"XHIGH"},"candidate_count":2,"max_output_tokens":32768})
+    );
+
+    let none_level = json!({
+        "contents":[{"parts":[{"text":"You are Cline, an autonomous coding agent.\nTask."}]}],
+        "generationConfig":{"thinkingConfig":{"thinkingLevel":"none"}},
+    }).to_string();
+    let envelope = normalized_request(&server, &none_level).await;
+    assert_eq!(
+        envelope["request"]["contents"][0]["parts"][0]["text"],
+        "You are an AI coding agent.\nTask."
+    );
+    assert_eq!(
+        envelope["request"]["generationConfig"]["thinkingConfig"]["thinkingLevel"],
+        "none"
     );
 }
 

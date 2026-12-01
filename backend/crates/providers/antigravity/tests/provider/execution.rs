@@ -1611,6 +1611,16 @@ async fn bare_429_soft_avoids_aggregates_forced_upstream_sse_and_falls_back_when
         assert!(fixture.store.cooldowns.lock().unwrap().is_empty());
         released(&fixture).await;
     }
+    let recorded = server.received_requests().await.unwrap();
+    let first_env: serde_json::Value = serde_json::from_slice(&recorded[0].body).unwrap();
+    let second_env: serde_json::Value = serde_json::from_slice(&recorded[1].body).unwrap();
+    let first_sid = first_env["request"]["sessionId"].as_str().unwrap();
+    let second_sid = second_env["request"]["sessionId"].as_str().unwrap();
+    assert!(!first_sid.is_empty() && !second_sid.is_empty());
+    assert_ne!(
+        first_sid, second_sid,
+        "fallback sessionId must be isolated per Google account"
+    );
     server.verify().await;
 }
 
@@ -1629,9 +1639,20 @@ async fn bare_429_sample_capture_deduplicates_caps_and_redacts_credentials() {
     Mock::given(method("POST"))
         .and(path("/v1internal:generateContent"))
         .respond_with(ResponseTemplate::new(429).set_body_raw(BARE_BODY, "application/json"))
-        .expect(4)
+        .expect(5)
         .mount(&server)
         .await;
+    let dir_redacted = tempfile::tempdir().unwrap();
+    let fixture_redacted = Fixture::with_accounts_and_tuning(
+        &server.uri(),
+        &["fixture"],
+        RuntimeTuningPolicy {
+            sample_capture_dir: Some(dir_redacted.path().to_path_buf()),
+            sample_capture_max: 1,
+            sample_capture_include_body: false,
+            ..Default::default()
+        },
+    );
     let dir = tempfile::tempdir().unwrap();
     let fixture = Fixture::with_accounts_and_tuning(
         &server.uri(),
@@ -1639,6 +1660,7 @@ async fn bare_429_sample_capture_deduplicates_caps_and_redacts_credentials() {
         RuntimeTuningPolicy {
             sample_capture_dir: Some(dir.path().to_path_buf()),
             sample_capture_max: 2,
+            sample_capture_include_body: true,
             ..Default::default()
         },
     );
@@ -1657,6 +1679,41 @@ async fn bare_429_sample_capture_deduplicates_caps_and_redacts_credentials() {
         ));
         ProviderRequest::new(op, candidate.clone())
     };
+
+    // 默认 include_body=false 时只落盘脱敏结构摘要，不含任何请求原文
+    let default_stream = fixture_redacted
+        .provider
+        .clone()
+        .execute(
+            request_with_text("secret-user-prompt-alpha token=fixture-access"),
+            context(frozen_profile(), CancellationToken::new()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        default_stream.try_collect::<Vec<_>>().await.unwrap_err().kind(),
+        ProviderErrorKind::RateLimited
+    );
+    released(&fixture_redacted).await;
+    let mut redacted_files = Vec::new();
+    for _ in 0..50 {
+        redacted_files = std::fs::read_dir(dir_redacted.path())
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("json"))
+            .collect();
+        if redacted_files.len() == 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(redacted_files.len(), 1);
+    let redacted_raw = std::fs::read_to_string(&redacted_files[0]).unwrap();
+    assert!(!redacted_raw.contains("secret-user-prompt-alpha"));
+    assert!(!redacted_raw.contains("fixture-access"));
+    let redacted_doc: serde_json::Value = serde_json::from_str(&redacted_raw).unwrap();
+    assert!(redacted_doc.get("inbound_body").is_none());
+    assert!(redacted_doc["structural_summary"].is_object());
 
     // 发送 2 次相同正文和 2 次不同正文，共 4 次裸 429 与 3 种不同内容指纹
     for text in [
@@ -1719,6 +1776,7 @@ async fn bare_429_sample_capture_deduplicates_caps_and_redacts_credentials() {
                 .is_some_and(|value| !value.is_empty())
         );
         assert!(doc["inbound_body"].is_object());
+        assert!(doc["structural_summary"].is_object());
     }
     assert_eq!(hmacs.len(), 2);
     server.verify().await;
@@ -1737,19 +1795,19 @@ async fn cancelling_during_account_pacing_wait_returns_not_sent_without_hitting_
                 "candidates": [{"content": {"parts": [{"text": "ok"}]}, "finishReason": "STOP"}]
             }
         })))
-        .expect(1)
+        .expect(2)
         .mount(&server)
         .await;
     let fixture = Fixture::with_accounts_and_tuning(
         &server.uri(),
         &["fixture"],
         RuntimeTuningPolicy {
-            account_pacing: Duration::from_secs(5),
+            account_pacing: Duration::from_millis(220),
             ..Default::default()
         },
     );
 
-    // 第 1 次请求立即发送并占用该账号未来 5s 的出站节拍槽
+    // 第 1 次请求立即发送并占用该账号未来 220ms 的出站节拍槽
     let first = fixture
         .provider
         .clone()
@@ -1763,7 +1821,7 @@ async fn cancelling_during_account_pacing_wait_returns_not_sent_without_hitting_
     assert!(events.iter().any(|event| event.has_client_event()));
     released(&fixture).await;
 
-    // 第 2 次请求进入节拍等待后取消，必须返回 Cancelled 且标记为未发送
+    // 第 2 次请求进入节拍等待后取消，必须返回 Cancelled、标记为未发送并回滚其预占槽位
     let cancel = CancellationToken::new();
     let mut second = fixture
         .provider
@@ -1774,7 +1832,7 @@ async fn cancelling_during_account_pacing_wait_returns_not_sent_without_hitting_
     let next = second.next();
     tokio::pin!(next);
     assert!(
-        tokio::time::timeout(Duration::from_millis(50), &mut next)
+        tokio::time::timeout(Duration::from_millis(40), &mut next)
             .await
             .is_err()
     );
@@ -1789,5 +1847,22 @@ async fn cancelling_during_account_pacing_wait_returns_not_sent_without_hitting_
     drop(second);
     released(&fixture).await;
     assert_eq!(server.received_requests().await.unwrap().len(), 1);
+
+    // 等待第 1 次请求原本的 220ms 窗口走完后，第 3 次请求应立即完成而不会被取消者推迟到 440ms
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let third_started = std::time::Instant::now();
+    let third = fixture
+        .provider
+        .clone()
+        .execute(
+            request(false),
+            context(frozen_profile(), CancellationToken::new()),
+        )
+        .await
+        .unwrap();
+    let third_events = third.try_collect::<Vec<_>>().await.unwrap();
+    assert!(third_events.iter().any(|event| event.has_client_event()));
+    assert!(third_started.elapsed() < Duration::from_millis(120));
+    released(&fixture).await;
     server.verify().await;
 }

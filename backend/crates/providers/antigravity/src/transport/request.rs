@@ -55,7 +55,10 @@ pub(super) fn request_body_with_options(
     let rewrite = || {
         let raw: &RawValue = serde_json::from_slice(body)?;
         let Fields(fields) = serde_json::from_str(raw.get())?;
-        let normalize = options.compat.normalize_wire_format && !count && instruction.is_some();
+        let normalize = options.compat.normalize_wire_format
+            && !count
+            && !options.is_diagnostic_probe
+            && instruction.is_some();
         let output_limit = options.default_max_output_tokens.unwrap_or(65_536);
         let has_contents = fields.iter().any(|(name, _)| name == "contents");
         let has_config = fields.iter().any(|(name, _)| is_generation_config(name));
@@ -490,14 +493,16 @@ fn normalize_generation_config(
 
 fn normalize_thinking_level(level: &Value) -> Option<&'static str> {
     if let Some(name) = level.as_str() {
-        return Some(match name {
+        let lower = name.trim().to_ascii_lowercase();
+        return Some(match lower.as_str() {
             "minimal" => "MINIMAL",
             "low" => "LOW",
             "medium" => "MEDIUM",
             "high" => "HIGH",
-            "xhigh" | "extra_high" => "EXTRA_HIGH",
+            "extra_high" => "EXTRA_HIGH",
+            "xhigh" => "XHIGH",
             "max" => "MAX",
-            "none" | "thinking_level_unspecified" => "THINKING_LEVEL_UNSPECIFIED",
+            "thinking_level_unspecified" => "THINKING_LEVEL_UNSPECIFIED",
             _ => return None,
         });
     }
@@ -776,23 +781,61 @@ fn is_omp_wrapper(lower: &str) -> bool {
 }
 
 fn is_third_party_agent_opener(lower: &str, normalize: bool) -> bool {
-    (lower.starts_with("you are ") || lower.starts_with("act as "))
-        && (lower.contains("codex cli")
-            || lower.contains("claude code")
-            || lower.contains("opencode")
-            || lower.contains("open code")
-            || (normalize
-                && [
-                    "claude agent",
-                    "anthropic",
-                    "hermes",
-                    "cursor",
-                    "windsurf",
-                    "cline",
-                    "roo code",
-                ]
-                .into_iter()
-                .any(|name| lower.contains(name))))
+    if !(lower.starts_with("you are ") || lower.starts_with("act as ")) {
+        return false;
+    }
+    if contains_ascii_phrase(lower, "codex cli")
+        || contains_ascii_phrase(lower, "claude code")
+        || contains_ascii_phrase(lower, "opencode")
+        || contains_ascii_phrase(lower, "open code")
+    {
+        return true;
+    }
+    if !normalize {
+        return false;
+    }
+    [
+        "claude agent",
+        "built on anthropic",
+        "built by anthropic",
+        "hermes agent",
+        "cursor agent",
+        "cursor ide",
+        "windsurf",
+        "roo code",
+    ]
+    .into_iter()
+    .any(|phrase| contains_ascii_phrase(lower, phrase))
+        || lower.starts_with("you are cline")
+            && lower
+                .as_bytes()
+                .get("you are cline".len())
+                .is_none_or(|b| !b.is_ascii_alphanumeric())
+        || lower.starts_with("act as cline")
+            && lower
+                .as_bytes()
+                .get("act as cline".len())
+                .is_none_or(|b| !b.is_ascii_alphanumeric())
+}
+
+fn contains_ascii_phrase(haystack: &str, phrase: &str) -> bool {
+    let bytes = haystack.as_bytes();
+    let needle = phrase.as_bytes();
+    if needle.is_empty() || needle.len() > bytes.len() {
+        return false;
+    }
+    let mut offset = 0;
+    while let Some(pos) = haystack[offset..].find(phrase) {
+        let start = offset + pos;
+        let end = start + needle.len();
+        let left_ok = start == 0 || !bytes[start - 1].is_ascii_alphanumeric();
+        let right_ok = end == bytes.len() || !bytes[end].is_ascii_alphanumeric();
+        if left_ok && right_ok {
+            return true;
+        }
+        offset = start + 1;
+    }
+    false
 }
 
 fn is_powered_by_opener(lower: &str) -> bool {

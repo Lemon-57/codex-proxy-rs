@@ -1315,3 +1315,103 @@ async fn five_layer_unknown_null_keys_release_instead_of_being_treated_as_pure_p
         }
     }
 }
+
+#[tokio::test]
+async fn aggregated_sse_preserves_distinct_signed_thoughts_usage_fields_and_blocked_feedback() {
+    let server = MockServer::start().await;
+    let sse_signed = [
+        json!({"response":{"responseId":"r-sig","candidates":[{"index":0,"content":{"role":"model","parts":[{"text":"step1","thought":true,"thoughtSignature":"sig-a"}]}}],"usageMetadata":{"promptTokenCount":12,"cachedContentTokenCount":4}}}),
+        json!({"response":{"candidates":[{"index":0,"content":{"role":"model","parts":[{"text":"step2","thought":true,"thoughtSignature":"sig-b"},{"text":"final"}]},"finishReason":"STOP"}],"promptFeedback":null,"usageMetadata":{"candidatesTokenCount":5,"totalTokenCount":17}}}),
+    ]
+    .iter()
+    .map(|f| format!("data: {f}\n\n"))
+    .collect::<String>();
+    Mock::given(method("GET"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(sse_signed, "text/event-stream"))
+        .mount(&server)
+        .await;
+    let resp = reqwest::get(server.uri()).await.unwrap();
+    let events = transport::events_from_upstream(
+        resp,
+        transport::ResponseContext {
+            stream: false,
+            model: UpstreamModelId::new("claude-opus-4-6-thinking").unwrap(),
+            deadline: Deadline::default(),
+            cancel: CancellationToken::new(),
+            token: "tok".into(),
+            pricing: None,
+            started_at: std::time::Instant::now(),
+        },
+        true,
+    )
+    .try_collect::<Vec<_>>()
+    .await
+    .unwrap();
+    let mut validator = EventSequenceValidator::default();
+    for fact in events.iter().flat_map(|event| event.canonical_facts()) {
+        validator.observe(fact).unwrap();
+    }
+    validator.finish().unwrap();
+    let wire = events
+        .iter()
+        .find_map(|event| event.wire_event())
+        .unwrap()
+        .raw_json_body()
+        .unwrap();
+    let merged: serde_json::Value = serde_json::from_slice(wire).unwrap();
+    let parts = merged["candidates"][0]["content"]["parts"]
+        .as_array()
+        .unwrap();
+    assert_eq!(parts.len(), 3);
+    assert_eq!(parts[0]["thoughtSignature"], "sig-a");
+    assert_eq!(parts[1]["thoughtSignature"], "sig-b");
+    assert_eq!(parts[2]["text"], "final");
+    assert_eq!(merged["usageMetadata"]["promptTokenCount"], 12);
+    assert_eq!(merged["usageMetadata"]["cachedContentTokenCount"], 4);
+    assert_eq!(merged["usageMetadata"]["candidatesTokenCount"], 5);
+
+    server.reset().await;
+    let sse_blocked = [
+        json!({"response":{"responseId":"r-blk","promptFeedback":{"blockReason":"SAFETY"}}}),
+        json!({"response":{"promptFeedback":null,"usageMetadata":{"promptTokenCount":9}}}),
+    ]
+    .iter()
+    .map(|f| format!("data: {f}\n\n"))
+    .collect::<String>();
+    Mock::given(method("GET"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(sse_blocked, "text/event-stream"))
+        .mount(&server)
+        .await;
+    let resp = reqwest::get(server.uri()).await.unwrap();
+    let blocked_events = transport::events_from_upstream(
+        resp,
+        transport::ResponseContext {
+            stream: false,
+            model: UpstreamModelId::new("gemini-4-hydrogen").unwrap(),
+            deadline: Deadline::default(),
+            cancel: CancellationToken::new(),
+            token: "tok".into(),
+            pricing: None,
+            started_at: std::time::Instant::now(),
+        },
+        true,
+    )
+    .try_collect::<Vec<_>>()
+    .await
+    .unwrap();
+    let blocked_wire = blocked_events
+        .iter()
+        .find_map(|event| event.wire_event())
+        .unwrap()
+        .raw_json_body()
+        .unwrap();
+    let blocked_json: serde_json::Value = serde_json::from_slice(blocked_wire).unwrap();
+    assert_eq!(blocked_json["promptFeedback"]["blockReason"], "SAFETY");
+    assert!(blocked_events.iter().flat_map(|e| e.canonical_facts()).any(|f| {
+        matches!(
+            f,
+            GatewayEvent::Completed(meta)
+                if meta.finish_reason() == Some(gateway_core::event::FinishReason::ContentFilter)
+        )
+    }));
+}

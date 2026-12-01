@@ -21,6 +21,7 @@ use std::{
 // 账号时间戳表超过该规模时顺手清理陈旧条目，保证进程内状态有界
 const PACER_PRUNE_THRESHOLD: usize = 1024;
 const PACER_STALE_AFTER: Duration = Duration::from_secs(600);
+const PACER_MAX_BACKLOG_SLOTS: u32 = 8;
 // 单条诊断样本的入站正文上限，超出直接跳过，避免内存目录膨胀
 const SAMPLE_MAX_INBOUND_BYTES: usize = 2 * 1024 * 1024;
 // 非 JSON 正文仅保留前缀，避免把大段二进制写入诊断目录
@@ -34,6 +35,7 @@ pub(crate) struct RuntimeTuningPolicy {
     pub(crate) account_pacing: Duration,
     pub(crate) sample_capture_dir: Option<PathBuf>,
     pub(crate) sample_capture_max: usize,
+    pub(crate) sample_capture_include_body: bool,
 }
 
 impl RuntimeTuningPolicy {
@@ -75,6 +77,7 @@ impl RuntimeTuningPolicy {
             account_pacing: Duration::from_millis(parse_u64("CPR_AGY_ACCOUNT_PACING_MS", 0)),
             sample_capture_dir,
             sample_capture_max,
+            sample_capture_include_body: parse_bool("CPR_AGY_BARE429_SAMPLE_INCLUDE_BODY", false),
         }
     }
 }
@@ -149,7 +152,7 @@ impl AccountPacer {
         note(&self.last_bare_429_at, account, now);
     }
 
-    /// 同一账号的上游发送按固定间隔串行占用时间槽；等待期间尚未发送任何字节
+    /// 同一账号的上游发送按固定间隔串行占用时间槽；等待期间取消或超时会回滚尾槽位
     pub(crate) async fn wait_turn(
         &self,
         account: &ProviderAccountId,
@@ -160,27 +163,55 @@ impl AccountPacer {
         if pacing.is_zero() {
             return Ok(());
         }
-        let wait_until = {
+        let (wait_until, base_allowed, reserved_next) = {
             let now = Instant::now();
+            let max_horizon = now + pacing.saturating_mul(PACER_MAX_BACKLOG_SLOTS);
             let mut guard = lock(&self.next_allowed_at);
-            let scheduled = guard.get(account).copied().unwrap_or(now).max(now);
-            guard.insert(account.clone(), scheduled + pacing);
+            let base = guard.get(account).copied().unwrap_or(now).max(now);
+            let scheduled = base.min(max_horizon);
+            let reserved = scheduled + pacing;
+            guard.insert(account.clone(), reserved);
             prune_stale(&mut guard, now);
-            (scheduled > now).then_some(tokio::time::Instant::from_std(scheduled))
+            (
+                (scheduled > now).then_some(tokio::time::Instant::from_std(scheduled)),
+                base,
+                reserved,
+            )
         };
         if let Some(target) = wait_until {
-            tokio::select! {
+            let interrupted = tokio::select! {
                 biased;
-                () = cancel.cancelled() => return Err(unsent(Kind::Cancelled)),
-                () = deadline.wait() => return Err(unsent(Kind::Timeout)),
-                () = tokio::time::sleep_until(target) => {}
+                () = cancel.cancelled() => Some(Kind::Cancelled),
+                () = deadline.wait() => Some(Kind::Timeout),
+                () = tokio::time::sleep_until(target) => None,
+            };
+            if let Some(kind) = interrupted {
+                self.rollback_turn(account, base_allowed, reserved_next);
+                return Err(unsent(kind));
             }
         }
         Ok(())
     }
+
+    fn rollback_turn(
+        &self,
+        account: &ProviderAccountId,
+        base_allowed: Instant,
+        reserved_next: Instant,
+    ) {
+        let now = Instant::now();
+        let mut guard = lock(&self.next_allowed_at);
+        if guard.get(account).copied() == Some(reserved_next) {
+            if base_allowed > now {
+                guard.insert(account.clone(), base_allowed);
+            } else {
+                guard.remove(account);
+            }
+        }
+    }
 }
 
-/// 一次精确裸 429 的脱敏诊断事实，不含任何凭据或客户端请求头
+/// 一次精确裸 429 的诊断事实；原文仅在显式开启时写入且写前抹去凭据
 pub(crate) struct Bare429Sample<'a> {
     pub(crate) model: &'a str,
     pub(crate) account_id: &'a str,
@@ -191,7 +222,9 @@ pub(crate) struct Bare429Sample<'a> {
     pub(crate) content_hmac: &'a str,
     pub(crate) upstream_status: Option<u16>,
     pub(crate) upstream_error: Option<&'a str>,
+    pub(crate) structural_summary: &'a str,
     pub(crate) inbound_body: &'a [u8],
+    pub(crate) include_body: bool,
     /// 写盘前从整份样本中抹去的敏感字符串，例如本次请求使用的访问令牌
     pub(crate) redact: &'a [&'a str],
 }
@@ -275,11 +308,8 @@ fn hmac_prefix(content_hmac: &str) -> String {
 }
 
 fn render(sample: &Bare429Sample<'_>) -> Option<Vec<u8>> {
-    let inbound_body = serde_json::from_slice::<Value>(sample.inbound_body).unwrap_or_else(|_| {
-        let end = sample.inbound_body.len().min(SAMPLE_TEXT_PREFIX_BYTES);
-        Value::String(String::from_utf8_lossy(&sample.inbound_body[..end]).into_owned())
-    });
-    let document = json!({
+    let summary = serde_json::from_str::<Value>(sample.structural_summary).unwrap_or(Value::Null);
+    let mut document = json!({
         "ts": unix_seconds(),
         "model": sample.model,
         "account_id": sample.account_id,
@@ -291,8 +321,18 @@ fn render(sample: &Bare429Sample<'_>) -> Option<Vec<u8>> {
         "content_hmac": sample.content_hmac,
         "upstream_status": sample.upstream_status,
         "upstream_error": sample.upstream_error,
-        "inbound_body": inbound_body,
+        "structural_summary": summary,
     });
+    if sample.include_body
+        && let Some(obj) = document.as_object_mut()
+    {
+        let inbound_body =
+            serde_json::from_slice::<Value>(sample.inbound_body).unwrap_or_else(|_| {
+                let end = sample.inbound_body.len().min(SAMPLE_TEXT_PREFIX_BYTES);
+                Value::String(String::from_utf8_lossy(&sample.inbound_body[..end]).into_owned())
+            });
+        obj.insert("inbound_body".to_owned(), inbound_body);
+    }
     let mut text = serde_json::to_string_pretty(&document).ok()?;
     for secret in sample.redact.iter().filter(|secret| !secret.is_empty()) {
         if text.contains(secret) {
@@ -302,11 +342,13 @@ fn render(sample: &Bare429Sample<'_>) -> Option<Vec<u8>> {
     Some(text.into_bytes())
 }
 
-// 先写同目录临时文件并落盘，再原子改名，读者不会看到半份样本
+// 先写同目录临时文件并落盘，再原子改名；仅对新建目录设置 0700，绝不修改既有父目录权限
 fn write_atomically(dir: &Path, file_name: &str, payload: &[u8]) -> std::io::Result<()> {
+    #[cfg(unix)]
+    let existed = dir.exists();
     std::fs::create_dir_all(dir)?;
     #[cfg(unix)]
-    {
+    if !existed {
         use std::os::unix::fs::PermissionsExt as _;
         std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
     }

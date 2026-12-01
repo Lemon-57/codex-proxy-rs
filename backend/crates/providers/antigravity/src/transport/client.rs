@@ -265,12 +265,17 @@ impl CloudCodeClient {
                 Some(self.system_instruction.as_ref())
             }
         };
+        let body_options = if mode == GenerateMode::WebSearch {
+            super::GenerateRequestOptions::default()
+        } else {
+            options
+        };
         let request = super::request::request_body_with_options(
             body,
             instruction,
             false,
             Some(model),
-            options,
+            body_options,
         )?;
         let request = if matches!(mode, GenerateMode::Json | GenerateMode::Stream)
             && model.starts_with("claude-")
@@ -284,7 +289,9 @@ impl CloudCodeClient {
             mode,
             GenerateMode::Stream | GenerateMode::Chat { stream: true }
         ) || super::should_force_upstream_sse(mode, model, body, options);
-        let cascade_id = (options.compat.normalize_wire_format && mode != GenerateMode::WebSearch)
+        let cascade_id = (options.compat.normalize_wire_format
+            && !options.is_diagnostic_probe
+            && mode != GenerateMode::WebSearch)
             .then(uuid::Uuid::now_v7);
         let send_once = |payload: &RawValue| {
             let (send, media) = if upstream_sse {

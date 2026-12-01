@@ -223,6 +223,23 @@ impl GenerateContentAggregate {
                         self.fields.entry(key).or_insert(field);
                     }
                 }
+                "usageMetadata" => {
+                    if let Value::Object(incoming) = field {
+                        let target = self
+                            .fields
+                            .entry(key)
+                            .or_insert_with(|| Value::Object(Map::new()));
+                        if let Some(target_map) = target.as_object_mut() {
+                            for (u_key, u_val) in incoming {
+                                if !u_val.is_null() {
+                                    target_map.insert(u_key, u_val);
+                                }
+                            }
+                        } else {
+                            *target = Value::Object(incoming);
+                        }
+                    }
+                }
                 "candidates" => match field {
                     Value::Array(candidates) => {
                         self.saw_candidates = true;
@@ -240,6 +257,7 @@ impl GenerateContentAggregate {
                     Value::Null => (),
                     _ => return None,
                 },
+                _ if field.is_null() => (),
                 _ => {
                     self.fields.insert(key, field);
                 }
@@ -346,6 +364,9 @@ fn merge_part(parts: &mut Vec<Value>, part: Value) {
             }
         } else if is_text_fields(previous)
             && is_thought(previous.get("thought")) == is_thought(part.get("thought"))
+            && !(nonempty_signature(previous)
+                .zip(signature)
+                .is_some_and(|((_, prev_sig), (_, next_sig))| prev_sig != next_sig))
         {
             if let Some(Value::String(current)) = previous.get_mut("text") {
                 current.push_str(text);
