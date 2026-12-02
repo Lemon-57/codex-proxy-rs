@@ -607,7 +607,7 @@ async fn draft2020_prefix_items_tuple_items_and_const_are_sanitized() {
 }
 
 #[tokio::test]
-async fn cloud_code_tool_parameters_preserve_properties_and_normalize_exclusive_bounds() {
+async fn cloud_code_tool_schema_uses_json_schema_for_strict_constraints() {
     let server = MockServer::start().await;
     Mock::given(path("/v1internal:generateContent"))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({"response":{}})))
@@ -622,12 +622,14 @@ async fn cloud_code_tool_parameters_preserve_properties_and_normalize_exclusive_
     let body = br#"{
         "contents": [],
         "tools": [{"functionDeclarations": [
-            {"name":"inspect", "parameters":{"type":"object", "properties":{
-                "propertyNames":{"type":"object", "property\u004eames":{"minLength":1}},
-                "exclusiveMinimum":{"type":"integer", "exclusiveMinimum":-1.25, "exclusiveMaximum":4, "minimum":0},
-                "branch":{"anyOf":[{"type":"integer","exclusiveMinimum":2}, {"type":"number","exclusiveMinimum":1.2}]},
-                "huge":{"type":"integer","exclusiveMinimum":18446744073709551615}
-            }, "required":["propertyNames","exclusiveMinimum"]}},
+            {"name":"inspect", "parameters":{"type":"OBJECT", "properties":{
+                "labels":{"type":"OBJECT", "property\u004eames":{"pattern":"^[a-z]+$"}},
+                "limit":{"any_of":[{"type":"INTEGER","exclusiveMinimum":1.9999999999999999}, {"type":"NUMBER","exclusiveMaximum":1.2}]},
+                "nullable_name":{"type":"STRING","nullable":true,"min_length":"1"},
+                "old_bound":{"type":"INTEGER","minimum":3,"exclusiveMinimum":true},
+                "huge":{"type":"INTEGER","exclusiveMinimum":18446744073709551615}
+            }, "required":["labels","limit"]}},
+            {"name":"valid", "parameters":{"type":"OBJECT","properties":{"propertyNames":{"type":"STRING"}}}},
             {"name":"raw", "parametersJsonSchema":{"type":"integer", "exclusiveMinimum":2}}
         ]}]
     }"#;
@@ -638,19 +640,23 @@ async fn cloud_code_tool_parameters_preserve_properties_and_normalize_exclusive_
     let requests = server.received_requests().await.unwrap();
     let envelope: serde_json::Value = serde_json::from_slice(&requests[0].body).unwrap();
     let declarations = &envelope["request"]["tools"][0]["functionDeclarations"];
+    assert!(declarations[0].get("parameters").is_none());
+    let expected: serde_json::Value = serde_json::from_str(r#"{
+        "type":"object", "properties":{
+            "labels":{"type":"object","propertyNames":{"pattern":"^[a-z]+$"}},
+            "limit":{"anyOf":[{"type":"integer","exclusiveMinimum":1.9999999999999999}, {"type":"number","exclusiveMaximum":1.2}]},
+            "nullable_name":{"anyOf":[{"type":"string","minLength":1},{"type":"null"}]},
+            "old_bound":{"type":"integer","exclusiveMinimum":3},
+            "huge":{"type":"integer","exclusiveMinimum":18446744073709551615}
+        }, "required":["labels","limit"]
+    }"#).unwrap();
+    assert_eq!(declarations[0]["parametersJsonSchema"], expected);
     assert_eq!(
-        declarations[0]["parameters"],
-        json!({
-            "type":"object", "properties":{
-                "propertyNames":{"type":"object"},
-                "exclusiveMinimum":{"type":"integer", "minimum":0, "maximum":3},
-                "branch":{"anyOf":[{"type":"integer","minimum":3}, {"type":"number","minimum":1.2}]},
-                "huge":{"type":"integer","minimum":u64::MAX}
-            }, "required":["propertyNames","exclusiveMinimum"]
-        })
+        declarations[1]["parameters"],
+        json!({"type":"OBJECT","properties":{"propertyNames":{"type":"STRING"}}})
     );
     assert_eq!(
-        declarations[1]["parametersJsonSchema"],
+        declarations[2]["parametersJsonSchema"],
         json!({"type":"integer", "exclusiveMinimum":2})
     );
 }

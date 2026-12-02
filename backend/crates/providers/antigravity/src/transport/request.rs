@@ -223,10 +223,19 @@ fn sanitize_recursive_tool_schemas(
                     if let Some(schema) = decl_obj.get_mut(schema_key) {
                         changed |= flatten_recursive_json_schema(schema);
                         changed |= sanitize_draft2020_schema_keywords(schema);
-                        if schema_key == "parameters" {
-                            changed |= sanitize_cloud_code_parameter_schema(schema);
-                        }
                     }
+                }
+                // 这三个关键字属于 JSON Schema，Cloud Code 的 ProtoJSON Schema 无法表达
+                if !decl_obj.contains_key("parametersJsonSchema")
+                    && !decl_obj.contains_key("parameters_json_schema")
+                    && decl_obj
+                        .get("parameters")
+                        .is_some_and(requires_json_tool_schema)
+                    && let Some(mut schema) = decl_obj.remove("parameters")
+                {
+                    normalize_tool_schema_dialect(&mut schema);
+                    decl_obj.insert("parametersJsonSchema".to_owned(), schema);
+                    changed = true;
                 }
             }
         }
@@ -237,102 +246,137 @@ fn sanitize_recursive_tool_schemas(
     serde_json::value::to_raw_value(&tools).map(Some)
 }
 
-fn sanitize_cloud_code_parameter_schema(schema: &mut serde_json::Value) -> bool {
-    let Some(schema) = schema.as_object_mut() else {
-        return false;
-    };
-    // ProtoJSON Schema 不支持这些关键字，属性名本身仍属于调用方
-    let mut changed = schema.remove("propertyNames").is_some();
-    let integer = schema
-        .get("type")
-        .and_then(serde_json::Value::as_str)
-        .is_some_and(|kind| kind.eq_ignore_ascii_case("integer"));
-    for (exclusive, inclusive, lower) in [
-        ("exclusiveMinimum", "minimum", true),
-        ("exclusiveMaximum", "maximum", false),
-    ] {
-        let Some(value) = schema.get(exclusive) else {
-            continue;
-        };
-        let Some(bound) = value.as_f64() else {
-            // Draft 4 的 true 表示已有 minimum 或 maximum 为独占边界
-            if let Some(excludes_equality) = value.as_bool() {
-                let replacement = excludes_equality
-                    .then(|| schema.get(inclusive).and_then(serde_json::Value::as_f64))
-                    .flatten()
-                    .and_then(|bound| integer_bound(bound, integer, lower));
-                schema.remove(exclusive);
-                if let Some(replacement) = replacement {
-                    schema.insert(inclusive.to_owned(), replacement.into());
-                }
-                changed = true;
-            }
-            continue;
-        };
-        let replacement = integer_bound(bound, integer, lower);
-        let limit = replacement.map_or(bound, |value| value as f64);
-        let existing_is_stricter = schema
-            .get(inclusive)
-            .and_then(serde_json::Value::as_f64)
-            .is_some_and(|existing| {
-                if lower {
-                    existing >= limit
-                } else {
-                    existing <= limit
-                }
-            });
-        let value = schema.remove(exclusive).expect("read above");
-        if !existing_is_stricter {
-            schema.insert(inclusive.to_owned(), replacement.map_or(value, Into::into));
-        }
-        changed = true;
-    }
-    // 只沿 Schema 子节点走，避开 enum/default 等任意 JSON 值和 properties 的键
-    for (key, value) in schema {
-        match key.as_str() {
-            "properties" | "patternProperties" | "$defs" | "definitions" | "dependentSchemas" => {
-                if let Some(children) = value.as_object_mut() {
-                    for child in children.values_mut() {
-                        changed |= sanitize_cloud_code_parameter_schema(child);
-                    }
-                }
-            }
-            "anyOf" | "allOf" | "oneOf" | "any_of" | "all_of" | "one_of" | "prefixItems" => {
-                if let Some(children) = value.as_array_mut() {
-                    for child in children {
-                        changed |= sanitize_cloud_code_parameter_schema(child);
-                    }
-                }
-            }
-            "items"
-            | "additionalProperties"
-            | "additional_properties"
-            | "contains"
-            | "not"
-            | "if"
-            | "then"
-            | "else"
-            | "unevaluatedItems"
-            | "unevaluatedProperties" => {
-                changed |= sanitize_cloud_code_parameter_schema(value);
-            }
-            _ => {}
-        }
-    }
-    changed
+enum ToolSchemaChildren {
+    Map,
+    List,
+    Single,
 }
 
-fn integer_bound(bound: f64, integer: bool, lower: bool) -> Option<i64> {
-    // Cloud Code 的 minimum/maximum 是 double，逐一递增只在精确整数范围内可表达
-    const EXACT_LIMIT: f64 = (1_u64 << 53) as f64;
-    if !integer || bound.abs() >= EXACT_LIMIT {
-        return None;
-    }
-    Some(if lower {
-        bound.floor() as i64 + 1
-    } else {
-        bound.ceil() as i64 - 1
+// 属性映射的键是业务参数名，枚举值和默认值也不是 Schema 节点
+fn tool_schema_children(keyword: &str) -> Option<ToolSchemaChildren> {
+    use ToolSchemaChildren::{List, Map, Single};
+    Some(match keyword {
+        "properties" | "patternProperties" | "$defs" | "definitions" | "dependentSchemas" => Map,
+        "anyOf" | "allOf" | "oneOf" | "any_of" | "all_of" | "one_of" | "prefixItems" => List,
+        "items"
+        | "additionalProperties"
+        | "additional_properties"
+        | "contains"
+        | "not"
+        | "propertyNames"
+        | "if"
+        | "then"
+        | "else"
+        | "unevaluatedItems"
+        | "unevaluatedProperties" => Single,
+        _ => return None,
     })
+}
+
+fn requires_json_tool_schema(schema: &serde_json::Value) -> bool {
+    let Some(schema) = schema.as_object() else {
+        return false;
+    };
+    schema.contains_key("propertyNames")
+        || schema.contains_key("exclusiveMinimum")
+        || schema.contains_key("exclusiveMaximum")
+        || schema
+            .iter()
+            .any(|(key, value)| match tool_schema_children(key) {
+                Some(ToolSchemaChildren::Map) => value
+                    .as_object()
+                    .is_some_and(|children| children.values().any(requires_json_tool_schema)),
+                Some(ToolSchemaChildren::List) => value
+                    .as_array()
+                    .is_some_and(|children| children.iter().any(requires_json_tool_schema)),
+                Some(ToolSchemaChildren::Single) => requires_json_tool_schema(value),
+                None => false,
+            })
+}
+
+fn normalize_tool_schema_dialect(schema: &mut serde_json::Value) {
+    use serde_json::{Value, json};
+    let Some(fields) = schema.as_object_mut() else {
+        return;
+    };
+    for (legacy, standard) in [
+        ("any_of", "anyOf"),
+        ("all_of", "allOf"),
+        ("one_of", "oneOf"),
+        ("additional_properties", "additionalProperties"),
+        ("min_items", "minItems"),
+        ("max_items", "maxItems"),
+        ("min_length", "minLength"),
+        ("max_length", "maxLength"),
+        ("min_properties", "minProperties"),
+        ("max_properties", "maxProperties"),
+        ("property_ordering", "propertyOrdering"),
+    ] {
+        if let Some(value) = fields.remove(legacy) {
+            fields.entry(standard.to_owned()).or_insert(value);
+        }
+    }
+    if let Some(Value::String(kind)) = fields.get_mut("type") {
+        let lower = kind.to_ascii_lowercase();
+        if matches!(
+            lower.as_str(),
+            "object" | "array" | "string" | "integer" | "number" | "boolean" | "null"
+        ) {
+            *kind = lower;
+        }
+    }
+    // ProtoJSON 允许这些整数计数使用字符串，JSON Schema 的约束必须是数字
+    for name in [
+        "minItems",
+        "maxItems",
+        "minLength",
+        "maxLength",
+        "minProperties",
+        "maxProperties",
+    ] {
+        if let Some(value) = fields.get_mut(name)
+            && let Some(number) = value.as_str().and_then(|text| text.parse::<u64>().ok())
+        {
+            *value = number.into();
+        }
+    }
+    // 旧稿的布尔独占标记转换为数值关键字，保留十进制数字的原始表示
+    for (exclusive, inclusive) in [
+        ("exclusiveMinimum", "minimum"),
+        ("exclusiveMaximum", "maximum"),
+    ] {
+        if let Some(excludes_equality) = fields.get(exclusive).and_then(Value::as_bool) {
+            fields.remove(exclusive);
+            if excludes_equality
+                && fields.get(inclusive).is_some_and(Value::is_number)
+                && let Some(bound) = fields.remove(inclusive)
+            {
+                fields.insert(exclusive.to_owned(), bound);
+            }
+        }
+    }
+    for (key, value) in fields.iter_mut() {
+        match tool_schema_children(key) {
+            Some(ToolSchemaChildren::Map) => {
+                if let Some(children) = value.as_object_mut() {
+                    children
+                        .values_mut()
+                        .for_each(normalize_tool_schema_dialect);
+                }
+            }
+            Some(ToolSchemaChildren::List) => {
+                if let Some(children) = value.as_array_mut() {
+                    children.iter_mut().for_each(normalize_tool_schema_dialect);
+                }
+            }
+            Some(ToolSchemaChildren::Single) => normalize_tool_schema_dialect(value),
+            None => {}
+        }
+    }
+    if fields.remove("nullable").and_then(|value| value.as_bool()) == Some(true) {
+        let non_null = std::mem::take(schema);
+        *schema = json!({"anyOf": [non_null, {"type": "null"}]});
+    }
 }
 
 fn sanitize_draft2020_schema_keywords(node: &mut serde_json::Value) -> bool {

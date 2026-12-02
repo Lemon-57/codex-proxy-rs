@@ -276,8 +276,10 @@ fn unsupported_tool_schema(body: &str) -> bool {
                     .strip_prefix("Invalid JSON payload received. Unknown name \"")
                     .and_then(|rest| rest.split_once("\" at '"))
                     .is_some_and(|(name, rest)| {
-                        matches!(name, "propertyNames" | "exclusiveMinimum" | "exclusiveMaximum")
-                            && rest.strip_suffix("': Cannot find field.") == Some(path)
+                        matches!(
+                            name,
+                            "propertyNames" | "exclusiveMinimum" | "exclusiveMaximum"
+                        ) && rest.strip_suffix("': Cannot find field.") == Some(path)
                     })
             })
         })
