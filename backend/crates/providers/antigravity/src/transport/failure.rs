@@ -219,7 +219,68 @@ fn attach_body(error: ProviderError, body: &str, token: &str) -> ProviderError {
     } else {
         body.to_owned()
     };
+    let error = if error.upstream_status() == Some(400)
+        && end == body.len()
+        && unsupported_tool_schema(body)
+    {
+        error.with_client_visible_upstream_error(ClientVisibleUpstreamError::new(
+            "A Gemini tool parameter schema uses propertyNames, exclusiveMinimum, or exclusiveMaximum in an unsupported location.",
+            Some("unsupported_tool_schema".to_owned()),
+            None,
+        ))
+    } else {
+        error
+    };
     error.with_raw_upstream_error(RawUpstreamError::new(text))
+}
+
+fn unsupported_tool_schema(body: &str) -> bool {
+    let Ok(document) = serde_json::from_str::<Value>(body) else {
+        return false;
+    };
+    let Some(error) = google_error(&document) else {
+        return false;
+    };
+    if error.get("status").and_then(Value::as_str) != Some("INVALID_ARGUMENT") {
+        return false;
+    }
+    google_error_detail(error, "type.googleapis.com/google.rpc.BadRequest")
+        .and_then(|detail| detail.get("fieldViolations"))
+        .and_then(Value::as_array)
+        .is_some_and(|violations| {
+            violations.iter().any(|violation| {
+                let Some(path) = violation.get("field").and_then(Value::as_str) else {
+                    return false;
+                };
+                let Some(description) = violation.get("description").and_then(Value::as_str) else {
+                    return false;
+                };
+                let Some(path_tail) = path.strip_prefix("request.tools[") else {
+                    return false;
+                };
+                let Some((tool, declaration)) = path_tail.split_once("].function_declarations[")
+                else {
+                    return false;
+                };
+                let Some((declaration, schema)) = declaration.split_once("].parameters") else {
+                    return false;
+                };
+                if [tool, declaration].iter().any(|index| {
+                    index.is_empty() || !index.bytes().all(|byte| byte.is_ascii_digit())
+                }) || (!schema.is_empty() && !schema.starts_with('.'))
+                {
+                    return false;
+                }
+                // 只识别 Google 报告的关键字与路径，响应不使用上游字符串
+                description
+                    .strip_prefix("Invalid JSON payload received. Unknown name \"")
+                    .and_then(|rest| rest.split_once("\" at '"))
+                    .is_some_and(|(name, rest)| {
+                        matches!(name, "propertyNames" | "exclusiveMinimum" | "exclusiveMaximum")
+                            && rest.strip_suffix("': Cannot find field.") == Some(path)
+                    })
+            })
+        })
 }
 
 /// 连接测试只取 Google 的错误字段，验证链接和其他 metadata 留在受控详情中

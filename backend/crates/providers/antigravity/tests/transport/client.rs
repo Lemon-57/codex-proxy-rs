@@ -655,6 +655,64 @@ async fn compressed_control_responses_keep_errors_and_decoded_size_limits() {
 }
 
 #[tokio::test]
+async fn tool_schema_bad_request_exposes_only_the_fixed_hint() {
+    let server = MockServer::start().await;
+    let profile =
+        profile::default_profile(&ReleaseService::new(crate::support::profile::cache()).unwrap());
+    let client = CloudCodeClient::new(&server.uri().parse().unwrap(), None, &profile).unwrap();
+    let schema_path =
+        "request.tools[0].function_declarations[1].parameters.properties[6].value.any_of[1]";
+    for (location, visible) in [(schema_path, true), ("request.generation_config", false)] {
+        let body = json!({"error":{
+            "code":400, "status":"INVALID_ARGUMENT", "message":"private fixture text",
+            "details":[{"@type":"type.googleapis.com/google.rpc.BadRequest","fieldViolations":[{
+                "field":location,
+                "description":format!("Invalid JSON payload received. Unknown name \"propertyNames\" at '{location}': Cannot find field.")
+            }]}]
+        }});
+        server.reset().await;
+        Mock::given(path("/v1internal:generateContent"))
+            .respond_with(ResponseTemplate::new(400).set_body_json(&body))
+            .mount(&server)
+            .await;
+        let error = client
+            .generate(
+                "project",
+                "fixture-model",
+                "fixture-access",
+                b"{}",
+                false.into(),
+                &[],
+            )
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(error.upstream_status(), Some(400));
+        assert_eq!(
+            error.send_state(),
+            gateway_core::upstream::UpstreamSendState::Sent
+        );
+        assert_eq!(error.kind(), ProviderErrorKind::InvalidRequest);
+        assert!(
+            error
+                .raw_upstream_error()
+                .unwrap()
+                .as_str()
+                .contains("private fixture text")
+        );
+        let hint = error.client_visible_upstream_error();
+        assert_eq!(
+            hint.and_then(|hint| hint.code()),
+            visible.then_some("unsupported_tool_schema")
+        );
+        if let Some(hint) = hint {
+            assert!(!hint.message().contains("private fixture text"));
+            assert!(!hint.message().contains(location));
+        }
+    }
+}
+
+#[tokio::test]
 async fn bare_generic_429_classification_enforces_complete_body_and_header_guards() {
     use crate::transport::GenerateMode;
     use gateway_core::error::ProviderErrorKind;

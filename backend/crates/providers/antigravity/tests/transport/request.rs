@@ -607,6 +607,55 @@ async fn draft2020_prefix_items_tuple_items_and_const_are_sanitized() {
 }
 
 #[tokio::test]
+async fn cloud_code_tool_parameters_preserve_properties_and_normalize_exclusive_bounds() {
+    let server = MockServer::start().await;
+    Mock::given(path("/v1internal:generateContent"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"response":{}})))
+        .mount(&server)
+        .await;
+    let client = CloudCodeClient::new(
+        &server.uri().parse().unwrap(),
+        None,
+        &profile::Selection::default().resolve("2.34.0"),
+    )
+    .unwrap();
+    let body = br#"{
+        "contents": [],
+        "tools": [{"functionDeclarations": [
+            {"name":"inspect", "parameters":{"type":"object", "properties":{
+                "propertyNames":{"type":"object", "property\u004eames":{"minLength":1}},
+                "exclusiveMinimum":{"type":"integer", "exclusiveMinimum":-1.25, "exclusiveMaximum":4, "minimum":0},
+                "branch":{"anyOf":[{"type":"integer","exclusiveMinimum":2}, {"type":"number","exclusiveMinimum":1.2}]},
+                "huge":{"type":"integer","exclusiveMinimum":18446744073709551615}
+            }, "required":["propertyNames","exclusiveMinimum"]}},
+            {"name":"raw", "parametersJsonSchema":{"type":"integer", "exclusiveMinimum":2}}
+        ]}]
+    }"#;
+    client
+        .generate("project", "model", "token", body, false.into(), &[])
+        .await
+        .unwrap();
+    let requests = server.received_requests().await.unwrap();
+    let envelope: serde_json::Value = serde_json::from_slice(&requests[0].body).unwrap();
+    let declarations = &envelope["request"]["tools"][0]["functionDeclarations"];
+    assert_eq!(
+        declarations[0]["parameters"],
+        json!({
+            "type":"object", "properties":{
+                "propertyNames":{"type":"object"},
+                "exclusiveMinimum":{"type":"integer", "minimum":0, "maximum":3},
+                "branch":{"anyOf":[{"type":"integer","minimum":3}, {"type":"number","minimum":1.2}]},
+                "huge":{"type":"integer","minimum":u64::MAX}
+            }, "required":["propertyNames","exclusiveMinimum"]
+        })
+    );
+    assert_eq!(
+        declarations[1]["parametersJsonSchema"],
+        json!({"type":"integer", "exclusiveMinimum":2})
+    );
+}
+
+#[tokio::test]
 async fn corrupted_thought_signature_400_retries_once_with_dummy_signature() {
     let server = MockServer::start().await;
     Mock::given(path("/v1internal:generateContent"))

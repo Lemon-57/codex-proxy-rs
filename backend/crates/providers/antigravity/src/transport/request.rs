@@ -180,10 +180,7 @@ pub(super) fn request_body_with_options(
 /// 跳过 Gemini/Antigravity 上游跨账号 thoughtSignature 校验的占位签名
 pub(crate) const DUMMY_THOUGHT_SIGNATURE: &str = "skip_thought_signature_validator";
 
-/// 仅当 `tools[].functionDeclarations[]` 中存在 `$defs`/`definitions` 与 `$ref` 时，
-/// 展开有限层 `$ref` 并剪断循环引用，避免 Google Cloud Code 以
-/// `ref loop of required fields was found at $defs...` 返回 HTTP 400
-/// 不含 `$ref`/`$defs` 的普通工具定义零改动原样透传
+/// 展开有限层 `$ref` 并清洗 Cloud Code 工具参数使用的 Schema 方言
 fn sanitize_recursive_tool_schemas(
     raw_tools: &RawValue,
 ) -> Result<Option<Box<RawValue>>, serde_json::Error> {
@@ -194,6 +191,10 @@ fn sanitize_recursive_tool_schemas(
         && !text.contains("\"prefixItems\"")
         && !text.contains("\"const\"")
         && !text.contains("\"items\"")
+        && !text.contains("\"propertyNames\"")
+        && !text.contains("\"exclusiveMinimum\"")
+        && !text.contains("\"exclusiveMaximum\"")
+        && !text.contains("\\u")
     {
         return Ok(None);
     }
@@ -222,6 +223,9 @@ fn sanitize_recursive_tool_schemas(
                     if let Some(schema) = decl_obj.get_mut(schema_key) {
                         changed |= flatten_recursive_json_schema(schema);
                         changed |= sanitize_draft2020_schema_keywords(schema);
+                        if schema_key == "parameters" {
+                            changed |= sanitize_cloud_code_parameter_schema(schema);
+                        }
                     }
                 }
             }
@@ -231,6 +235,104 @@ fn sanitize_recursive_tool_schemas(
         return Ok(None);
     }
     serde_json::value::to_raw_value(&tools).map(Some)
+}
+
+fn sanitize_cloud_code_parameter_schema(schema: &mut serde_json::Value) -> bool {
+    let Some(schema) = schema.as_object_mut() else {
+        return false;
+    };
+    // ProtoJSON Schema 不支持这些关键字，属性名本身仍属于调用方
+    let mut changed = schema.remove("propertyNames").is_some();
+    let integer = schema
+        .get("type")
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(|kind| kind.eq_ignore_ascii_case("integer"));
+    for (exclusive, inclusive, lower) in [
+        ("exclusiveMinimum", "minimum", true),
+        ("exclusiveMaximum", "maximum", false),
+    ] {
+        let Some(value) = schema.get(exclusive) else {
+            continue;
+        };
+        let Some(bound) = value.as_f64() else {
+            // Draft 4 的 true 表示已有 minimum 或 maximum 为独占边界
+            if let Some(excludes_equality) = value.as_bool() {
+                let replacement = excludes_equality
+                    .then(|| schema.get(inclusive).and_then(serde_json::Value::as_f64))
+                    .flatten()
+                    .and_then(|bound| integer_bound(bound, integer, lower));
+                schema.remove(exclusive);
+                if let Some(replacement) = replacement {
+                    schema.insert(inclusive.to_owned(), replacement.into());
+                }
+                changed = true;
+            }
+            continue;
+        };
+        let replacement = integer_bound(bound, integer, lower);
+        let limit = replacement.map_or(bound, |value| value as f64);
+        let existing_is_stricter = schema
+            .get(inclusive)
+            .and_then(serde_json::Value::as_f64)
+            .is_some_and(|existing| {
+                if lower {
+                    existing >= limit
+                } else {
+                    existing <= limit
+                }
+            });
+        let value = schema.remove(exclusive).expect("read above");
+        if !existing_is_stricter {
+            schema.insert(inclusive.to_owned(), replacement.map_or(value, Into::into));
+        }
+        changed = true;
+    }
+    // 只沿 Schema 子节点走，避开 enum/default 等任意 JSON 值和 properties 的键
+    for (key, value) in schema {
+        match key.as_str() {
+            "properties" | "patternProperties" | "$defs" | "definitions" | "dependentSchemas" => {
+                if let Some(children) = value.as_object_mut() {
+                    for child in children.values_mut() {
+                        changed |= sanitize_cloud_code_parameter_schema(child);
+                    }
+                }
+            }
+            "anyOf" | "allOf" | "oneOf" | "any_of" | "all_of" | "one_of" | "prefixItems" => {
+                if let Some(children) = value.as_array_mut() {
+                    for child in children {
+                        changed |= sanitize_cloud_code_parameter_schema(child);
+                    }
+                }
+            }
+            "items"
+            | "additionalProperties"
+            | "additional_properties"
+            | "contains"
+            | "not"
+            | "if"
+            | "then"
+            | "else"
+            | "unevaluatedItems"
+            | "unevaluatedProperties" => {
+                changed |= sanitize_cloud_code_parameter_schema(value);
+            }
+            _ => {}
+        }
+    }
+    changed
+}
+
+fn integer_bound(bound: f64, integer: bool, lower: bool) -> Option<i64> {
+    // Cloud Code 的 minimum/maximum 是 double，逐一递增只在精确整数范围内可表达
+    const EXACT_LIMIT: f64 = (1_u64 << 53) as f64;
+    if !integer || bound.abs() >= EXACT_LIMIT {
+        return None;
+    }
+    Some(if lower {
+        bound.floor() as i64 + 1
+    } else {
+        bound.ceil() as i64 - 1
+    })
 }
 
 fn sanitize_draft2020_schema_keywords(node: &mut serde_json::Value) -> bool {
