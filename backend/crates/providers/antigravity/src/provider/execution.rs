@@ -501,7 +501,7 @@ impl AntigravityProvider {
                                 Project::GenAi => return Err(unsent(Kind::ProviderInfrastructureUnavailable)),
                             };
                             pacing_reservation.commit();
-                            generation_sent_at = Some(SystemTime::now());
+                            generation_sent_at = Some((SystemTime::now(), super::health::next_send_seq()));
                             resource
                                 .generate_with_options(&project, model.as_str(), token, &body, mode, &headers, gen_options)
                                 .await
@@ -511,9 +511,9 @@ impl AntigravityProvider {
                         Ok(response) => response,
                         Err(error) => {
                             let error = match (generation_sent_at, &selected.material) {
-                                (Some(observed_at), crate::credential::Authentication::OAuth(material)) => {
+                                (Some((observed_at, send_seq)), crate::credential::Authentication::OAuth(material)) => {
                                     feedback.record_generation_health(&selected.account, &model, terminal_context.account_eligibility(),
-                                        error, observed_at, material.tokens())
+                                        error, observed_at, send_seq, material.tokens())
                                 }
                                 _ => error,
                             };
@@ -526,10 +526,10 @@ impl AntigravityProvider {
                         Err(crate::transport::sent(Kind::Protocol).with_status(response.status().as_u16()))?;
                     }
                     let generation_ok = !counted && response.status() == reqwest::StatusCode::OK;
-                    if generation_ok {
-                        feedback.record_generation_success(&model, &selected_account_id);
+                    if let Some((_, send_seq)) = generation_sent_at.filter(|_| generation_ok) {
+                        feedback.record_generation_success(&model, &selected_account_id, send_seq);
                     }
-                    let mut health_clear = generation_sent_at.filter(|_| generation_ok)
+                    let mut health_clear = generation_sent_at.filter(|_| generation_ok).map(|(observed_at, _)| observed_at)
                         .zip(selected.account.last_error_reason())
                         .filter(|(_, reason)| (records_account_feedback
                             || terminal_context.account_eligibility() == AccountEligibilityPolicy::BypassForDiagnostic)

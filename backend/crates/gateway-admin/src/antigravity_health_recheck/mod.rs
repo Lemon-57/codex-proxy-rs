@@ -134,32 +134,21 @@ impl AntigravityHealthRecheckTask {
 
     async fn probe(&self, candidate: &AntigravityHealthRecheckCandidate) -> ProbeOutcome {
         let deadline = tokio::time::Instant::now() + TICK;
-        let precheck = tokio::time::timeout_at(deadline, async {
+        let Ok(Some(model)) = tokio::time::timeout_at(deadline, async {
             if !self.candidate_is_current(candidate).await {
-                return Ok(None);
+                return None;
             }
-            match self.accounts.models(&candidate.account_id, false).await {
-                Ok(catalog) => {
-                    let Some(model) = recheck_model(candidate, &catalog.models) else {
-                        return Ok(None);
-                    };
-                    Ok(self.candidate_is_current(candidate).await.then_some(model))
-                }
-                Err(error) if error.kind() == AdminErrorKind::NotFound => Ok(None),
-                Err(_) => {
-                    if self.candidate_is_current(candidate).await {
-                        Err(())
-                    } else {
-                        Ok(None)
-                    }
-                }
-            }
+            let catalog = self
+                .accounts
+                .models(&candidate.account_id, false)
+                .await
+                .ok()?;
+            let model = recheck_model(candidate, &catalog.models)?;
+            self.candidate_is_current(candidate).await.then_some(model)
         })
-        .await;
-        let model = match precheck {
-            Ok(Ok(Some(model))) => model,
-            Ok(Ok(None)) => return ProbeOutcome::Skipped,
-            Ok(Err(())) | Err(_) => return ProbeOutcome::Failed,
+        .await
+        else {
+            return ProbeOutcome::Skipped;
         };
         let started_at = SystemTime::now();
         let completed = tokio::time::timeout_at(deadline, async {

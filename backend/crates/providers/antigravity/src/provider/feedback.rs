@@ -21,6 +21,7 @@ impl AntigravityProvider {
         eligibility: AccountEligibilityPolicy,
         error: ProviderError,
         observed_at: SystemTime,
+        send_seq: u64,
         tokens: [&str; 2],
     ) -> ProviderError {
         let Some(failure) = health::classify_generation(
@@ -36,7 +37,7 @@ impl AntigravityProvider {
                 .health_evidence
                 .lock()
                 .unwrap_or_else(|err| err.into_inner());
-            evidence.strike(model.as_str(), account.id(), Instant::now())
+            evidence.strike(model.as_str(), account.id(), send_seq, Instant::now())
         };
         let repeats_recheck_class = eligibility
             == AccountEligibilityPolicy::AntigravityHealthRecheck
@@ -62,12 +63,13 @@ impl AntigravityProvider {
         &self,
         model: &UpstreamModelId,
         account: &ProviderAccountId,
+        send_seq: u64,
     ) {
         let mut evidence = self
             .health_evidence
             .lock()
             .unwrap_or_else(|err| err.into_inner());
-        evidence.success(model.as_str(), account, Instant::now());
+        evidence.success(model.as_str(), account, send_seq, Instant::now());
     }
 
     pub(super) fn clear_generation_health(

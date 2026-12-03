@@ -558,7 +558,7 @@ impl ProviderAccountStore for MemoryPorts {
         let keep_existing_error = preserve_errors
             && (matches!(
                 loaded.account.credential_state(),
-                CredentialState::Invalid | CredentialState::Banned
+                CredentialState::Expired | CredentialState::Invalid | CredentialState::Banned
             ) || loaded.account.last_error_reason() == Some(AccountErrorReason::AccountBanned));
         let (credential_state, last_error_reason, last_error_message) = match parts.account_state {
             Some(state) if !keep_existing_error => {

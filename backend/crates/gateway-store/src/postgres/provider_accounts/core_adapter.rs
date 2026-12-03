@@ -280,25 +280,25 @@ impl ProviderAccountStore for PgProviderAccountRepository {
                  next_refresh_at = $9,
                  credential_state = case
                    when $10::text is not null and not ($17::boolean and (
-                     credential_state in ('invalid', 'banned')
+                     credential_state in ('expired', 'invalid', 'banned')
                      or last_error_reason is not distinct from 'account_banned'
                    ))
                    then $10 else credential_state end,
                  credential_observed_at = case
                    when $10::text is not null and not ($17::boolean and (
-                     credential_state in ('invalid', 'banned')
+                     credential_state in ('expired', 'invalid', 'banned')
                      or last_error_reason is not distinct from 'account_banned'
                    ))
                    then $11 else credential_observed_at end,
                  last_error_reason = case
                    when $10::text is not null and not ($17::boolean and (
-                     credential_state in ('invalid', 'banned')
+                     credential_state in ('expired', 'invalid', 'banned')
                      or last_error_reason is not distinct from 'account_banned'
                    ))
                    then $12 else last_error_reason end,
                  last_error_message = case
                    when $10::text is not null and not ($17::boolean and (
-                     credential_state in ('invalid', 'banned')
+                     credential_state in ('expired', 'invalid', 'banned')
                      or last_error_reason is not distinct from 'account_banned'
                    ))
                    then $13 else last_error_message end,

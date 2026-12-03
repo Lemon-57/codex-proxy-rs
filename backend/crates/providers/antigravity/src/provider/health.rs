@@ -2,6 +2,7 @@
 
 use std::{
     collections::BTreeMap,
+    sync::atomic::{AtomicU64, Ordering},
     time::{Duration, Instant},
 };
 
@@ -13,11 +14,16 @@ const PRUNE_INTERVAL: Duration = Duration::from_secs(60);
 const MAX_MODELS: usize = 1024;
 const MAX_ACCOUNTS_PER_MODEL: usize = 128;
 
+static NEXT_SEND_SEQ: AtomicU64 = AtomicU64::new(1);
+
+pub(super) fn next_send_seq() -> u64 {
+    NEXT_SEND_SEQ.fetch_add(1, Ordering::Relaxed)
+}
+
 #[derive(Default)]
 pub(super) struct HealthEvidence {
     models: BTreeMap<[u8; 32], ModelEvidence>,
     next_prune_at: Option<Instant>,
-    sequence: u64,
 }
 
 struct ModelEvidence {
@@ -40,23 +46,37 @@ impl ModelEvidence {
 }
 
 impl HealthEvidence {
-    pub(super) fn success(&mut self, model: &str, account: &ProviderAccountId, now: Instant) {
-        self.sequence = self.sequence.wrapping_add(1);
-        let seq = self.sequence;
+    pub(super) fn success(
+        &mut self,
+        model: &str,
+        account: &ProviderAccountId,
+        send_seq: u64,
+        now: Instant,
+    ) {
         let evidence = self.model(model, now);
         evidence.prune_strikes(now);
-        evidence.strikes.remove(account);
-        evidence.last_success = Some((now, seq));
+        if evidence
+            .strikes
+            .get(account)
+            .is_some_and(|&(_, strike_seq)| send_seq > strike_seq)
+        {
+            evidence.strikes.remove(account);
+        }
+        if evidence
+            .last_success
+            .is_none_or(|(_, prev_seq)| send_seq > prev_seq)
+        {
+            evidence.last_success = Some((now, send_seq));
+        }
     }
 
     pub(super) fn strike(
         &mut self,
         model: &str,
         account: &ProviderAccountId,
+        send_seq: u64,
         now: Instant,
     ) -> bool {
-        self.sequence = self.sequence.wrapping_add(1);
-        let seq = self.sequence;
         let model = self.model(model, now);
         model.prune_strikes(now);
         if model.strikes.len() >= MAX_ACCOUNTS_PER_MODEL
@@ -66,9 +86,12 @@ impl HealthEvidence {
             let oldest = oldest.clone();
             model.strikes.remove(&oldest);
         }
-        // Only the most recent strike is needed to confirm the next one; a success
-        // only clears model-level suspicion for strikes that happened before it.
-        let confirmed = model.strikes.insert(account.clone(), (now, seq)).is_some();
+        // Stamp causal order by when the upstream request was sent, so late 200s from
+        // requests sent before a model removal cannot clear strikes sent after it.
+        let prev = model.strikes.get(account).copied();
+        let confirmed = prev.is_some();
+        let effective_seq = prev.map_or(send_seq, |(_, prev_seq)| prev_seq.max(send_seq));
+        model.strikes.insert(account.clone(), (now, effective_seq));
         let post_success_accounts = model
             .strikes
             .values()

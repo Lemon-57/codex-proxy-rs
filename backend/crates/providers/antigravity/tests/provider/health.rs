@@ -42,29 +42,40 @@ fn h3_confirmation_expires_and_requires_post_strike_model_success_when_accounts_
     let now = Instant::now();
     let primary = ProviderAccountId::new("acct_a").unwrap();
     let secondary = ProviderAccountId::new("acct_b").unwrap();
-    assert!(!evidence.strike("healthy", &primary, now));
-    assert!(evidence.strike("healthy", &primary, now));
+    let s1 = evidence::next_send_seq();
+    let s2 = evidence::next_send_seq();
+    assert!(s2 > s1);
+    assert!(!evidence.strike("healthy", &primary, s1, now));
+    assert!(evidence.strike("healthy", &primary, s2, now));
 
     // Sudden model removal after an earlier 200 must not mark every account H3.
-    evidence.success("removed", &primary, now);
-    assert!(!evidence.strike("removed", &primary, now));
-    assert!(!evidence.strike("removed", &secondary, now));
-    assert!(!evidence.strike("removed", &primary, now));
-    assert!(!evidence.strike("removed", &secondary, now));
+    evidence.success("removed", &primary, 10, now);
+    assert!(!evidence.strike("removed", &primary, 11, now));
+    assert!(!evidence.strike("removed", &secondary, 12, now));
+    assert!(!evidence.strike("removed", &primary, 13, now));
+    assert!(!evidence.strike("removed", &secondary, 14, now));
 
-    assert!(!evidence.strike("suspect", &primary, now));
-    assert!(!evidence.strike("suspect", &secondary, now));
-    assert!(!evidence.strike("suspect", &primary, now));
-    evidence.success("other-model", &secondary, now);
-    assert!(!evidence.strike("suspect", &secondary, now));
-    evidence.success("suspect", &secondary, now);
-    assert!(evidence.strike("suspect", &primary, now));
+    // Late 200 from an in-flight request sent BEFORE removal (seq 20) finishing AFTER
+    // post-removal 404s (seq 21, 22) must never advance baseline or confirm H3.
+    assert!(!evidence.strike("inflight-removed", &primary, 21, now));
+    assert!(!evidence.strike("inflight-removed", &secondary, 22, now));
+    evidence.success("inflight-removed", &secondary, 20, now);
+    assert!(!evidence.strike("inflight-removed", &primary, 23, now));
+    assert!(!evidence.strike("inflight-removed", &secondary, 24, now));
+
+    assert!(!evidence.strike("suspect", &primary, 30, now));
+    assert!(!evidence.strike("suspect", &secondary, 31, now));
+    assert!(!evidence.strike("suspect", &primary, 32, now));
+    evidence.success("other-model", &secondary, 33, now);
+    assert!(!evidence.strike("suspect", &secondary, 34, now));
+    evidence.success("suspect", &secondary, 35, now);
+    assert!(evidence.strike("suspect", &primary, 36, now));
 
     let later = now + Duration::from_secs(599);
-    assert!(evidence.strike("suspect", &primary, later));
-    assert!(!evidence.strike("suspect", &secondary, later));
-    assert!(!evidence.strike("suspect", &primary, later + Duration::from_secs(1)));
-    assert!(!evidence.strike("healthy", &primary, later + Duration::from_secs(1)));
+    assert!(evidence.strike("suspect", &primary, 37, later));
+    assert!(!evidence.strike("suspect", &secondary, 38, later));
+    assert!(!evidence.strike("suspect", &primary, 39, later + Duration::from_secs(1)));
+    assert!(!evidence.strike("healthy", &primary, 40, later + Duration::from_secs(1)));
 }
 
 #[test]
