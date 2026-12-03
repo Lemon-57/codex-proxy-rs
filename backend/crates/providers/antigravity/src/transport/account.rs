@@ -291,7 +291,11 @@ pub(super) fn safe_google_https_url(raw: &str) -> Option<String> {
         return None;
     }
     let parsed = url::Url::parse(trimmed).ok()?;
-    if parsed.scheme() != "https" || !parsed.username().is_empty() || parsed.password().is_some() {
+    if parsed.scheme() != "https"
+        || parsed.port_or_known_default() != Some(443)
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+    {
         return None;
     }
     let host = parsed.host_str()?.to_ascii_lowercase();

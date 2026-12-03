@@ -512,8 +512,8 @@ impl AntigravityProvider {
                         Err(error) => {
                             let error = match (generation_sent_at, &selected.material) {
                                 (Some(observed_at), crate::credential::Authentication::OAuth(material)) => {
-                                    feedback.record_generation_health(&selected.account, &model, records_account_feedback,
-                                        error, observed_at, material.tokens()).await
+                                    feedback.record_generation_health(&selected.account, &model, terminal_context.account_eligibility(),
+                                        error, observed_at, material.tokens())
                                 }
                                 _ => error,
                             };
@@ -525,7 +525,11 @@ impl AntigravityProvider {
                     {
                         Err(crate::transport::sent(Kind::Protocol).with_status(response.status().as_u16()))?;
                     }
-                    let health_clear = generation_sent_at.filter(|_| response.status() == reqwest::StatusCode::OK)
+                    let generation_ok = !counted && response.status() == reqwest::StatusCode::OK;
+                    if generation_ok {
+                        feedback.record_generation_success(&model);
+                    }
+                    let mut health_clear = generation_sent_at.filter(|_| generation_ok)
                         .zip(selected.account.last_error_reason())
                         .filter(|(_, reason)| (records_account_feedback
                             || terminal_context.account_eligibility() == AccountEligibilityPolicy::BypassForDiagnostic)
@@ -551,8 +555,8 @@ impl AntigravityProvider {
                             matches!(fact, gateway_core::event::GatewayEvent::Completed(_))
                         }) {
                             saw_terminal_completed = true;
-                            if let Some((observed_at, reason)) = health_clear {
-                                crate::transport::health::clear_health(feedback.accounts.as_ref(), &selected.account, reason, observed_at).await;
+                            if let Some((observed_at, reason)) = health_clear.take() {
+                                feedback.clear_generation_health(&selected.account, reason, observed_at);
                             }
                         }
                         yield event;

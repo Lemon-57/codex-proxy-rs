@@ -3,22 +3,22 @@
 use super::AntigravityProvider;
 use crate::transport::health;
 use gateway_core::{
-    account::ProviderAccount,
+    account::{AccountEligibilityPolicy, AccountErrorReason, ProviderAccount},
     error::{ProviderError, ProviderErrorKind as Kind},
     provider_ports::{ProviderCooldownScope, ProviderScopedCooldown},
     routing::UpstreamModelId,
     upstream::UpstreamSendState,
 };
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 const BARE_429_COOLDOWN: Duration = Duration::from_secs(5);
 
 impl AntigravityProvider {
-    pub(super) async fn record_generation_health(
+    pub(super) fn record_generation_health(
         &self,
         account: &ProviderAccount,
         model: &UpstreamModelId,
-        records_account_feedback: bool,
+        eligibility: AccountEligibilityPolicy,
         error: ProviderError,
         observed_at: SystemTime,
         tokens: [&str; 2],
@@ -31,13 +31,52 @@ impl AntigravityProvider {
         ) else {
             return error;
         };
-        if records_account_feedback {
-            health::mark_health(self.accounts.as_ref(), account, failure, observed_at).await;
+        let confirmed = failure.reason != AccountErrorReason::UpstreamNotFound || {
+            let mut evidence = self
+                .health_evidence
+                .lock()
+                .unwrap_or_else(|err| err.into_inner());
+            evidence.strike(model.as_str(), account.id(), Instant::now())
+        };
+        let repeats_recheck_class = eligibility
+            == AccountEligibilityPolicy::AntigravityHealthRecheck
+            && account.last_error_reason() == Some(failure.reason);
+        if eligibility.allows_account_state_mutation(account.enabled())
+            && confirmed
+            && !repeats_recheck_class
+        {
+            let store = self.accounts.clone();
+            let gate = self.quota.health_mark_gate().clone();
+            let account = account.clone();
+            tokio::spawn(async move {
+                health::mark_health(store.as_ref(), &gate, &account, failure, observed_at).await;
+            });
         }
         error
             .with_kind(Kind::PermissionDenied)
             .with_replay_safe()
             .with_pre_delivery_retry()
+    }
+
+    pub(super) fn record_generation_success(&self, model: &UpstreamModelId) {
+        let mut evidence = self
+            .health_evidence
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        evidence.success(model.as_str(), Instant::now());
+    }
+
+    pub(super) fn clear_generation_health(
+        &self,
+        account: &ProviderAccount,
+        reason: AccountErrorReason,
+        observed_at: SystemTime,
+    ) {
+        let store = self.accounts.clone();
+        let account = account.clone();
+        tokio::spawn(async move {
+            health::clear_health(store.as_ref(), &account, reason, observed_at).await;
+        });
     }
 
     pub(super) async fn record_failure(

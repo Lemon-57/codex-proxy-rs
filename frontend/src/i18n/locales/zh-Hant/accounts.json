@@ -629,6 +629,8 @@
     "fields": {
       "upstreamNotFound": "上游返回 404（實體不存在）",
       "upstreamNotFoundHelp": "Google 返回 Requested entity was not found。系統會自動複測，成功後自動恢復調度；持續出現請重新授權或更換帳號。",
+      "googleVerifyLink": "前往 Google 驗證",
+      "googleAppealLink": "向 Google 提交申訴",
       "googleVerificationHelp": "開啟 Google 驗證連結並完成最終授權，驗證或自動複測成功後恢復調度。",
       "googleAppealHelp": "如有 Google 申訴連結，請通過連結提交申訴。重新授權或自動複測成功後恢復調度。",
       "platformType": "平臺",

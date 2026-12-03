@@ -44,6 +44,7 @@ pub(crate) struct QuotaService {
     catalog: Arc<CatalogService>,
     origin: url::Url,
     cursor: AtomicUsize,
+    health_mark_gate: crate::transport::health::HealthMarkGate,
 }
 
 impl QuotaService {
@@ -130,7 +131,20 @@ impl QuotaService {
             catalog,
             origin,
             cursor: AtomicUsize::new(0),
+            health_mark_gate: Default::default(),
         }
+    }
+
+    pub(crate) fn with_health_mark_gate(
+        mut self,
+        gate: crate::transport::health::HealthMarkGate,
+    ) -> Self {
+        self.health_mark_gate = gate;
+        self
+    }
+
+    pub(crate) fn health_mark_gate(&self) -> &crate::transport::health::HealthMarkGate {
+        &self.health_mark_gate
     }
 
     pub(crate) async fn read(
@@ -215,7 +229,9 @@ impl QuotaService {
                 let health = crate::transport::health::AccountHealthFailure::validation(
                     challenge.message.as_deref(), Some(&challenge.url), &material.tokens(),
                 );
-                crate::transport::health::mark_health(self.accounts.as_ref(), &current.account, health, observed_at).await;
+                crate::transport::health::mark_health(
+                    self.accounts.as_ref(), &self.health_mark_gate, &current.account, health, observed_at,
+                ).await;
             }
             AuthorizationVerificationOutcome::Required(challenge)
         };

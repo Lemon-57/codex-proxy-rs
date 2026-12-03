@@ -244,7 +244,7 @@ impl AccountStore for PgAdminAccountStore {
         use gateway_admin::model::accounts::AntigravityHealthRecheckCandidate;
         let candidates = async {
             let rows = sqlx::query(
-                "select id, credential_revision, coalesce(credential_observed_at, updated_at) as credential_observed_at, last_error_reason, last_error_message
+                "select id, credential_revision, credential_observed_at, last_error_reason, last_error_message
                  from provider_accounts
                  where enabled and provider_kind = 'antigravity' and authentication_kind = 'oauth'
                    and ((credential_state = 'banned' and last_error_reason = 'account_banned')

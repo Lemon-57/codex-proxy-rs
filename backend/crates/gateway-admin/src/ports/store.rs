@@ -126,7 +126,11 @@ pub trait AccountStore:
     async fn antigravity_health_recheck_candidates(
         &self,
     ) -> AdminStoreResult<Vec<AntigravityHealthRecheckCandidate>> {
-        Ok(Vec::new())
+        Err(AdminStoreError::new(
+            AdminStoreErrorKind::Unavailable,
+            "provider_account",
+            "Antigravity health recheck candidates unavailable",
+        ))
     }
 
     async fn clear_antigravity_health_after_probe(
@@ -134,7 +138,11 @@ pub trait AccountStore:
         _candidate: &AntigravityHealthRecheckCandidate,
         _observed_at: std::time::SystemTime,
     ) -> AdminStoreResult<bool> {
-        Ok(false)
+        Err(AdminStoreError::new(
+            AdminStoreErrorKind::Unavailable,
+            "provider_account",
+            "Antigravity health recheck clear unavailable",
+        ))
     }
 
     async fn native_refresh_group_candidates(

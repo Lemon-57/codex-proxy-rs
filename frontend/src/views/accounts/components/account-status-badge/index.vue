@@ -161,7 +161,7 @@ const presentation = computed(() =>
                 rel="noopener noreferrer"
                 class="mt-1 inline-block wrap-anywhere text-z-xs text-z-text underline"
               >
-                {{ presentation.errorLink.label }}: {{ presentation.errorLink.href }}
+                {{ presentation.errorLink.label }}
               </a>
             </div>
           </ZScrollbar>

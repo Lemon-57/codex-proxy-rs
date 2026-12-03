@@ -1263,8 +1263,7 @@ async fn chat_search_uses_catalog_target_and_delivers_grounded_terminal() {
 #[tokio::test]
 async fn bare_generic_429_prohibits_retry_skips_cooldown_and_preserves_account_health() {
     use gateway_core::engine::provider::ProviderStream;
-    const BARE_BODY: &str =
-        r#"{"error":{"code":429,"message":"Resource has been exhausted (e.g. check quota).","status":"RESOURCE_EXHAUSTED"}}"#;
+    const BARE_BODY: &str = r#"{"error":{"code":429,"message":"Resource has been exhausted (e.g. check quota).","status":"RESOURCE_EXHAUSTED"}}"#;
     let upstream = MockServer::start().await;
     Mock::given(path("/v1internal:generateContent"))
         .respond_with(ResponseTemplate::new(429).set_body_raw(BARE_BODY, "application/json"))
@@ -1325,10 +1324,11 @@ async fn bare_generic_429_prohibits_retry_skips_cooldown_and_preserves_account_h
 }
 
 #[tokio::test]
-async fn placeholder_only_stream_eof_emits_no_client_wire_skips_cooldown_and_preserves_account_health() {
+async fn placeholder_only_stream_eof_emits_no_client_wire_skips_cooldown_and_preserves_account_health()
+ {
+    use gateway_core::engine::provider::ProviderRequest;
     use gateway_core::error::ProviderDiagnostic;
     use gateway_core::operation::{GenerateRequest, Operation, ProtocolPayload};
-    use gateway_core::engine::provider::ProviderRequest;
 
     let upstream = MockServer::start().await;
     let placeholder = json!({
@@ -1394,15 +1394,10 @@ async fn placeholder_only_stream_eof_emits_no_client_wire_skips_cooldown_and_pre
         "stream": true,
         "messages": [{"role": "user", "content": "hi"}]
     });
-    let chat_op = Operation::Generate(
-        GenerateRequest::from_protocol_payload(
-            ProtocolPayload::json_object(
-                "chat_completions",
-                chat_body.as_object().unwrap().clone(),
-            )
+    let chat_op = Operation::Generate(GenerateRequest::from_protocol_payload(
+        ProtocolPayload::json_object("chat_completions", chat_body.as_object().unwrap().clone())
             .unwrap(),
-        ),
-    );
+    ));
     let chat_req = ProviderRequest::new(chat_op, request(true).candidate().clone());
     let mut chat_stream = fixture
         .provider
@@ -1430,7 +1425,8 @@ async fn placeholder_only_stream_eof_emits_no_client_wire_skips_cooldown_and_pre
     }
     drop(chat_stream);
     assert_eq!(chat_client_events, 0);
-    let chat_err = chat_err.expect("placeholder-only Chat stream must fail before emitting assistant chunk");
+    let chat_err =
+        chat_err.expect("placeholder-only Chat stream must fail before emitting assistant chunk");
     assert_eq!(chat_err.kind(), ProviderErrorKind::Protocol);
     assert!(chat_err.retry_is_prohibited());
     assert!(fixture.store.cooldowns.lock().unwrap().is_empty());
@@ -1691,7 +1687,11 @@ async fn bare_429_sample_capture_deduplicates_caps_and_redacts_credentials() {
         .await
         .unwrap();
     assert_eq!(
-        default_stream.try_collect::<Vec<_>>().await.unwrap_err().kind(),
+        default_stream
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap_err()
+            .kind(),
         ProviderErrorKind::RateLimited
     );
     released(&fixture_redacted).await;
@@ -1953,7 +1953,10 @@ async fn chat_protocol_account_switch_isolates_session_id_and_tags_v2_rewrite_ve
         .execute(make_chat_req(), make_ctx("req_chat_1"))
         .await
         .unwrap();
-    assert_eq!(first.metadata().provider_account_id().as_str(), "acct_fixture");
+    assert_eq!(
+        first.metadata().provider_account_id().as_str(),
+        "acct_fixture"
+    );
     assert_eq!(
         first.try_collect::<Vec<_>>().await.unwrap_err().kind(),
         ProviderErrorKind::RateLimited
@@ -1987,10 +1990,7 @@ async fn chat_protocol_account_switch_isolates_session_id_and_tags_v2_rewrite_ve
     }
     assert_eq!(chat_frames.len(), 1);
     let chat_json: serde_json::Value = serde_json::from_slice(&chat_frames[0]).unwrap();
-    assert_eq!(
-        chat_json["choices"][0]["message"]["content"],
-        "hello chat"
-    );
+    assert_eq!(chat_json["choices"][0]["message"]["content"], "hello chat");
     assert_eq!(chat_json["usage"]["total_tokens"], 8);
     drop(second);
     released(&fixture).await;
@@ -2076,7 +2076,12 @@ async fn fifo_account_pacer_spaces_ten_concurrent_requests_and_never_leaks_uncom
         let stamps = stamps.clone();
         tasks.push(tokio::spawn(async move {
             let mut res = pacer
-                .wait_turn(&acct, pacing, &CancellationToken::new(), Deadline::default())
+                .wait_turn(
+                    &acct,
+                    pacing,
+                    &CancellationToken::new(),
+                    Deadline::default(),
+                )
                 .await
                 .unwrap();
             stamps.lock().unwrap().push(std::time::Instant::now());
@@ -2101,9 +2106,9 @@ async fn fifo_account_pacer_spaces_ten_concurrent_requests_and_never_leaks_uncom
     );
 }
 
-const HEALTH_H1: &str = r#"{"error":{"code":403,"message":"This service has been disabled in this account for violation of Terms of Service. Please submit an appeal to continue using this product.","status":"PERMISSION_DENIED","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"TOS_VIOLATION","domain":"cloudcode-pa.googleapis.com","metadata":{"uiMessage":"true","appeal_url":"https://forms.gle/EXAMPLE","appeal_url_link_text":"Submit Appeal"}}]}}"#;
-const HEALTH_H2: &str = r#"{"error":{"code":403,"message":"Verify your account to continue.","status":"PERMISSION_DENIED","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"VALIDATION_REQUIRED","domain":"cloudcode-pa.googleapis.com","metadata":{"validation_learn_more_link_text":"Learn more","validation_learn_more_url":"https://support.google.com/accounts/answer/EXAMPLE","validation_error_message":"Verify your account to continue.","validation_url_link_text":"Verify your account","validation_url":"https://accounts.google.com/v3/signin/continue?EXAMPLE"}},{"@type":"type.googleapis.com/google.rpc.Help","links":[{"description":"Verify your account","url":"https://accounts.google.com/v3/signin/continue?EXAMPLE"}]}]}}"#;
-const HEALTH_H3: &str =
+pub(super) const HEALTH_H1: &str = r#"{"error":{"code":403,"message":"This service has been disabled in this account for violation of Terms of Service. Please submit an appeal to continue using this product.","status":"PERMISSION_DENIED","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"TOS_VIOLATION","domain":"cloudcode-pa.googleapis.com","metadata":{"uiMessage":"true","appeal_url":"https://forms.gle/EXAMPLE","appeal_url_link_text":"Submit Appeal"}}]}}"#;
+pub(super) const HEALTH_H2: &str = r#"{"error":{"code":403,"message":"Verify your account to continue.","status":"PERMISSION_DENIED","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"VALIDATION_REQUIRED","domain":"cloudcode-pa.googleapis.com","metadata":{"validation_learn_more_link_text":"Learn more","validation_learn_more_url":"https://support.google.com/accounts/answer/EXAMPLE","validation_error_message":"Verify your account to continue.","validation_url_link_text":"Verify your account","validation_url":"https://accounts.google.com/v3/signin/continue?EXAMPLE"}},{"@type":"type.googleapis.com/google.rpc.Help","links":[{"description":"Verify your account","url":"https://accounts.google.com/v3/signin/continue?EXAMPLE"}]}]}}"#;
+pub(super) const HEALTH_H3: &str =
     r#"{"error":{"code":404,"message":"Requested entity was not found.","status":"NOT_FOUND"}}"#;
 
 #[tokio::test]
@@ -2139,14 +2144,16 @@ async fn oauth_generation_health_errors_are_persisted_and_retryable() {
     ] {
         let upstream = MockServer::start().await;
         let forced_sse = status == 404;
-        let route = if forced_sse {
+        let client_streaming = reason == Reason::AccountBanned;
+        let attempts = if forced_sse { 2 } else { 1 };
+        let route = if forced_sse || client_streaming {
             "/v1internal:streamGenerateContent"
         } else {
             "/v1internal:generateContent"
         };
         Mock::given(path(route))
             .respond_with(ResponseTemplate::new(status).set_body_raw(body, "application/json"))
-            .expect(1)
+            .expect(attempts)
             .mount(&upstream)
             .await;
         let fixture = Fixture::with_accounts_and_tuning(
@@ -2160,40 +2167,38 @@ async fn oauth_generation_health_errors_are_persisted_and_retryable() {
                 ..Default::default()
             },
         );
-        let error = fixture
-            .provider
-            .clone()
-            .execute(
-                request(false),
-                context(frozen_profile(), CancellationToken::new()),
-            )
-            .await
-            .unwrap()
-            .try_collect::<Vec<_>>()
-            .await
-            .unwrap_err();
-        assert_eq!(error.kind(), ProviderErrorKind::PermissionDenied);
-        assert_eq!(error.upstream_status(), Some(status));
-        assert!(error.replay_is_safe());
-        assert!(!error.retries_same_account());
-        assert!(matches!(
-            error.pre_delivery_retry(),
-            Some(PreDeliveryRetry::AccountRotation)
-        ));
-        let mapped = GatewayError::from_provider(&error);
-        assert_eq!(mapped.kind(), GatewayErrorKind::UpstreamUnavailable);
-        assert_eq!(
-            mapped.safe_message(),
-            "The upstream account cannot access the service."
-        );
-        let account = fixture
-            .store
-            .primary()
-            .loaded
-            .lock()
-            .unwrap()
-            .account
-            .clone();
+        for attempt in 1..=attempts {
+            let error = fixture
+                .provider
+                .clone()
+                .execute(
+                    request(client_streaming),
+                    context(frozen_profile(), CancellationToken::new()),
+                )
+                .await
+                .unwrap()
+                .try_collect::<Vec<_>>()
+                .await
+                .unwrap_err();
+            assert_eq!(error.kind(), ProviderErrorKind::PermissionDenied);
+            assert_eq!(error.upstream_status(), Some(status));
+            assert!(error.replay_is_safe());
+            assert!(!error.retries_same_account());
+            assert!(matches!(
+                error.pre_delivery_retry(),
+                Some(PreDeliveryRetry::AccountRotation)
+            ));
+            let mapped = GatewayError::from_provider(&error);
+            assert_eq!(mapped.kind(), GatewayErrorKind::UpstreamUnavailable);
+            assert_eq!(
+                mapped.safe_message(),
+                "The upstream account cannot access the service."
+            );
+            if attempt < attempts {
+                assert_eq!(fixture.store.primary().account().last_error_reason(), None);
+            }
+        }
+        let account = fixture.store.primary().wait_for_health(Some(reason)).await;
         assert_eq!(account.credential_state(), state);
         assert_eq!(account.last_error_reason(), Some(reason));
         assert_eq!(account.last_error_message(), Some(message));
@@ -2268,14 +2273,7 @@ async fn health_recheck_recovers_and_handles_class_changes_without_lowering_rank
             .try_collect::<Vec<_>>()
             .await;
         assert_eq!(result.is_ok(), response.0 == 200);
-        let account = fixture
-            .store
-            .primary()
-            .loaded
-            .lock()
-            .unwrap()
-            .account
-            .clone();
+        let account = fixture.store.primary().wait_for_health(expected).await;
         assert_eq!(account.last_error_reason(), expected);
         assert_eq!(
             account.credential_state(),
@@ -2338,14 +2336,7 @@ async fn health_feedback_is_disabled_for_freeze_recovery_and_disabled_accounts()
             .await
             .unwrap_err();
         assert!(error.replay_is_safe());
-        let account = fixture
-            .store
-            .primary()
-            .loaded
-            .lock()
-            .unwrap()
-            .account
-            .clone();
+        let account = fixture.store.primary().account();
         assert_eq!(account.last_error_reason(), Some(Reason::UpstreamNotFound));
     }
 }
@@ -2400,14 +2391,11 @@ async fn generation_health_classification_ignores_other_errors_and_drops_unsafe_
             .unwrap_err();
         assert_eq!(error.kind(), kind);
         assert_eq!(error.replay_is_safe(), reason.is_some());
-        let account = fixture
-            .store
-            .primary()
-            .loaded
-            .lock()
-            .unwrap()
-            .account
-            .clone();
+        let account = if reason.is_some() {
+            fixture.store.primary().wait_for_health(reason).await
+        } else {
+            fixture.store.primary().account()
+        };
         assert_eq!(account.last_error_reason(), reason);
         if reason.is_some() {
             assert_eq!(

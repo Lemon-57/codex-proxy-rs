@@ -1451,7 +1451,7 @@ impl PgProviderAccountRepository {
         update.validate()?;
         let result = sqlx::query(
             "with previous as (
-                 select id, provider_kind, authentication_kind, credential_state, last_error_reason, credential_observed_at
+                 select id, credential_state, last_error_reason, credential_observed_at
                  from provider_accounts
                  where id = $1 and credential_revision = $2
                  for update
@@ -1484,12 +1484,6 @@ impl PgProviderAccountRepository {
                  updated_at = greatest(now(), a.updated_at, $4)
              from previous p, ranked r, new_ranked n
              where a.id = p.id and r.id = p.id
-               and (
-                 $5 is distinct from 'credential_invalid'
-                 or p.provider_kind <> 'antigravity' or p.authentication_kind <> 'oauth'
-                 or p.last_error_reason is distinct from 'account_unverified'
-                    and p.last_error_reason is distinct from 'upstream_not_found'
-               )
                and (
                  n.new_rank > r.prev_rank
                  or (n.new_rank = r.prev_rank

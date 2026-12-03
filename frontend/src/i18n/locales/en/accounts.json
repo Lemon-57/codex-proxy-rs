@@ -629,6 +629,8 @@
     "fields": {
       "upstreamNotFound": "Upstream returned 404 (entity not found)",
       "upstreamNotFoundHelp": "Google returned Requested entity was not found. The system will retest and resume scheduling automatically after a successful probe. If the error persists, reauthorize or replace the account.",
+      "googleVerifyLink": "Verify with Google",
+      "googleAppealLink": "Submit an appeal to Google",
       "googleVerificationHelp": "Open the Google verification link, finish verification, then complete authorization. Scheduling resumes after a successful verification or automatic retest.",
       "googleAppealHelp": "Use the Google appeal link if available. Scheduling resumes after successful reauthorization or an automatic retest.",
       "platformType": "Provider",

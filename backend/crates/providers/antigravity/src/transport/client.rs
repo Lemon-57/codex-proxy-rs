@@ -15,9 +15,10 @@ use super::failure::{network, sent, successful, unsent};
 use crate::profile::ClientProfile;
 use gateway_core::engine::middleware::MiddlewareHeader;
 // Desktop 独立搜索使用固定任务指令，常规生成与计数使用账号画像
-static SEARCH_INSTRUCTION: std::sync::LazyLock<&RawValue> = std::sync::LazyLock::new(|| {
-    serde_json::from_str(r#"{"parts":[{"text":"Search the web for the query and return a concise answer grounded in the sources."}]}"#).expect("valid static search instruction")
-});
+static SEARCH_INSTRUCTION: std::sync::LazyLock<Result<&RawValue, serde_json::Error>> =
+    std::sync::LazyLock::new(|| {
+        serde_json::from_str(r#"{"parts":[{"text":"Search the web for the query and return a concise answer grounded in the sources."}]}"#)
+    });
 
 const GENERATION_TIMEOUT: Duration = Duration::from_secs(600);
 const MAX_CONTROL_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
@@ -272,7 +273,12 @@ impl CloudCodeClient {
             request: &'a RawValue,
         }
         let instruction = match mode {
-            GenerateMode::WebSearch => Some(*SEARCH_INSTRUCTION),
+            GenerateMode::WebSearch => Some(
+                SEARCH_INSTRUCTION
+                    .as_ref()
+                    .copied()
+                    .map_err(|_| unsent(Kind::ProviderInfrastructureUnavailable))?,
+            ),
             GenerateMode::Chat { .. } | GenerateMode::Json | GenerateMode::Stream => {
                 Some(self.system_instruction.as_ref())
             }

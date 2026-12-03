@@ -8,12 +8,43 @@ use gateway_core::{
     upstream::UpstreamSendState,
 };
 use serde_json::Value;
-use std::time::{Duration, SystemTime};
+use std::{
+    path::PathBuf,
+    sync::OnceLock,
+    time::{Duration, SystemTime},
+};
 
 use super::{
     account::{safe_google_https_url, validation_challenge_from_document},
     failure::google_error,
 };
+
+const HEALTH_WRITE_TIMEOUT: Duration = Duration::from_secs(2);
+
+#[derive(Clone, Default)]
+pub(crate) struct HealthMarkGate(Option<PathBuf>);
+
+impl HealthMarkGate {
+    pub(crate) fn for_path(path: PathBuf) -> Self {
+        Self(Some(path))
+    }
+
+    pub(crate) fn from_env() -> Self {
+        static GATE: OnceLock<HealthMarkGate> = OnceLock::new();
+        GATE.get_or_init(|| {
+            let gate = std::env::var_os("CPR_AGY_HEALTH_MARKS_ENABLE_FILE")
+                .filter(|path| !path.to_string_lossy().trim().is_empty())
+                .map(|path| Self::for_path(path.into()))
+                .unwrap_or_default();
+            tracing::info!(
+                enable_file_configured = gate.0.is_some(),
+                "Antigravity account health mark gate configured"
+            );
+            gate
+        })
+        .clone()
+    }
+}
 
 pub(crate) struct AccountHealthFailure {
     pub(crate) reason: Reason,
@@ -166,37 +197,59 @@ fn format_message(
 
 pub(crate) async fn mark_health(
     store: &dyn ProviderAccountStore,
+    gate: &HealthMarkGate,
     account: &ProviderAccount,
     health: AccountHealthFailure,
     observed_at: SystemTime,
 ) {
+    let Some(credential_state) = health.reason.antigravity_health_state() else {
+        return;
+    };
     let class = health.reason.as_str();
-    let result = tokio::time::timeout(
-        Duration::from_millis(100),
-        store.apply_state_change(AccountStateChange {
-            account_id: account.id().clone(),
-            expected_revision: account.revision(),
-            credential_state: health
-                .reason
-                .antigravity_health_state()
-                .expect("health state"),
-            observed_at,
-            error_reason: Some(health.reason),
-            message: Some(health.message),
-        }),
-    )
+    let result = tokio::time::timeout(HEALTH_WRITE_TIMEOUT, async {
+        if let Some(path) = &gate.0
+            && !tokio::fs::try_exists(path).await.unwrap_or(false)
+        {
+            tracing::info!(
+                account_id = account.id().as_str(),
+                class,
+                "Antigravity account health mark deferred"
+            );
+            return Ok(());
+        }
+        match store
+            .apply_state_change(AccountStateChange {
+                account_id: account.id().clone(),
+                expected_revision: account.revision(),
+                credential_state,
+                observed_at,
+                error_reason: Some(health.reason),
+                message: Some(health.message),
+            })
+            .await
+        {
+            Ok(()) => tracing::info!(
+                account_id = account.id().as_str(),
+                class,
+                "Antigravity account health marked"
+            ),
+            Err(error) if error.kind() == StoreErrorKind::Conflict => {}
+            Err(error) => return Err(error),
+        }
+        Ok(())
+    })
     .await;
     match result {
-        Ok(Ok(())) => tracing::info!(
-            account_id = account.id().as_str(),
-            class,
-            "Antigravity account health marked"
-        ),
-        Ok(Err(error)) if error.kind() == StoreErrorKind::Conflict => {}
-        _ => tracing::warn!(
+        Ok(Ok(())) => {}
+        Ok(Err(_)) => tracing::warn!(
             account_id = account.id().as_str(),
             class,
             "Antigravity account health mark failed"
+        ),
+        Err(_) => tracing::warn!(
+            account_id = account.id().as_str(),
+            class,
+            "Antigravity account health mark timed out"
         ),
     }
 }
@@ -208,7 +261,7 @@ pub(crate) async fn clear_health(
     observed_at: SystemTime,
 ) {
     let result = tokio::time::timeout(
-        Duration::from_millis(100),
+        HEALTH_WRITE_TIMEOUT,
         store.clear_antigravity_health(account.id(), account.revision(), reason, observed_at),
     )
     .await;

@@ -537,8 +537,16 @@ async fn validation_required_returns_google_verification_url_and_succeeds_after_
         .mount(&server)
         .await;
 
-    let f = Fixture::new(&server.uri());
-    let account = f.store.primary().loaded.lock().unwrap().account.clone();
+    let dir = tempfile::tempdir().unwrap();
+    let enable = dir.path().join("enable-health-marks");
+    let f = Fixture::with_health_gate(&server.uri(), enable.clone());
+    let account = f.store.primary().account();
+    assert!(matches!(
+        f.admin.verify_authorization(account.id()).await.unwrap(),
+        AuthorizationVerificationOutcome::Required(_)
+    ));
+    assert_eq!(f.store.primary().account().last_error_reason(), None);
+    std::fs::write(&enable, []).unwrap();
     assert_eq!(
         f.admin.plan_type_display("g1-ultra-tier").as_deref(),
         Some("Google AI Ultra")
@@ -578,6 +586,7 @@ async fn validation_required_returns_google_verification_url_and_succeeds_after_
         ).as_str()));
     }
 
+    std::fs::remove_file(&enable).unwrap();
     // 模拟用户完成浏览器验证后重新确认最终授权
     server.reset().await;
     Mock::given(path("/v1internal:loadCodeAssist"))

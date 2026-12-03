@@ -4440,3 +4440,160 @@ async fn antigravity_refresh_cas_rotates_tokens_without_clearing_health() {
     }
     database.close().await;
 }
+
+#[tokio::test]
+async fn antigravity_health_v11_rank_transitions_and_ready_refresh() {
+    use AccountErrorReason::{
+        AccessTokenExpired, AccountBanned, AccountUnverified, CredentialInvalid, UpstreamNotFound,
+    };
+
+    let Some(database) = TestDatabase::create("agy_health_v11").await else {
+        return;
+    };
+    let migrations: Vec<i64> =
+        sqlx::query_scalar("select version from _sqlx_migrations where success order by version")
+            .fetch_all(&database.pool)
+            .await
+            .unwrap();
+    assert_eq!(migrations, (1..=67).collect::<Vec<_>>());
+    let repository = PgProviderAccountRepository::new(database.pool.clone());
+    let revision = CredentialRevision::new(1).unwrap();
+    let insert = async |suffix| {
+        let id = ProviderAccountId::new(format!("acct_agy_v11_{suffix}")).unwrap();
+        let mut row = account(id.as_str(), id.as_str());
+        row.provider_kind = "antigravity".into();
+        repository.insert_provider_account(row).await.unwrap();
+        id
+    };
+    let apply = async |id: &ProviderAccountId, state, reason, observed_at| {
+        repository
+            .apply_state_change(AccountStateChange {
+                account_id: id.clone(),
+                expected_revision: revision,
+                credential_state: state,
+                observed_at,
+                error_reason: Some(reason),
+                message: Some(reason.as_str().to_owned()),
+            })
+            .await
+    };
+
+    for old in [AccountUnverified, UpstreamNotFound, AccountBanned] {
+        let id = insert(old.as_str()).await;
+        let now = SystemTime::now() + Duration::from_millis(10);
+        apply(&id, old.antigravity_health_state().unwrap(), old, now)
+            .await
+            .unwrap();
+        let stale = apply(
+            &id,
+            CredentialState::Invalid,
+            CredentialInvalid,
+            now - Duration::from_millis(1),
+        )
+        .await;
+        assert_eq!(
+            stale.unwrap_err().kind(),
+            gateway_core::error::StoreErrorKind::Conflict
+        );
+        let newer = apply(
+            &id,
+            CredentialState::Invalid,
+            CredentialInvalid,
+            now + Duration::from_millis(1),
+        )
+        .await;
+        if old == AccountBanned {
+            assert_eq!(
+                newer.unwrap_err().kind(),
+                gateway_core::error::StoreErrorKind::Conflict
+            );
+        } else {
+            newer.unwrap();
+        }
+        let current = repository.get_account(&id).await.unwrap().unwrap();
+        assert_eq!(
+            current.last_error_reason(),
+            Some(if old == AccountBanned {
+                AccountBanned
+            } else {
+                CredentialInvalid
+            })
+        );
+    }
+
+    let id = insert("rank").await;
+    let now = SystemTime::now() + Duration::from_millis(10);
+    apply(&id, CredentialState::Invalid, UpstreamNotFound, now)
+        .await
+        .unwrap();
+    let rank_one = apply(
+        &id,
+        CredentialState::Expired,
+        AccessTokenExpired,
+        now + Duration::from_millis(1),
+    )
+    .await;
+    assert_eq!(
+        rank_one.unwrap_err().kind(),
+        gateway_core::error::StoreErrorKind::Conflict
+    );
+    assert_eq!(
+        repository
+            .get_account(&id)
+            .await
+            .unwrap()
+            .unwrap()
+            .last_error_reason(),
+        Some(UpstreamNotFound)
+    );
+    apply(
+        &id,
+        CredentialState::Banned,
+        AccountBanned,
+        now + Duration::from_millis(1),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        repository
+            .get_account(&id)
+            .await
+            .unwrap()
+            .unwrap()
+            .credential_state(),
+        CredentialState::Banned
+    );
+
+    let id = insert("ready").await;
+    let now = SystemTime::now() + Duration::from_millis(10);
+    let ready = CredentialCasUpdate::new(
+        id.clone(),
+        revision,
+        ProviderAccountUpdate {
+            account_id: id.clone(),
+            name: "unchanged".into(),
+            email: None,
+            plan_type: None,
+        },
+        plaintext_credential("v11-ready-refresh"),
+        true,
+        Some(now + Duration::from_secs(3600)),
+        None,
+    )
+    .unwrap()
+    .preserving_profile()
+    .with_account_state(CredentialState::Ready, now, None, None)
+    .preserving_credential_errors();
+    assert_eq!(
+        repository.compare_and_swap_credential(ready).await.unwrap(),
+        CredentialCasOutcome::Updated(CredentialRevision::new(2).unwrap())
+    );
+    let current = repository.load_current_credential(&id).await.unwrap();
+    assert_eq!(current.account.credential_state(), CredentialState::Ready);
+    assert_eq!(current.account.last_error_reason(), None);
+    assert_eq!(
+        current.credential.expose_to_provider()["access_token"],
+        "v11-ready-refresh"
+    );
+    database.close().await;
+}

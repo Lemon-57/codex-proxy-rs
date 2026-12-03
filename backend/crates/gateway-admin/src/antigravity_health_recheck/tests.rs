@@ -31,10 +31,13 @@ fn initial_delay_and_failed_probe_backoff_follow_the_health_class() {
                 slot.due_at.duration_since(finished_at).unwrap().as_secs(),
                 minutes * 60
             );
-            assert_eq!(slot.last_probe_finished_at, Some(finished_at));
         }
     }
-    let mut banned = ScheduledRecheck::new(&candidate(AccountErrorReason::AccountBanned, now), now);
+    let marked_at = now - Duration::from_secs(3600);
+    let mut banned = ScheduledRecheck::new(
+        &candidate(AccountErrorReason::AccountBanned, marked_at),
+        now,
+    );
     let six_hours = Duration::from_secs(6 * 3600);
     assert_eq!(banned.due_at, now + six_hours);
     let finished_at = banned.due_at;
@@ -44,16 +47,104 @@ fn initial_delay_and_failed_probe_backoff_follow_the_health_class() {
 
 #[test]
 fn reported_h3_model_is_used_only_for_the_h3_class() {
+    use crate::model::provider_credentials::ProviderModel;
     let mut item = candidate(AccountErrorReason::UpstreamNotFound, SystemTime::UNIX_EPOCH);
     item.message = Some(
         "Google 404 NOT_FOUND (models/gemini-example): Requested entity was not found.".into(),
     );
+    let model = |id: &str| ProviderModel {
+        id: UpstreamModelId::new(id).unwrap(),
+        name: id.to_owned(),
+    };
+    let fallback = model("models/gemini-first");
+    let recorded = model("models/gemini-example");
+    let catalog = [fallback.clone(), recorded.clone()];
+    assert_eq!(recheck_model(&item, &catalog), Some(recorded.id));
     assert_eq!(
-        recorded_model(&item).unwrap().as_str(),
-        "models/gemini-example"
+        recheck_model(&item, std::slice::from_ref(&fallback)),
+        Some(fallback.id.clone())
     );
+    assert_eq!(recheck_model(&item, &[]), None);
     item.reason = AccountErrorReason::AccountUnverified;
-    assert_eq!(recorded_model(&item), None);
+    assert_eq!(recheck_model(&item, &catalog), Some(fallback.id));
+}
+
+#[test]
+fn cycle_orders_probes_limits_work_and_keeps_skipped_attempts() {
+    let first_cycle = SystemTime::UNIX_EPOCH + Duration::from_secs(3600);
+    let mut schedule = RecheckSchedule::default();
+    assert_eq!(schedule.begin_cycle(first_cycle), first_cycle);
+    let make = |id: &str, secs| {
+        let mut account = candidate(
+            AccountErrorReason::UpstreamNotFound,
+            first_cycle + Duration::from_secs(secs),
+        );
+        account.account_id = ProviderAccountId::new(id).unwrap();
+        account
+    };
+    let first = make("acct_z", 0);
+    let second = make("acct_y", 10);
+    let third = make("acct_x", 20);
+    let candidates = vec![third.clone(), second.clone(), first.clone()];
+    let now = first_cycle + Duration::from_secs(330);
+    assert_eq!(schedule.begin_cycle(now), first_cycle);
+    let due = schedule.due_candidates(candidates.clone(), first_cycle, now);
+    assert_eq!(
+        due.iter()
+            .map(|item| item.account_id.as_str())
+            .collect::<Vec<_>>(),
+        ["acct_z", "acct_y"]
+    );
+    schedule.record_probe(&first, ProbeOutcome::Skipped, now);
+    schedule.record_probe(&second, ProbeOutcome::Failed, now);
+    assert_eq!(schedule.entries[&first.account_id].attempt, 0);
+    assert_eq!(schedule.entries[&second.account_id].attempt, 1);
+    let next = schedule.due_candidates(candidates, first_cycle, now + TICK);
+    assert_eq!(
+        next.iter()
+            .map(|item| item.account_id.as_str())
+            .collect::<Vec<_>>(),
+        ["acct_x", "acct_z"]
+    );
+    schedule.record_probe(&third, ProbeOutcome::Succeeded, now + TICK);
+    assert!(!schedule.entries.contains_key(&third.account_id));
+}
+
+#[test]
+fn changed_class_and_new_mark_restart_the_delay() {
+    let now = SystemTime::UNIX_EPOCH + Duration::from_secs(3600);
+    let mut schedule = RecheckSchedule::default();
+    let first_cycle = schedule.begin_cycle(now);
+    let mut item = candidate(AccountErrorReason::AccountUnverified, now);
+    let due = now + Duration::from_secs(300);
+    assert_eq!(
+        schedule
+            .due_candidates(vec![item.clone()], first_cycle, due)
+            .len(),
+        1
+    );
+    schedule.record_probe(&item, ProbeOutcome::Failed, due);
+    item.marked_at = due + Duration::from_secs(3);
+    assert!(
+        schedule
+            .due_candidates(vec![item.clone()], first_cycle, item.marked_at)
+            .is_empty()
+    );
+    assert_eq!(schedule.entries[&item.account_id].attempt, 0);
+    assert_eq!(
+        schedule.entries[&item.account_id].due_at,
+        item.marked_at + Duration::from_secs(300)
+    );
+    item.reason = AccountErrorReason::AccountBanned;
+    assert!(
+        schedule
+            .due_candidates(vec![item.clone()], first_cycle, item.marked_at)
+            .is_empty()
+    );
+    assert_eq!(
+        schedule.entries[&item.account_id].due_at,
+        item.marked_at + Duration::from_secs(6 * 3600)
+    );
 }
 
 #[tokio::test]

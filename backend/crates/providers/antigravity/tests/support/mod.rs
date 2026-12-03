@@ -26,8 +26,8 @@ use gateway_core::{
     provider_ports::{ProviderLeaseGuard, ProviderStoreError, ProviderStorePorts},
     routing::{
         ClientRoutingScope, ConfigRevision, FrozenAccountScope, ModelCapabilities, ProviderKind,
-        ProviderModel, PublicModelId, RoutingContext, RuntimeAccount, RuntimeAccountDirectory,
-        RuntimeSnapshot, UpstreamModelId,
+        ProviderModel, PublicModelId, RoutingContext, RoutingPlan, RuntimeAccount,
+        RuntimeAccountDirectory, RuntimeSnapshot, UpstreamModelId,
     },
     settings::SettingsValues,
 };
@@ -127,6 +127,29 @@ impl MemoryPorts {
     }
 }
 
+impl MemoryAccount {
+    pub(crate) fn account(&self) -> ProviderAccount {
+        self.loaded.lock().unwrap().account.clone()
+    }
+
+    pub(crate) async fn wait_for_health(
+        &self,
+        reason: Option<gateway_core::account::AccountErrorReason>,
+    ) -> ProviderAccount {
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let current = self.account();
+                if current.last_error_reason() == reason {
+                    break current;
+                }
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("background health feedback")
+    }
+}
+
 struct Lease(Arc<AtomicUsize>);
 impl Drop for Lease {
     fn drop(&mut self) {
@@ -158,6 +181,17 @@ impl Fixture {
 
     pub(crate) fn with_two_accounts(origin: &str) -> Self {
         Self::with_accounts(origin, &["fixture", "standby"])
+    }
+
+    pub(crate) fn with_health_gate(origin: &str, path: std::path::PathBuf) -> Self {
+        Self::with_accounts_guard_and_tuning(
+            origin,
+            &["fixture"],
+            Arc::new(gateway_core::provider_ports::NoopProviderRefusalGuardPort),
+            Default::default(),
+            Default::default(),
+            crate::transport::health::HealthMarkGate::for_path(path),
+        )
     }
 
     fn with_accounts(origin: &str, names: &[&str]) -> Self {
@@ -200,6 +234,7 @@ impl Fixture {
             Arc::new(gateway_core::provider_ports::NoopProviderRefusalGuardPort),
             crate::provider::refusal_guard::RefusalGuardPolicy::default(),
             tuning,
+            Default::default(),
         )
     }
 
@@ -215,6 +250,7 @@ impl Fixture {
             refusal_guard,
             policy,
             crate::provider::pacing::RuntimeTuningPolicy::default(),
+            Default::default(),
         )
     }
 
@@ -224,6 +260,7 @@ impl Fixture {
         refusal_guard: Arc<dyn gateway_core::provider_ports::ProviderRefusalGuardPort>,
         policy: crate::provider::refusal_guard::RefusalGuardPolicy,
         tuning: crate::provider::pacing::RuntimeTuningPolicy,
+        gate: crate::transport::health::HealthMarkGate,
     ) -> Self {
         let kind = ProviderKind::new("antigravity").unwrap();
         let oauth = Arc::new(GoogleOAuth::for_provider().unwrap());
@@ -328,13 +365,16 @@ impl Fixture {
             oauth.registration(),
             origin.clone(),
         ));
-        let quota = Arc::new(crate::credential::quota::QuotaService::new(
-            kind.clone(),
-            store.clone(),
-            credentials.clone(),
-            catalog.clone(),
-            origin.clone(),
-        ));
+        let quota = Arc::new(
+            crate::credential::quota::QuotaService::new(
+                kind.clone(),
+                store.clone(),
+                credentials.clone(),
+                catalog.clone(),
+                origin.clone(),
+            )
+            .with_health_mark_gate(gate),
+        );
         let provider = Arc::new(
             AntigravityProvider::new(
                 kind.clone(),
@@ -390,6 +430,14 @@ fn primary_scope() -> Arc<FrozenAccountScope> {
 }
 
 pub(crate) fn request(stream: bool) -> ProviderRequest {
+    let (operation, plan) = generation_plan(stream, primary_scope());
+    ProviderRequest::new(operation, plan.candidates()[0].clone())
+}
+
+pub(crate) fn generation_plan(
+    stream: bool,
+    scope: Arc<FrozenAccountScope>,
+) -> (Operation, RoutingPlan) {
     let operation = Operation::Generate(GenerateRequest::from_protocol_payload(
         ProtocolPayload::json_object(
             GENAI_PROTOCOL,
@@ -420,11 +468,11 @@ pub(crate) fn request(stream: bool) -> ProviderRequest {
         .plan(
             &PublicModelId::new("fixture-model").unwrap(),
             &operation,
-            primary_scope(),
+            scope,
             &RoutingContext::default(),
         )
         .unwrap();
-    ProviderRequest::new(operation, plan.candidates()[0].clone())
+    (operation, plan)
 }
 
 pub(crate) fn context(

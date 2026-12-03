@@ -6,6 +6,7 @@ mod chat;
 mod count;
 mod execution;
 mod feedback;
+mod health;
 pub(crate) mod pacing;
 pub(crate) mod refusal_guard;
 mod selection;
@@ -30,7 +31,7 @@ use gateway_core::{
     },
     routing::{ProviderCatalogGeneration, ProviderKind, ProviderModelCapabilities},
 };
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 pub(crate) struct AntigravityProvider {
     kind: ProviderKind,
@@ -46,6 +47,7 @@ pub(crate) struct AntigravityProvider {
     origin: url::Url,
     clients: crate::transport::ClientPool,
     feedback: Arc<AccountFeedbackStats>,
+    health_evidence: Mutex<health::HealthEvidence>,
     refusal_guard: Arc<dyn ProviderRefusalGuardPort>,
     refusal_guard_policy: refusal_guard::RefusalGuardPolicy,
     tuning: pacing::RuntimeTuningPolicy,
@@ -63,6 +65,8 @@ impl AntigravityProvider {
         release: Arc<ReleaseService>,
         origin: url::Url,
     ) -> Self {
+        // Validate the built-in pricing literals before handling requests.
+        let _ = crate::billing::defaults();
         Self {
             credentials,
             quota,
@@ -77,6 +81,7 @@ impl AntigravityProvider {
             origin,
             clients: Default::default(),
             feedback: ports.account_feedback(),
+            health_evidence: Default::default(),
             refusal_guard: ports.refusal_guard(),
             refusal_guard_policy: refusal_guard::RefusalGuardPolicy::default(),
             tuning: pacing::RuntimeTuningPolicy::default(),

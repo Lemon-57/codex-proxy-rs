@@ -158,26 +158,31 @@ const errorRecoveryHints = computed<Record<AccountErrorReason, string>>(() => ({
 function healthErrorLink(input: AccountStatusPresentationInput) {
   if (input.provider !== 'antigravity' || !input.errorMessage)
     return null
-  const label = input.errorReason === 'account_unverified'
-    ? 'Verify'
+  const action = input.errorReason === 'account_unverified'
+    ? {
+        marker: ' Verify: ',
+        label: t('accounts.fields.googleVerifyLink'),
+      }
     : input.errorReason === 'account_banned'
-      ? 'Appeal'
+      ? {
+          marker: ' Appeal: ',
+          label: t('accounts.fields.googleAppealLink'),
+        }
       : null
-  if (!label)
+  if (!action)
     return null
-  const marker = ` ${label}: `
-  const split = input.errorMessage.lastIndexOf(marker)
+  const split = input.errorMessage.lastIndexOf(action.marker)
   if (split < 0)
     return null
   try {
-    const url = new URL(input.errorMessage.slice(split + marker.length))
-    if (url.protocol !== 'https:' || url.username || url.password
+    const url = new URL(input.errorMessage.slice(split + action.marker.length))
+    if (url.protocol !== 'https:' || url.port || url.username || url.password
       || !(url.hostname === 'forms.gle' || url.hostname.endsWith('.google.com'))) {
       return null
     }
     return {
       text: input.errorMessage.slice(0, split),
-      link: { label, href: url.href },
+      link: { label: action.label, href: url.href },
     }
   }
   catch {

@@ -4,6 +4,7 @@ mod affinity;
 mod api_key;
 mod execution;
 mod headers;
+mod health;
 mod middleware;
 mod refusal_guard;
 mod round_robin;

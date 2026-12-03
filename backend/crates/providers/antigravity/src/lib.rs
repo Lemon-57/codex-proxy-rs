@@ -33,13 +33,16 @@ pub fn initialize(ports: ProviderStorePorts) -> Result<ProviderBundle, ConfigErr
         oauth.registration(),
         origin.clone(),
     ));
-    let quota = Arc::new(credential::quota::QuotaService::new(
-        kind.clone(),
-        ports.accounts(),
-        credentials.clone(),
-        catalog.clone(),
-        origin.clone(),
-    ));
+    let quota = Arc::new(
+        credential::quota::QuotaService::new(
+            kind.clone(),
+            ports.accounts(),
+            credentials.clone(),
+            catalog.clone(),
+            origin.clone(),
+        )
+        .with_health_mark_gate(transport::health::HealthMarkGate::from_env()),
+    );
     let core = Arc::new(
         provider::AntigravityProvider::new(
             kind.clone(),
