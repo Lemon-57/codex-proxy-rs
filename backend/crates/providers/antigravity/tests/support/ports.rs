@@ -138,13 +138,13 @@ impl ProviderCredentialStatePort for MemoryPorts {
         _account_id: &'a ProviderAccountId,
         _window: Duration,
     ) -> BoxFuture<'a, Result<u32, ProviderStoreError>> {
-        unreachable!("unused fixture port: ProviderCredentialStatePort::record_refresh_backoff")
+        Box::pin(async { Ok(1) })
     }
     fn clear_refresh_backoff<'a>(
         &'a self,
         _account_id: &'a ProviderAccountId,
     ) -> BoxFuture<'a, Result<(), ProviderStoreError>> {
-        unreachable!("unused fixture port: ProviderCredentialStatePort::clear_refresh_backoff")
+        Box::pin(async { Ok(()) })
     }
 }
 
@@ -545,9 +545,60 @@ impl ProviderAccountStore for MemoryPorts {
     }
     async fn compare_and_swap_credential(
         &self,
-        _update: CredentialCasUpdate,
+        update: CredentialCasUpdate,
     ) -> Result<CredentialCasOutcome, StoreError> {
-        unreachable!("unused fixture port: ProviderAccountStore::compare_and_swap_credential")
+        let preserve_errors = update.preserves_credential_errors();
+        let parts = update.into_parts();
+        let entry = &self.accounts[&parts.account_id];
+        let mut loaded = entry.loaded.lock().unwrap();
+        if loaded.account.revision() != parts.expected_revision {
+            return Ok(CredentialCasOutcome::Conflict);
+        }
+        let next_revision = CredentialRevision::new(parts.expected_revision.get() + 1).unwrap();
+        let keep_existing_error = preserve_errors
+            && (matches!(
+                loaded.account.credential_state(),
+                CredentialState::Invalid | CredentialState::Banned
+            ) || loaded.account.last_error_reason() == Some(AccountErrorReason::AccountBanned));
+        let (credential_state, last_error_reason, last_error_message) = match parts.account_state {
+            Some(state) if !keep_existing_error => {
+                (state.credential_state, state.error_reason, state.message)
+            }
+            _ => (
+                loaded.account.credential_state(),
+                loaded.account.last_error_reason(),
+                loaded.account.last_error_message().map(str::to_owned),
+            ),
+        };
+        let next_account = ProviderAccount::new(
+            loaded.account.id().clone(),
+            loaded.account.provider().clone(),
+            loaded.account.name().to_owned(),
+            loaded.account.upstream_user_id().map(str::to_owned),
+            loaded.account.authentication_kind().to_owned(),
+            next_revision,
+            if parts.preserve_access_token_expiry {
+                loaded.account.access_token_expires_at()
+            } else {
+                parts.access_token_expires_at
+            },
+        )
+        .with_profile(
+            loaded.account.email().map(str::to_owned),
+            loaded.account.upstream_account_id().map(str::to_owned),
+            loaded.account.plan_type().map(str::to_owned),
+        )
+        .with_account_facts(
+            loaded.account.enabled(),
+            credential_state,
+            loaded.account.quota(),
+            last_error_reason,
+            last_error_message,
+        )
+        .with_refresh_schedule(parts.has_refresh_token, parts.next_refresh_at);
+        loaded.account = next_account;
+        loaded.credential = parts.credential;
+        Ok(CredentialCasOutcome::Updated(next_revision))
     }
     async fn get_quotas(
         &self,
@@ -645,8 +696,10 @@ impl ProviderAccountStore for MemoryPorts {
                 change.error_reason,
                 change.message,
             );
+            Ok(())
+        } else {
+            Err(StoreError::new(StoreErrorKind::Conflict))
         }
-        Ok(())
     }
     async fn clear_antigravity_health(
         &self,

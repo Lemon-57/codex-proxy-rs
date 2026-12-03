@@ -284,7 +284,8 @@ impl CredentialService {
             .await
         {
             Err(failure) if failure.kind() == Kind::CredentialRefreshRequired => {
-                self.accounts
+                match self
+                    .accounts
                     .apply_state_change(AccountStateChange {
                         account_id: current.account.id().clone(),
                         expected_revision: current.account.revision(),
@@ -294,7 +295,13 @@ impl CredentialService {
                         message: Some("凭据需要重新授权".into()),
                     })
                     .await
-                    .map_err(|e| error(Kind::Unavailable).with_source(e))?;
+                {
+                    Ok(()) => {}
+                    Err(err) if err.kind() == gateway_core::error::StoreErrorKind::Conflict => {
+                        self.defer_refresh(current).await?;
+                    }
+                    Err(err) => return Err(error(Kind::Unavailable).with_source(err)),
+                }
                 return Err(failure);
             }
             Err(failure) => {

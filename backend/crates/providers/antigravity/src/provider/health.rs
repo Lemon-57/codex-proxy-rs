@@ -17,24 +17,36 @@ const MAX_ACCOUNTS_PER_MODEL: usize = 128;
 pub(super) struct HealthEvidence {
     models: BTreeMap<[u8; 32], ModelEvidence>,
     next_prune_at: Option<Instant>,
+    sequence: u64,
 }
 
 struct ModelEvidence {
     last_activity: Instant,
-    last_success: Option<Instant>,
-    strikes: BTreeMap<ProviderAccountId, Instant>,
+    last_success: Option<(Instant, u64)>,
+    strikes: BTreeMap<ProviderAccountId, (Instant, u64)>,
 }
 
 impl ModelEvidence {
     fn prune_strikes(&mut self, now: Instant) {
         self.strikes
-            .retain(|_, last| now.duration_since(*last) < WINDOW);
+            .retain(|_, (last, _)| now.duration_since(*last) < WINDOW);
+        if self
+            .last_success
+            .is_some_and(|(at, _)| now.duration_since(at) >= WINDOW)
+        {
+            self.last_success = None;
+        }
     }
 }
 
 impl HealthEvidence {
-    pub(super) fn success(&mut self, model: &str, now: Instant) {
-        self.model(model, now).last_success = Some(now);
+    pub(super) fn success(&mut self, model: &str, account: &ProviderAccountId, now: Instant) {
+        self.sequence = self.sequence.wrapping_add(1);
+        let seq = self.sequence;
+        let evidence = self.model(model, now);
+        evidence.prune_strikes(now);
+        evidence.strikes.remove(account);
+        evidence.last_success = Some((now, seq));
     }
 
     pub(super) fn strike(
@@ -43,21 +55,30 @@ impl HealthEvidence {
         account: &ProviderAccountId,
         now: Instant,
     ) -> bool {
+        self.sequence = self.sequence.wrapping_add(1);
+        let seq = self.sequence;
         let model = self.model(model, now);
         model.prune_strikes(now);
         if model.strikes.len() >= MAX_ACCOUNTS_PER_MODEL
             && !model.strikes.contains_key(account)
-            && let Some((oldest, _)) = model.strikes.iter().min_by_key(|(_, last)| *last)
+            && let Some((oldest, _)) = model.strikes.iter().min_by_key(|(_, (last, _))| *last)
         {
             let oldest = oldest.clone();
             model.strikes.remove(&oldest);
         }
-        // Only the most recent strike is needed to confirm the next one.
-        let confirmed = model.strikes.insert(account.clone(), now).is_some();
-        let recent_success = model
-            .last_success
-            .is_some_and(|success| now.duration_since(success) < WINDOW);
-        confirmed && (model.strikes.len() < 2 || recent_success)
+        // Only the most recent strike is needed to confirm the next one; a success
+        // only clears model-level suspicion for strikes that happened before it.
+        let confirmed = model.strikes.insert(account.clone(), (now, seq)).is_some();
+        let post_success_accounts = model
+            .strikes
+            .values()
+            .filter(|&&(_, strike_seq)| {
+                model
+                    .last_success
+                    .is_none_or(|(_, success_seq)| strike_seq > success_seq)
+            })
+            .count();
+        confirmed && post_success_accounts < 2
     }
 
     fn model(&mut self, model: &str, now: Instant) -> &mut ModelEvidence {

@@ -37,7 +37,7 @@ use crate::{
 mod evidence;
 
 #[test]
-fn h3_confirmation_expires_and_requires_model_success_when_accounts_disagree() {
+fn h3_confirmation_expires_and_requires_post_strike_model_success_when_accounts_disagree() {
     let mut evidence = evidence::HealthEvidence::default();
     let now = Instant::now();
     let primary = ProviderAccountId::new("acct_a").unwrap();
@@ -45,17 +45,24 @@ fn h3_confirmation_expires_and_requires_model_success_when_accounts_disagree() {
     assert!(!evidence.strike("healthy", &primary, now));
     assert!(evidence.strike("healthy", &primary, now));
 
+    // Sudden model removal after an earlier 200 must not mark every account H3.
+    evidence.success("removed", &primary, now);
+    assert!(!evidence.strike("removed", &primary, now));
+    assert!(!evidence.strike("removed", &secondary, now));
+    assert!(!evidence.strike("removed", &primary, now));
+    assert!(!evidence.strike("removed", &secondary, now));
+
     assert!(!evidence.strike("suspect", &primary, now));
     assert!(!evidence.strike("suspect", &secondary, now));
     assert!(!evidence.strike("suspect", &primary, now));
-    evidence.success("other-model", now);
+    evidence.success("other-model", &secondary, now);
     assert!(!evidence.strike("suspect", &secondary, now));
-    evidence.success("suspect", now);
+    evidence.success("suspect", &secondary, now);
     assert!(evidence.strike("suspect", &primary, now));
 
     let later = now + Duration::from_secs(599);
     assert!(evidence.strike("suspect", &primary, later));
-    assert!(evidence.strike("suspect", &secondary, later));
+    assert!(!evidence.strike("suspect", &secondary, later));
     assert!(!evidence.strike("suspect", &primary, later + Duration::from_secs(1)));
     assert!(!evidence.strike("healthy", &primary, later + Duration::from_secs(1)));
 }
@@ -104,13 +111,13 @@ fn incomplete_errors_are_ignored_and_multibyte_messages_keep_only_safe_links() {
 }
 
 #[tokio::test]
-async fn rollout_gate_allows_a_second_h3_strike_with_the_same_provider() {
+async fn rollout_gate_blocks_single_observation_marks_when_closed_and_allows_when_open() {
     let server = MockServer::start().await;
     let dir = tempfile::tempdir().unwrap();
     let enable = dir.path().join("enable-health-marks");
     let fixture = Fixture::with_health_gate(&server.uri(), enable.clone());
     Mock::given(path("/v1internal:generateContent"))
-        .respond_with(ResponseTemplate::new(404).set_body_raw(HEALTH_H3, "application/json"))
+        .respond_with(ResponseTemplate::new(403).set_body_raw(HEALTH_H1, "application/json"))
         .expect(2)
         .mount(&server)
         .await;
@@ -135,6 +142,7 @@ async fn rollout_gate_allows_a_second_h3_strike_with_the_same_provider() {
         assert_eq!(error.kind(), ProviderErrorKind::PermissionDenied);
         assert!(error.replay_is_safe());
         if attempt == 1 {
+            tokio::time::sleep(Duration::from_millis(50)).await;
             assert_eq!(fixture.store.primary().account().last_error_reason(), None);
             std::fs::write(&enable, []).unwrap();
         }
@@ -142,7 +150,7 @@ async fn rollout_gate_allows_a_second_h3_strike_with_the_same_provider() {
     fixture
         .store
         .primary()
-        .wait_for_health(Some(AccountErrorReason::UpstreamNotFound))
+        .wait_for_health(Some(AccountErrorReason::AccountBanned))
         .await;
     server.verify().await;
 }

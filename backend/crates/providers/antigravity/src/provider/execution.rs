@@ -527,7 +527,7 @@ impl AntigravityProvider {
                     }
                     let generation_ok = !counted && response.status() == reqwest::StatusCode::OK;
                     if generation_ok {
-                        feedback.record_generation_success(&model);
+                        feedback.record_generation_success(&model, &selected_account_id);
                     }
                     let mut health_clear = generation_sent_at.filter(|_| generation_ok)
                         .zip(selected.account.last_error_reason())

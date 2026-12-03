@@ -487,3 +487,54 @@ async fn export_rejects_foreign_registration_or_mismatched_subject() {
         assert_eq!(result.unwrap_err().kind(), Kind::Invalid);
     }
 }
+
+#[tokio::test]
+async fn banned_account_with_revoked_refresh_token_defers_refresh_and_keeps_ban() {
+    use gateway_core::account::{AccountErrorReason, AccountStateChange, ProviderAccountStore};
+
+    let (server, credentials, store) = fixture().await;
+    {
+        let mut loaded = store.primary().loaded.lock().unwrap();
+        let mut map = loaded.credential.expose_to_provider().clone();
+        map.insert(
+            "registration".into(),
+            json!(credentials.oauth.registration()),
+        );
+        loaded.credential = gateway_core::account::PlaintextCredential::new(map);
+    }
+    Mock::given(method("POST"))
+        .and(path("/token"))
+        .respond_with(ResponseTemplate::new(400).set_body_json(json!({
+            "error": "invalid_grant",
+            "error_description": "Token has been expired or revoked."
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let initial = store.primary().account();
+    store
+        .apply_state_change(AccountStateChange {
+            account_id: initial.id().clone(),
+            expected_revision: initial.revision(),
+            credential_state: CredentialState::Banned,
+            observed_at: std::time::SystemTime::now(),
+            error_reason: Some(AccountErrorReason::AccountBanned),
+            message: Some("Google 403 TOS_VIOLATION: disabled".into()),
+        })
+        .await
+        .unwrap();
+    let loaded = store.load_current_credential(initial.id()).await.unwrap();
+    assert_eq!(loaded.account.next_refresh_at(), None);
+
+    let err = credentials.refresh_due(&loaded).await.unwrap_err();
+    assert_eq!(err.kind(), Kind::CredentialRefreshRequired);
+
+    let after = store.primary().account();
+    assert_eq!(after.credential_state(), CredentialState::Banned);
+    assert_eq!(
+        after.last_error_reason(),
+        Some(AccountErrorReason::AccountBanned)
+    );
+    assert!(after.next_refresh_at().is_some());
+    server.verify().await;
+}

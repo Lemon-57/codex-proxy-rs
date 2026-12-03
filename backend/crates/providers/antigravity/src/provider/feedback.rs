@@ -3,7 +3,7 @@
 use super::AntigravityProvider;
 use crate::transport::health;
 use gateway_core::{
-    account::{AccountEligibilityPolicy, AccountErrorReason, ProviderAccount},
+    account::{AccountEligibilityPolicy, AccountErrorReason, ProviderAccount, ProviderAccountId},
     error::{ProviderError, ProviderErrorKind as Kind},
     provider_ports::{ProviderCooldownScope, ProviderScopedCooldown},
     routing::UpstreamModelId,
@@ -58,12 +58,16 @@ impl AntigravityProvider {
             .with_pre_delivery_retry()
     }
 
-    pub(super) fn record_generation_success(&self, model: &UpstreamModelId) {
+    pub(super) fn record_generation_success(
+        &self,
+        model: &UpstreamModelId,
+        account: &ProviderAccountId,
+    ) {
         let mut evidence = self
             .health_evidence
             .lock()
             .unwrap_or_else(|err| err.into_inner());
-        evidence.success(model.as_str(), Instant::now());
+        evidence.success(model.as_str(), account, Instant::now());
     }
 
     pub(super) fn clear_generation_health(
