@@ -1708,3 +1708,76 @@ async fn weekly_quota_check_failure_does_not_block_early_use_on_known_card() {
         .unwrap();
     assert_eq!(saved.state.last_result.as_deref(), Some("reset"));
 }
+
+#[tokio::test]
+async fn reconcile_skips_terminal_credential_states_without_triggering_refresh() {
+    for terminal_state in [
+        gateway_core::account::CredentialState::Expired,
+        gateway_core::account::CredentialState::Invalid,
+        gateway_core::account::CredentialState::Banned,
+    ] {
+        let events = events();
+        let provider = FakeProviderAdmin::new("openai", events.clone());
+        enable_capability(&provider);
+        *provider.quota_failure.lock().unwrap() =
+            Some(ProviderAdminErrorKind::CredentialRefreshRequired);
+        let store = FakeAccountStore::new("openai", events.clone());
+        {
+            let mut accounts = store.accounts.lock().unwrap();
+            accounts[0].credential_state = terminal_state;
+        }
+        let expiry = Utc::now() + TimeDelta::days(30);
+        let mut record = plan(expiry);
+        record.state.next_quota_check_at = None;
+        store
+            .automations
+            .lock()
+            .unwrap()
+            .insert("acct_test".into(), record);
+        let services = threshold_services(provider, store, Some(0), true).await;
+        services
+            .accounts()
+            .reconcile_reset_credit_automation(ProviderAccountId::new("acct_test").unwrap())
+            .await
+            .unwrap();
+        let recorded_events = recorded(&events);
+        assert!(
+            !recorded_events.contains(&"provider.prepare_refresh"),
+            "terminal state {terminal_state:?} must not trigger manual refresh"
+        );
+        assert!(
+            !recorded_events.contains(&"provider.quota"),
+            "terminal state {terminal_state:?} must not poll upstream quota"
+        );
+    }
+}
+
+#[tokio::test]
+async fn reconcile_skips_free_plan_inheriting_default_automation() {
+    let events = events();
+    let provider = FakeProviderAdmin::new("openai", events.clone());
+    enable_capability(&provider);
+    provider.set_quota(weekly_quota(100.0));
+    let store = FakeAccountStore::new("openai", events.clone());
+    {
+        let mut accounts = store.accounts.lock().unwrap();
+        accounts[0].plan_type = Some("free".into());
+    }
+    let services = threshold_services(provider, store.clone(), Some(0), true).await;
+    let status = services
+        .accounts()
+        .reset_credit_automation_status(ProviderAccountId::new("acct_test").unwrap())
+        .await
+        .unwrap();
+    assert!(!status.enabled);
+
+    services
+        .accounts()
+        .reconcile_reset_credit_automation(ProviderAccountId::new("acct_test").unwrap())
+        .await
+        .unwrap();
+    let recorded_events = recorded(&events);
+    assert!(!recorded_events.contains(&"provider.quota"));
+    assert!(!recorded_events.contains(&"provider.prepare_refresh"));
+    assert!(store.automations.lock().unwrap().is_empty());
+}

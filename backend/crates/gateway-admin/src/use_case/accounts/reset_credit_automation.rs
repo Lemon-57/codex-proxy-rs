@@ -9,6 +9,28 @@ use rand_core::{OsRng, RngCore as _};
 use sha2::{Digest as _, Sha256};
 
 #[derive(Clone, Copy)]
+struct ResetCreditAccountEligibility {
+    enabled: bool,
+    credential_usable: bool,
+    plan_excluded_from_default: bool,
+}
+
+fn automation_credential_usable(state: gateway_core::account::CredentialState) -> bool {
+    !matches!(
+        state,
+        gateway_core::account::CredentialState::Expired
+            | gateway_core::account::CredentialState::Invalid
+            | gateway_core::account::CredentialState::Banned
+    )
+}
+
+fn plan_excluded_from_default_automation(plan_type: Option<&str>) -> bool {
+    plan_type
+        .map(str::trim)
+        .is_some_and(|plan| plan.eq_ignore_ascii_case("free"))
+}
+
+#[derive(Clone, Copy)]
 enum Trigger {
     Expiry {
         lead: u32,
@@ -127,8 +149,12 @@ impl DefaultAccountsService {
         &self,
         account_id: &ProviderAccountId,
     ) -> Result<ResetCreditAutomationStatus, AdminError> {
-        self.require_reset_credit_automation(account_id).await?;
+        let eligibility = self
+            .require_reset_credit_automation_eligibility(account_id)
+            .await?;
         let settings = self.automation_settings().await?;
+        let default_enabled =
+            settings.reset_credit_default_enabled && !eligibility.plan_excluded_from_default;
         let lead_minutes = settings.reset_credit_lead_minutes;
         let weekly_trigger_remaining_percent = Trigger::from_settings(&settings).weekly_trigger();
         let record = self
@@ -138,14 +164,12 @@ impl DefaultAccountsService {
             .map_err(|e| map_store_error(e, "reset-credit automation"))?;
         let record = record.map(|mut r| {
             if r.state.inherits_default {
-                r.enabled = settings.reset_credit_default_enabled;
+                r.enabled = default_enabled;
             }
             r
         });
         Ok(ResetCreditAutomationStatus {
-            enabled: record
-                .as_ref()
-                .map_or(settings.reset_credit_default_enabled, |r| r.enabled),
+            enabled: record.as_ref().map_or(default_enabled, |r| r.enabled),
             lead_minutes,
             weekly_trigger_remaining_percent,
             next_discovery_at: record
@@ -190,17 +214,33 @@ impl DefaultAccountsService {
         })
     }
 
-    async fn require_reset_credit_automation(
+    async fn require_reset_credit_automation_eligibility(
         &self,
         account_id: &ProviderAccountId,
-    ) -> Result<bool, AdminError> {
+    ) -> Result<ResetCreditAccountEligibility, AdminError> {
         let (stored, provider) = self.provider_for_account(account_id).await?;
         let capabilities =
             provider.account_capabilities(account_id, &stored.account.authentication_kind);
         if !capabilities.reset_credits || !capabilities.consume_reset_credit {
             return Err(AdminError::invalid("当前账号不支持自动重置卡"));
         }
-        Ok(stored.account.enabled)
+        Ok(ResetCreditAccountEligibility {
+            enabled: stored.account.enabled,
+            credential_usable: automation_credential_usable(stored.account.credential_state),
+            plan_excluded_from_default: plan_excluded_from_default_automation(
+                stored.account.plan_type.as_deref(),
+            ),
+        })
+    }
+
+    async fn require_reset_credit_automation(
+        &self,
+        account_id: &ProviderAccountId,
+    ) -> Result<bool, AdminError> {
+        Ok(self
+            .require_reset_credit_automation_eligibility(account_id)
+            .await?
+            .enabled)
     }
 
     pub(super) async fn configure_automation(
@@ -544,7 +584,13 @@ impl DefaultAccountsService {
         {
             Some(record) => record,
             None if settings.reset_credit_default_enabled => {
-                if !self.require_reset_credit_automation(account_id).await? {
+                let eligibility = self
+                    .require_reset_credit_automation_eligibility(account_id)
+                    .await?;
+                if !eligibility.enabled
+                    || !eligibility.credential_usable
+                    || eligibility.plan_excluded_from_default
+                {
                     return Ok(());
                 }
                 let mut record = new_automation(account_id, Utc::now());
@@ -554,27 +600,41 @@ impl DefaultAccountsService {
             }
             None => return Ok(()),
         };
-        if record.state.inherits_default {
-            record.enabled = settings.reset_credit_default_enabled;
-        }
         if let Some(refresh) = &record.state.quota_refresh {
             if refresh.next_attempt_at <= Utc::now() {
+                let eligibility = self
+                    .require_reset_credit_automation_eligibility(account_id)
+                    .await?;
+                if !eligibility.credential_usable {
+                    return Ok(());
+                }
                 return self.refresh_consumed_quota(account_id, &mut record).await;
             }
             return Ok(());
         }
+        if record.state.inherits_default {
+            record.enabled = settings.reset_credit_default_enabled;
+        }
         if !record.enabled {
             return Ok(());
         }
-        match self.require_reset_credit_automation(account_id).await {
-            Ok(true) => {}
-            Ok(false) => return Ok(()),
+        let eligibility = match self
+            .require_reset_credit_automation_eligibility(account_id)
+            .await
+        {
+            Ok(eligibility) => eligibility,
             Err(error) => {
                 record.next_run_at = next_discovery(Utc::now(), self.timezone, OsRng.next_u64())
                     .ok_or_else(|| AdminError::internal("无法计算重置卡发现时间"))?;
                 self.save_automation(&mut record, None).await?;
                 return Err(error);
             }
+        };
+        if !eligibility.enabled
+            || !eligibility.credential_usable
+            || (record.state.inherits_default && eligibility.plan_excluded_from_default)
+        {
+            return Ok(());
         }
         let now = Utc::now();
         let settings = self.automation_settings().await?;

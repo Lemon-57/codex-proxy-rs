@@ -54,9 +54,32 @@ impl ResetCreditAutomationStore for PgAdminAccountStore {
         now: DateTime<Utc>,
         limit: u32,
     ) -> AdminStoreResult<Vec<String>> {
-        sqlx::query_scalar("select a.id from provider_accounts a cross join runtime_settings s where s.id=1 and (a.reset_credit_next_run_at <= $1 or a.reset_credit_automation_json is null or (a.reset_credit_automation_json #>> '{state,next_quota_check_at}' is null and a.reset_credit_automation_json #>> '{state,quota_refresh}' is null and a.reset_credit_automation_json #>> '{state,pending}' is null)) and ((a.enabled and a.provider_kind='openai' and a.authentication_kind='oauth' and case when a.reset_credit_automation_json is null or a.reset_credit_automation_json #>> '{state,inherits_default}'='true' then s.reset_credit_default_enabled else coalesce(a.reset_credit_automation_json->>'enabled_v2',a.reset_credit_automation_json->>'enabled')='true' end) or a.reset_credit_automation_json #> '{state,quota_refresh}' is not null and a.reset_credit_automation_json #> '{state,quota_refresh}' <> 'null'::jsonb) order by a.reset_credit_next_run_at nulls first, a.id limit $2")
-            .bind(now).bind(i64::from(limit)).fetch_all(&self.pool).await
-            .map_err(|source| automation_error("list due reset-credit automation", source))
+        sqlx::query_scalar(
+            "select a.id from provider_accounts a cross join runtime_settings s \
+             where s.id=1 \
+               and a.credential_state not in ('expired', 'invalid', 'banned') \
+               and (a.reset_credit_next_run_at <= $1 \
+                 or a.reset_credit_automation_json is null \
+                 or (a.reset_credit_automation_json #>> '{state,next_quota_check_at}' is null \
+                   and a.reset_credit_automation_json #>> '{state,quota_refresh}' is null \
+                   and a.reset_credit_automation_json #>> '{state,pending}' is null)) \
+               and ((a.enabled and a.provider_kind='openai' and a.authentication_kind='oauth' \
+                 and case \
+                   when a.reset_credit_automation_json is null \
+                     or a.reset_credit_automation_json #>> '{state,inherits_default}'='true' \
+                   then s.reset_credit_default_enabled \
+                     and lower(btrim(coalesce(a.plan_type, ''))) <> 'free' \
+                   else coalesce(a.reset_credit_automation_json->>'enabled_v2',a.reset_credit_automation_json->>'enabled')='true' \
+                 end) \
+                 or a.reset_credit_automation_json #> '{state,quota_refresh}' is not null \
+                   and a.reset_credit_automation_json #> '{state,quota_refresh}' <> 'null'::jsonb) \
+             order by a.reset_credit_next_run_at nulls first, a.id limit $2",
+        )
+        .bind(now)
+        .bind(i64::from(limit))
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|source| automation_error("list due reset-credit automation", source))
     }
 
     async fn save_reset_credit_automation(

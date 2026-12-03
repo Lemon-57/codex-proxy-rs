@@ -745,6 +745,27 @@ async fn reset_credit_automation_persists_pending_checks_cas_and_follows_account
         .set_provider_account_enabled(&record.account_id, true)
         .await
         .unwrap();
+    for terminal_state in ["expired", "invalid", "banned"] {
+        sqlx::query("update provider_accounts set credential_state = $2 where id = $1")
+            .bind(&record.account_id)
+            .bind(terminal_state)
+            .execute(&database.pool)
+            .await
+            .unwrap();
+        assert!(
+            store
+                .due_reset_credit_automations(replanned_at, 10)
+                .await
+                .unwrap()
+                .is_empty(),
+            "terminal credential_state {terminal_state} must be excluded from due_reset_credit_automations"
+        );
+    }
+    sqlx::query("update provider_accounts set credential_state = 'ready' where id = $1")
+        .bind(&record.account_id)
+        .execute(&database.pool)
+        .await
+        .unwrap();
     let stale = record.clone();
     record.enabled = false;
     record.revision = store
