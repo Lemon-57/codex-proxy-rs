@@ -237,6 +237,61 @@ impl PgAdminAccountStore {
 
 #[async_trait]
 impl AccountStore for PgAdminAccountStore {
+    async fn antigravity_health_recheck_candidates(
+        &self,
+    ) -> AdminStoreResult<Vec<gateway_admin::model::accounts::AntigravityHealthRecheckCandidate>>
+    {
+        use gateway_admin::model::accounts::AntigravityHealthRecheckCandidate;
+        let candidates = async {
+            let rows = sqlx::query(
+                "select id, credential_revision, coalesce(credential_observed_at, updated_at) as credential_observed_at, last_error_reason, last_error_message
+                 from provider_accounts
+                 where enabled and provider_kind = 'antigravity' and authentication_kind = 'oauth'
+                   and ((credential_state = 'banned' and last_error_reason = 'account_banned')
+                     or (credential_state = 'invalid' and last_error_reason in ('account_unverified','upstream_not_found')))",
+            )
+            .fetch_all(&self.pool)
+            .await
+            .map_err(|source| postgres_unavailable("list Antigravity health rechecks", source))?;
+            rows.iter().map(|row| {
+                let id = CoreProviderAccountId::new(rows::get::<String>(row, "id")?)
+                    .map_err(|source| invalid("invalid account id").with_source(source))?;
+                let revision = CoreCredentialRevision::new(to_u64(rows::get(row, "credential_revision")?)?)
+                    .map_err(|source| invalid("invalid credential revision").with_source(source))?;
+                let reason = rows::parse_error_reason(rows::get(row, "last_error_reason")?)?
+                    .ok_or_else(|| invalid("missing health reason"))?;
+                Ok(AntigravityHealthRecheckCandidate {
+                    account_id: id, revision, reason,
+                    message: rows::get(row, "last_error_message")?,
+                    marked_at: rows::get::<DateTime<Utc>>(row, "credential_observed_at")?.into(),
+                })
+            }).collect::<StoreResult<_>>()
+        }.await;
+        candidates.map_err(|error| admin_store_error(ENTITY, error))
+    }
+
+    async fn clear_antigravity_health_after_probe(
+        &self,
+        candidate: &gateway_admin::model::accounts::AntigravityHealthRecheckCandidate,
+        observed_at: std::time::SystemTime,
+    ) -> AdminStoreResult<bool> {
+        self.accounts
+            .clear_antigravity_health(
+                &candidate.account_id,
+                candidate.revision,
+                candidate.reason,
+                observed_at,
+            )
+            .await
+            .map_err(|_| {
+                AdminStoreError::new(
+                    AdminStoreErrorKind::Unavailable,
+                    ENTITY,
+                    "Antigravity health clear failed",
+                )
+            })
+    }
+
     async fn native_refresh_group_candidates(
         &self,
         command: &gateway_admin::model::accounts::NativeRefreshGroupMove,

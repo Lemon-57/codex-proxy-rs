@@ -368,17 +368,34 @@ impl fmt::Debug for ProviderDiagnostic {
 /// 它会被持久化并由管理端显式返回，但普通
 /// `Debug`/`Display` 不输出正文，避免在非运维日志中重复扩散
 #[derive(Clone, PartialEq, Eq)]
-pub struct RawUpstreamError(String);
+pub struct RawUpstreamError {
+    text: String,
+    complete: bool,
+}
 
 impl RawUpstreamError {
     #[must_use]
     pub fn new(value: impl Into<String>) -> Self {
-        Self(value.into())
+        Self {
+            text: value.into(),
+            complete: true,
+        }
+    }
+
+    #[must_use]
+    pub const fn incomplete(mut self) -> Self {
+        self.complete = false;
+        self
+    }
+
+    #[must_use]
+    pub const fn is_complete(&self) -> bool {
+        self.complete
     }
 
     #[must_use]
     pub fn as_str(&self) -> &str {
-        &self.0
+        &self.text
     }
 }
 
@@ -768,6 +785,13 @@ impl ProviderError {
         self.failure_observation
             .as_deref()
             .is_some_and(|observation| observation.session_binding_recovery)
+    }
+
+    /// Reclassify a failure using provider-specific upstream facts.
+    #[must_use]
+    pub const fn with_kind(mut self, kind: ProviderErrorKind) -> Self {
+        self.kind = kind;
+        self
     }
 
     /// 标记 Provider 已证明本次失败可在下游提交前安全重放

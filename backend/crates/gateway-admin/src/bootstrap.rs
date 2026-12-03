@@ -235,6 +235,11 @@ async fn initialize_inner(
         backup_task.into_worker()?,
         import_task.into_worker()?,
         freeze_recovery.into_worker()?,
+        crate::antigravity_health_recheck::AntigravityHealthRecheckTask::new(
+            accounts.clone(),
+            store.accounts(),
+        )
+        .into_worker()?,
         reset_credit_worker::ResetCreditAutomationTask {
             accounts,
             store: store.accounts(),

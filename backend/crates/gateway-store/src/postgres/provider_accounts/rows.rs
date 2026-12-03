@@ -369,7 +369,10 @@ pub(crate) const REFRESH_CANDIDATES_SELECT: &str = "select coalesce(proxy_enable
        on outbound_proxy_id = location_proxy_id
      where provider_kind = $1
        and has_refresh_token
-       and credential_state in ('unknown', 'ready')
+       and (credential_state in ('unknown', 'ready')
+         or ($1 = 'antigravity' and authentication_kind = 'oauth' and enabled
+           and ((credential_state = 'banned' and last_error_reason = 'account_banned')
+             or (credential_state = 'invalid' and last_error_reason in ('account_unverified', 'upstream_not_found')))))
        and access_token_expires_at is not null
        and (
          access_token_expires_at <= $3

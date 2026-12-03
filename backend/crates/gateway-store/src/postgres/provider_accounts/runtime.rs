@@ -5,7 +5,8 @@ use std::{collections::BTreeMap, time::SystemTime};
 use futures::future::join_all;
 use gateway_core::{
     account::{
-        AccountStatusFacts, AccountStatusProjection, ProviderAccountId, resolve_account_status,
+        AccountStatusFacts, AccountStatusProjection, ProviderAccountId,
+        resolve_provider_account_status,
     },
     provider_ports::ProviderCooldownPort,
 };
@@ -18,7 +19,7 @@ pub(crate) fn account_status_projection(
     now: SystemTime,
     cooldown: Option<gateway_core::account::AccountCooldown>,
 ) -> AccountStatusProjection {
-    resolve_account_status(
+    resolve_provider_account_status(
         &AccountStatusFacts {
             quota_paused: account.quota_paused,
             enabled: account.enabled,
@@ -30,6 +31,8 @@ pub(crate) fn account_status_projection(
             last_error_message: account.last_error_message.clone(),
         },
         now,
+        &account.provider_kind,
+        &account.authentication_kind,
     )
 }
 

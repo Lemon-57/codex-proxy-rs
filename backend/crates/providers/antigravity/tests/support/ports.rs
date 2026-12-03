@@ -594,8 +594,8 @@ impl ProviderAccountStore for MemoryPorts {
                 current.account.enabled(),
                 current.account.credential_state(),
                 observation.state,
-                None,
-                None,
+                current.account.last_error_reason(),
+                current.account.last_error_message().map(str::to_owned),
             );
         *quota = Some(observation);
         Ok(QuotaWriteOutcome::Updated)
@@ -631,7 +631,13 @@ impl ProviderAccountStore for MemoryPorts {
     async fn apply_state_change(&self, change: AccountStateChange) -> Result<(), StoreError> {
         let entry = &self.accounts[&change.account_id];
         let mut loaded = entry.loaded.lock().unwrap();
-        if loaded.account.revision() == change.expected_revision {
+        if loaded.account.revision() == change.expected_revision
+            && state_rank(change.credential_state, change.error_reason)
+                >= state_rank(
+                    loaded.account.credential_state(),
+                    loaded.account.last_error_reason(),
+                )
+        {
             loaded.account = loaded.account.clone().with_account_facts(
                 loaded.account.enabled(),
                 change.credential_state,
@@ -642,6 +648,31 @@ impl ProviderAccountStore for MemoryPorts {
         }
         Ok(())
     }
+    async fn clear_antigravity_health(
+        &self,
+        id: &ProviderAccountId,
+        revision: CredentialRevision,
+        reason: AccountErrorReason,
+        _observed_at: SystemTime,
+    ) -> Result<bool, StoreError> {
+        let mut loaded = self.accounts[id].loaded.lock().unwrap();
+        let account = &loaded.account;
+        if account.revision() != revision
+            || account.last_error_reason() != Some(reason)
+            || reason.antigravity_health_state() != Some(account.credential_state())
+        {
+            return Ok(false);
+        }
+        loaded.account = account.clone().with_account_facts(
+            account.enabled(),
+            CredentialState::Ready,
+            account.quota(),
+            None,
+            None,
+        );
+        Ok(true)
+    }
+
     async fn update_account(&self, _update: ProviderAccountUpdate) -> Result<(), StoreError> {
         unreachable!("unused fixture port: ProviderAccountStore::update_account")
     }

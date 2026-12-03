@@ -1451,7 +1451,7 @@ impl PgProviderAccountRepository {
         update.validate()?;
         let result = sqlx::query(
             "with previous as (
-                 select id, credential_state, last_error_reason, credential_observed_at
+                 select id, provider_kind, authentication_kind, credential_state, last_error_reason, credential_observed_at
                  from provider_accounts
                  where id = $1 and credential_revision = $2
                  for update
@@ -1461,7 +1461,7 @@ impl PgProviderAccountRepository {
                    case
                      when credential_state = 'banned' or last_error_reason = 'account_banned' then 3
                      when credential_state = 'invalid'
-                       or (credential_state = 'expired' and last_error_reason in ('credential_expired','credential_invalid','account_unverified')) then 2
+                       or (credential_state = 'expired' and last_error_reason in ('credential_expired','credential_invalid','account_unverified','upstream_not_found')) then 2
                      when credential_state = 'expired' then 1
                      else 0
                    end as prev_rank
@@ -1471,7 +1471,7 @@ impl PgProviderAccountRepository {
                  select case
                      when $3 = 'banned' or $5 = 'account_banned' then 3
                      when $3 = 'invalid'
-                       or ($3 = 'expired' and $5 in ('credential_expired','credential_invalid','account_unverified')) then 2
+                       or ($3 = 'expired' and $5 in ('credential_expired','credential_invalid','account_unverified','upstream_not_found')) then 2
                      when $3 = 'expired' then 1
                      else 0
                    end as new_rank
@@ -1484,6 +1484,12 @@ impl PgProviderAccountRepository {
                  updated_at = greatest(now(), a.updated_at, $4)
              from previous p, ranked r, new_ranked n
              where a.id = p.id and r.id = p.id
+               and (
+                 $5 is distinct from 'credential_invalid'
+                 or p.provider_kind <> 'antigravity' or p.authentication_kind <> 'oauth'
+                 or p.last_error_reason is distinct from 'account_unverified'
+                    and p.last_error_reason is distinct from 'upstream_not_found'
+               )
                and (
                  n.new_rank > r.prev_rank
                  or (n.new_rank = r.prev_rank

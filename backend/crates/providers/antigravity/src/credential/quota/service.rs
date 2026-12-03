@@ -163,7 +163,7 @@ impl QuotaService {
     }
 
     pub(crate) async fn refresh(&self, id: &ProviderAccountId) -> Result<(), ProviderAdminError> {
-        match self.refresh_or_verification(id, false).await? {
+        match self.refresh_or_verification(id, false, false).await? {
             AuthorizationVerificationOutcome::Verified
             | AuthorizationVerificationOutcome::Skipped => Ok(()),
             AuthorizationVerificationOutcome::Required(_) => Err(error(Kind::Unavailable)
@@ -177,11 +177,11 @@ impl QuotaService {
         &self,
         id: &ProviderAccountId,
     ) -> Result<AuthorizationVerificationOutcome, ProviderAdminError> {
-        self.refresh_or_verification(id, false).await
+        self.refresh_or_verification(id, false, true).await
     }
 
     async fn refresh_background(&self, id: &ProviderAccountId) -> Result<(), ProviderAdminError> {
-        match self.refresh_or_verification(id, true).await? {
+        match self.refresh_or_verification(id, true, false).await? {
             AuthorizationVerificationOutcome::Verified
             | AuthorizationVerificationOutcome::Skipped => Ok(()),
             AuthorizationVerificationOutcome::Required(_) => Err(error(Kind::Unavailable)
@@ -195,6 +195,7 @@ impl QuotaService {
         &self,
         id: &ProviderAccountId,
         require_enabled_connection: bool,
+        verify: bool,
     ) -> Result<AuthorizationVerificationOutcome, ProviderAdminError> {
         let current = self.credentials.current(id).await?;
         if current.account.authentication_kind() != "oauth" {
@@ -209,13 +210,33 @@ impl QuotaService {
             .map_err(upstream)?;
         // 用查询开始时间隔离交错返回的旧结果，失败不覆盖已有快照
         let observed_at = SystemTime::now();
-        let info = client
+        let required = async |challenge: gateway_admin::model::provider_credentials::AuthorizationVerification| {
+            if verify {
+                let health = crate::transport::health::AccountHealthFailure::validation(
+                    challenge.message.as_deref(), Some(&challenge.url), &material.tokens(),
+                );
+                crate::transport::health::mark_health(self.accounts.as_ref(), &current.account, health, observed_at).await;
+            }
+            AuthorizationVerificationOutcome::Required(challenge)
+        };
+        let info = match client
             .account_info_with_eligibility(&material.access_token)
             .await
-            .map_err(upstream)?;
+        {
+            Ok(info) => info,
+            Err(err) => {
+                if verify && let Some(challenge) = validation_challenge_from_error(&err) {
+                    return Ok(required(challenge).await);
+                }
+                return Err(upstream(err));
+            }
+        };
+        if verify && let Some(challenge) = info.validation_challenge() {
+            return Ok(required(challenge).await);
+        }
         if info.project.trim().is_empty() {
             if let Some(challenge) = info.validation_challenge() {
-                return Ok(AuthorizationVerificationOutcome::Required(challenge));
+                return Ok(required(challenge).await);
             }
             return Err(upstream(sent(ProviderErrorKind::Protocol)));
         }
@@ -228,7 +249,7 @@ impl QuotaService {
                 if let Some(challenge) =
                     validation_challenge_from_error(&err).or_else(|| info.validation_challenge())
                 {
-                    return Ok(AuthorizationVerificationOutcome::Required(challenge));
+                    return Ok(required(challenge).await);
                 }
                 return Err(upstream(err));
             }
@@ -300,6 +321,18 @@ impl QuotaService {
                 observed_at,
             )
             .await?;
+        if verify
+            && current.account.last_error_reason()
+                == Some(gateway_core::account::AccountErrorReason::AccountUnverified)
+        {
+            crate::transport::health::clear_health(
+                self.accounts.as_ref(),
+                &current.account,
+                gateway_core::account::AccountErrorReason::AccountUnverified,
+                observed_at,
+            )
+            .await;
+        }
         Ok(AuthorizationVerificationOutcome::Verified)
     }
 

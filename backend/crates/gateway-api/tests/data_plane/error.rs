@@ -1000,3 +1000,25 @@ async fn authoritative_refusal_headers_strip_upstream_spoof_and_emit_gateway_ori
     );
     assert_eq!(local_visible_resp.headers()["retry-after"], "30");
 }
+
+#[tokio::test]
+async fn exhausted_account_rotation_after_google_entity_404_returns_static_bad_gateway() {
+    use gateway_core::error::RawUpstreamError;
+    let error = EngineError::Provider(
+        ProviderError::new(ProviderErrorKind::PermissionDenied, UpstreamSendState::Sent)
+            .with_status(404)
+            .with_replay_safe()
+            .with_pre_delivery_retry()
+            .with_raw_upstream_error(RawUpstreamError::new(
+                r#"{"error":{"code":404,"message":"Requested entity was not found.","status":"NOT_FOUND"}}"#,
+            )),
+    );
+    let response = engine_error_response(&error);
+    assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+    let body = to_bytes(response.into_body(), 4096).await.unwrap();
+    let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(
+        body["error"]["message"],
+        "The upstream account cannot access the service."
+    );
+}

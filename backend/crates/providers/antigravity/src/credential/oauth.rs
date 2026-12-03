@@ -136,6 +136,12 @@ pub(crate) struct Material {
     pub(super) scopes: Vec<String>,
 }
 
+impl Material {
+    pub(crate) fn tokens(&self) -> [&str; 2] {
+        [&self.access_token, &self.refresh_token]
+    }
+}
+
 pub(super) struct VerifiedGrant {
     pub(super) material: Material,
     pub(super) email: Option<String>,

@@ -19,7 +19,7 @@ use gateway_core::task::{
 use gateway_host::workers::{WorkerStartError, WorkerSupervisor};
 use tokio::sync::Notify;
 
-const ACTIVE_KINDS: [WorkerKind; 11] = [
+const ACTIVE_KINDS: [WorkerKind; 12] = [
     WorkerKind::OAuthRefresh,
     WorkerKind::QuotaCatalogHealth,
     WorkerKind::RuntimeSnapshotReconciliation,
@@ -30,6 +30,7 @@ const ACTIVE_KINDS: [WorkerKind; 11] = [
     WorkerKind::Backup,
     WorkerKind::AccountImport,
     WorkerKind::AccountFreezeRecovery,
+    WorkerKind::AntigravityHealthRecheck,
     WorkerKind::ResetCreditAutomation,
 ];
 

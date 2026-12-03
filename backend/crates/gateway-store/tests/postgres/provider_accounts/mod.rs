@@ -4223,3 +4223,220 @@ async fn disabling_quota_credits_revokes_credit_only_access_even_with_a_late_obs
     assert_eq!(access().await, QuotaAccessState::Allowed);
     database.close().await;
 }
+
+#[tokio::test]
+async fn antigravity_health_guarded_clear_preserves_class_revision_and_newer_errors() {
+    let Some(database) = TestDatabase::create("agy_health_clear").await else {
+        return;
+    };
+    let repository = PgProviderAccountRepository::new(database.pool.clone());
+    let id = ProviderAccountId::new("acct_agy_health_clear").unwrap();
+    let mut first = account(id.as_str(), "agy-health-clear");
+    first.provider_kind = "antigravity".to_owned();
+    repository.insert_provider_account(first).await.unwrap();
+    let revision = CredentialRevision::new(1).unwrap();
+    for reason in [
+        AccountErrorReason::AccountUnverified,
+        AccountErrorReason::UpstreamNotFound,
+        AccountErrorReason::AccountBanned,
+    ] {
+        let state = reason.antigravity_health_state().unwrap();
+        let now = SystemTime::now();
+        repository
+            .apply_state_change(AccountStateChange {
+                account_id: id.clone(),
+                expected_revision: revision,
+                credential_state: state,
+                observed_at: now,
+                error_reason: Some(reason),
+                message: Some("health failure".into()),
+            })
+            .await
+            .unwrap();
+        let admin = admin_account_store(&database.pool);
+        assert_eq!(admin.antigravity_health_recheck_candidates().await.unwrap().len(), 1);
+        repository.set_enabled(&id, false).await.unwrap();
+        assert!(admin.antigravity_health_recheck_candidates().await.unwrap().is_empty());
+        let page = admin.list_accounts(AccountListQuery {
+            provider_kind: Some(ProviderKind::new("antigravity").unwrap()),
+            status: Some(AccountStatus::Error),
+            page: 1,
+            page_size: PageSize::new(10).unwrap(),
+            plan_type: None, supplier: None, group_filter: None, search: None, sort: None,
+        }, Default::default()).await.unwrap();
+        assert_eq!(page.total, 1);
+        assert_eq!(page.summary.error, 1);
+        assert_eq!(page.items[0].projection.error_reason, Some(reason));
+        assert_eq!(page.items[0].projection.error_message.as_deref(), Some("health failure"));
+        assert!(!page.items[0].account.enabled);
+        repository.set_enabled(&id, true).await.unwrap();
+        assert!(
+            !repository
+                .clear_antigravity_health(&id, CredentialRevision::new(2).unwrap(), reason, now)
+                .await
+                .unwrap()
+        );
+        assert!(
+            !repository
+                .clear_antigravity_health(&id, revision, reason, now - Duration::from_secs(1))
+                .await
+                .unwrap()
+        );
+        assert!(
+            !repository
+                .clear_antigravity_health(&id, revision, AccountErrorReason::CredentialInvalid, now)
+                .await
+                .unwrap()
+        );
+        let other_reason = if reason == AccountErrorReason::AccountUnverified {
+            AccountErrorReason::UpstreamNotFound
+        } else {
+            AccountErrorReason::AccountUnverified
+        };
+        assert!(
+            !repository
+                .clear_antigravity_health(&id, revision, other_reason, now)
+                .await
+                .unwrap()
+        );
+        assert!(
+            repository
+                .clear_antigravity_health(&id, revision, reason, now + Duration::from_millis(1))
+                .await
+                .unwrap()
+        );
+        let current = repository.get_account(&id).await.unwrap().unwrap();
+        assert_eq!(current.credential_state(), CredentialState::Ready);
+        assert_eq!(current.last_error_reason(), None);
+        assert_eq!(current.last_error_message(), None);
+        assert!(current.enabled());
+        assert_eq!(current.revision(), revision);
+        // Keep subsequent marks after the completed clear's observation.
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+    repository
+        .apply_state_change(AccountStateChange {
+            account_id: id.clone(),
+            expected_revision: revision,
+            credential_state: CredentialState::Invalid,
+            observed_at: SystemTime::now(),
+            error_reason: Some(AccountErrorReason::CredentialInvalid),
+            message: Some("credential cannot be recovered by generation".into()),
+        })
+        .await
+        .unwrap();
+    assert!(
+        !repository
+            .clear_antigravity_health(
+                &id,
+                revision,
+                AccountErrorReason::AccountUnverified,
+                SystemTime::now()
+            )
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        repository
+            .get_account(&id)
+            .await
+            .unwrap()
+            .unwrap()
+            .last_error_reason(),
+        Some(AccountErrorReason::CredentialInvalid)
+    );
+    database.close().await;
+}
+
+#[tokio::test]
+async fn antigravity_refresh_cas_rotates_tokens_without_clearing_health() {
+    use gateway_core::account::state_rank;
+    let Some(database) = TestDatabase::create("agy_health_refresh").await else {
+        return;
+    };
+    let repository = PgProviderAccountRepository::new(database.pool.clone());
+    for (state, reason, rank) in [
+        (
+            CredentialState::Banned,
+            AccountErrorReason::AccountBanned,
+            3,
+        ),
+        (
+            CredentialState::Invalid,
+            AccountErrorReason::AccountUnverified,
+            2,
+        ),
+        (
+            CredentialState::Invalid,
+            AccountErrorReason::UpstreamNotFound,
+            2,
+        ),
+        (
+            CredentialState::Invalid,
+            AccountErrorReason::CredentialInvalid,
+            2,
+        ),
+        (
+            CredentialState::Expired,
+            AccountErrorReason::AccessTokenExpired,
+            1,
+        ),
+    ] {
+        assert_eq!(state_rank(state, Some(reason)), rank);
+        let id = ProviderAccountId::new(format!("acct_refresh_{}", reason.as_str())).unwrap();
+        let mut first = account(id.as_str(), id.as_str());
+        first.provider_kind = "antigravity".to_owned();
+        repository.insert_provider_account(first).await.unwrap();
+        let revision = CredentialRevision::new(1).unwrap();
+        let refreshed = CredentialCasUpdate::new(
+            id.clone(),
+            revision,
+            ProviderAccountUpdate {
+                account_id: id.clone(),
+                name: "unused".into(),
+                email: None,
+                plan_type: None,
+            },
+            plaintext_credential("refreshed-token"),
+            true,
+            Some(SystemTime::now() + Duration::from_secs(3600)),
+            None,
+        )
+        .unwrap()
+        .preserving_profile()
+        .with_account_state(CredentialState::Ready, SystemTime::now(), None, None)
+        .preserving_credential_errors();
+        // The health observation arrives while the refresh request is in flight at the same revision.
+        repository
+            .apply_state_change(AccountStateChange {
+                account_id: id.clone(),
+                expected_revision: revision,
+                credential_state: state,
+                observed_at: SystemTime::now(),
+                error_reason: Some(reason),
+                message: Some("upstream health failure".into()),
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            repository
+                .compare_and_swap_credential(refreshed)
+                .await
+                .unwrap(),
+            CredentialCasOutcome::Updated(CredentialRevision::new(2).unwrap())
+        );
+        let current = repository.load_current_credential(&id).await.unwrap();
+        assert_eq!(
+            current.credential.expose_to_provider()["access_token"],
+            "refreshed-token"
+        );
+        assert_eq!(current.account.credential_state(), state);
+        assert_eq!(current.account.last_error_reason(), Some(reason));
+        assert_eq!(
+            current.account.last_error_message(),
+            Some("upstream health failure")
+        );
+        assert!(current.account.enabled());
+    }
+    database.close().await;
+}

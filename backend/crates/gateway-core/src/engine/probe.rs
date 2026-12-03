@@ -19,12 +19,15 @@ use crate::{
 pub enum AccountProbeTarget {
     ConnectionTest(ProviderAccountId),
     FreezeRecovery(ProviderAccountId),
+    AntigravityHealthRecheck(ProviderAccountId),
 }
 
 impl AccountProbeTarget {
     pub fn account_id(&self) -> &ProviderAccountId {
         match self {
-            Self::ConnectionTest(account) | Self::FreezeRecovery(account) => account,
+            Self::ConnectionTest(account)
+            | Self::FreezeRecovery(account)
+            | Self::AntigravityHealthRecheck(account) => account,
         }
     }
 
@@ -34,6 +37,9 @@ impl AccountProbeTarget {
                 (account, AccountEligibilityPolicy::BypassForDiagnostic)
             }
             Self::FreezeRecovery(account) => (account, AccountEligibilityPolicy::FreezeRecovery),
+            Self::AntigravityHealthRecheck(account) => {
+                (account, AccountEligibilityPolicy::AntigravityHealthRecheck)
+            }
         }
     }
 }

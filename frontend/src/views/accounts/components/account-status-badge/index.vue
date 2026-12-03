@@ -10,6 +10,7 @@ import { useStatusClock } from './useStatusClock'
 
 const props = withDefaults(
   defineProps<{
+    provider?: string
     quota?: AccountQuota
     status: AccountStatus
     errorReason?: AccountErrorReason | null
@@ -40,6 +41,7 @@ const { t } = useI18n({ useScope: 'global' })
 const now = useStatusClock()
 const presentation = computed(() =>
   resolveAccountStatusPresentation({
+    provider: props.provider,
     quota: props.quota,
     status: props.status,
     errorReason: props.errorReason,
@@ -152,6 +154,15 @@ const presentation = computed(() =>
               <pre
                 class="m-0 whitespace-pre-wrap wrap-break-word font-mono text-z-xs leading-[1.55] font-emphasis text-z-text-secondary"
               >{{ presentation.errorText }}</pre>
+              <a
+                v-if="presentation.errorLink"
+                :href="presentation.errorLink.href"
+                target="_blank"
+                rel="noopener noreferrer"
+                class="mt-1 inline-block wrap-anywhere text-z-xs text-z-text underline"
+              >
+                {{ presentation.errorLink.label }}: {{ presentation.errorLink.href }}
+              </a>
             </div>
           </ZScrollbar>
         </div>

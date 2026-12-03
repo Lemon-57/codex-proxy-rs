@@ -80,7 +80,8 @@ impl CredentialService {
             facts.access_token_expires_at.map(Into::into),
             None,
         )?
-        .with_account_state(CredentialState::Ready, SystemTime::now(), None, None);
+        .with_account_state(CredentialState::Ready, SystemTime::now(), None, None)
+        .preserving_credential_errors();
         match self
             .accounts
             .compare_and_swap_credential(record)

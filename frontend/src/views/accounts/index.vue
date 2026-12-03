@@ -327,6 +327,7 @@ const {
 
             <template #status="{ row }">
               <AccountStatusBadge
+                :provider="row.provider"
                 :quota="row.quota"
                 :status="row.status"
                 :error-reason="row.errorReason"

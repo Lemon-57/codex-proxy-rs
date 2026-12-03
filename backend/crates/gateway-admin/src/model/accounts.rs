@@ -187,6 +187,16 @@ pub use super::observability::{
     CurrencyCost as AccountCost,
 };
 
+/// Persisted generation failure eligible for an automatic connection test.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AntigravityHealthRecheckCandidate {
+    pub account_id: gateway_core::account::ProviderAccountId,
+    pub revision: gateway_core::account::CredentialRevision,
+    pub reason: AccountErrorReason,
+    pub message: Option<String>,
+    pub marked_at: std::time::SystemTime,
+}
+
 /// 账号历史用量聚合
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AccountUsage {

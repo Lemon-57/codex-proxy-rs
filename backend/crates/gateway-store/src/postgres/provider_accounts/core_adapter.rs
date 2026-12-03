@@ -2,8 +2,8 @@
 use super::*;
 use crate::core_store_error;
 use gateway_core::account::{
-    state_rank, AutomaticRefreshCommit, AutomaticRefreshOutcome, DeferAccountRefresh,
-    OAuthAccessTokenRejected, OAuthAccessTokenRejectedOutcome, UpstreamConnection,
+    AutomaticRefreshCommit, AutomaticRefreshOutcome, DeferAccountRefresh, OAuthAccessTokenRejected,
+    OAuthAccessTokenRejectedOutcome, UpstreamConnection, state_rank,
 };
 use gateway_core::provider_ports::provider_refresh_backoff_at;
 fn loaded_credential_from_record(
@@ -229,6 +229,7 @@ impl ProviderAccountStore for PgProviderAccountRepository {
         &self,
         update: CredentialCasUpdate,
     ) -> Result<CredentialCasOutcome, CoreStoreError> {
+        let preserve_credential_errors = update.preserves_credential_errors();
         let CredentialCasUpdateParts {
             account_id,
             expected_revision,
@@ -278,16 +279,28 @@ impl ProviderAccountStore for PgProviderAccountRepository {
                  access_token_expires_at = case when $15 then access_token_expires_at else $8 end,
                  next_refresh_at = $9,
                  credential_state = case
-                   when $10::text is not null
+                   when $10::text is not null and not ($17::boolean and (
+                     credential_state in ('expired', 'invalid', 'banned')
+                     or last_error_reason is not distinct from 'account_banned'
+                   ))
                    then $10 else credential_state end,
                  credential_observed_at = case
-                   when $10::text is not null
+                   when $10::text is not null and not ($17::boolean and (
+                     credential_state in ('expired', 'invalid', 'banned')
+                     or last_error_reason is not distinct from 'account_banned'
+                   ))
                    then $11 else credential_observed_at end,
                  last_error_reason = case
-                   when $10::text is not null
+                   when $10::text is not null and not ($17::boolean and (
+                     credential_state in ('expired', 'invalid', 'banned')
+                     or last_error_reason is not distinct from 'account_banned'
+                   ))
                    then $12 else last_error_reason end,
                  last_error_message = case
-                   when $10::text is not null
+                   when $10::text is not null and not ($17::boolean and (
+                     credential_state in ('expired', 'invalid', 'banned')
+                     or last_error_reason is not distinct from 'account_banned'
+                   ))
                    then $13 else last_error_message end,
                  updated_at = greatest(now(), updated_at, $11)
              where id = $1 and credential_revision = $2
@@ -315,6 +328,7 @@ impl ProviderAccountStore for PgProviderAccountRepository {
         .bind(preserve_profile)
         .bind(preserve_access_token_expiry)
         .bind(native_refresh_plan)
+        .bind(preserve_credential_errors)
         .fetch_optional(&self.pool)
         .await
         .map_err(|source| CoreStoreError::caused_by(CoreStoreErrorKind::Unavailable, source))?;
@@ -498,6 +512,46 @@ impl ProviderAccountStore for PgProviderAccountRepository {
         }
     }
 
+    async fn clear_antigravity_health(
+        &self,
+        account_id: &CoreProviderAccountId,
+        expected_revision: CoreCredentialRevision,
+        expected_reason: AccountErrorReason,
+        observed_at: std::time::SystemTime,
+    ) -> Result<bool, CoreStoreError> {
+        let Some(expected_state) = expected_reason.antigravity_health_state() else {
+            return Ok(false);
+        };
+        let cleared = sqlx::query(
+            "update provider_accounts
+             set credential_state = 'ready', last_error_reason = null, last_error_message = null,
+                 credential_observed_at = $5, updated_at = greatest(now(), updated_at, $5)
+             where id = $1 and credential_revision = $2 and credential_state = $3
+               and last_error_reason = $4 and provider_kind = 'antigravity'
+               and authentication_kind = 'oauth'
+               and (credential_observed_at is null or credential_observed_at <= $5)",
+        )
+        .bind(account_id.as_str())
+        .bind(to_i64(expected_revision.get()).map_err(core_store_error)?)
+        .bind(expected_state.as_str())
+        .bind(expected_reason.as_str())
+        .bind(DateTime::<Utc>::from(observed_at))
+        .execute(&self.pool)
+        .await
+        .map_err(|source| CoreStoreError::caused_by(CoreStoreErrorKind::Unavailable, source))?
+        .rows_affected()
+            == 1;
+        if cleared {
+            self.notify_state_change();
+            tracing::info!(
+                account_id = account_id.as_str(),
+                class = expected_reason.as_str(),
+                "Antigravity account health cleared"
+            );
+        }
+        Ok(cleared)
+    }
+
     async fn apply_state_change_for_connection(
         &self,
         change: AccountStateChange,
@@ -518,11 +572,10 @@ impl ProviderAccountStore for PgProviderAccountRepository {
             message: change.message,
         };
         update.validate().map_err(core_store_error)?;
-        let mut transaction = self
-            .pool
-            .begin()
-            .await
-            .map_err(|source| CoreStoreError::caused_by(CoreStoreErrorKind::Unavailable, source))?;
+        let mut transaction =
+            self.pool.begin().await.map_err(|source| {
+                CoreStoreError::caused_by(CoreStoreErrorKind::Unavailable, source)
+            })?;
         // 先锁账号行，再用新语句读取代理投影，保证出口代理切换与状态写入互斥
         sqlx::query("select id from provider_accounts where id = $1 for update")
             .bind(&update.account_id)
@@ -602,7 +655,8 @@ impl ProviderAccountStore for PgProviderAccountRepository {
         rejected: OAuthAccessTokenRejected,
     ) -> Result<OAuthAccessTokenRejectedOutcome, CoreStoreError> {
         let account_id = rejected.account_id.as_str().to_owned();
-        let expected_revision = to_i64(rejected.expected_revision.get()).map_err(core_store_error)?;
+        let expected_revision =
+            to_i64(rejected.expected_revision.get()).map_err(core_store_error)?;
         let observed_at = DateTime::<Utc>::from(rejected.observed_at);
         let mut transaction = self
             .pool

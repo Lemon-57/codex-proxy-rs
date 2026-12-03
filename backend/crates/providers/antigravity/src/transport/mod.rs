@@ -6,6 +6,7 @@ pub(crate) mod compat;
 mod count;
 mod failure;
 mod headers;
+pub(crate) mod health;
 mod json;
 mod pool;
 mod request;

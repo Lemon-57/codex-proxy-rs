@@ -489,6 +489,9 @@ async fn peer_model_facts_keep_membership_quota_and_revision_separate() {
 async fn validation_required_returns_google_verification_url_and_succeeds_after_verification() {
     use gateway_admin::model::provider_credentials::AuthorizationVerificationOutcome;
     use gateway_admin::ports::provider::ProviderAdmin;
+    use gateway_core::account::{
+        AccountErrorReason as Reason, CredentialState, ProviderAccountStore,
+    };
 
     let server = MockServer::start().await;
     let verify_url = "https://accounts.google.com/v3/signin/continue?plt=test_token&continue=https://developers.google.com/gemini-code-assist/auth/auth_success_gemini";
@@ -566,6 +569,14 @@ async fn validation_required_returns_google_verification_url_and_succeeds_after_
         other => panic!("expected Required verification outcome, got {other:?}"),
     }
     assert!(f.store.primary().quota.lock().unwrap().is_none());
+    {
+        let marked = f.store.get_account(account.id()).await.unwrap().unwrap();
+        assert_eq!(marked.credential_state(), CredentialState::Invalid);
+        assert_eq!(marked.last_error_reason(), Some(Reason::AccountUnverified));
+        assert_eq!(marked.last_error_message(), Some(format!(
+            "Google 403 VALIDATION_REQUIRED: Verify your account to continue. Verify: {verify_url}"
+        ).as_str()));
+    }
 
     // 模拟用户完成浏览器验证后重新确认最终授权
     server.reset().await;
@@ -594,6 +605,29 @@ async fn validation_required_returns_google_verification_url_and_succeeds_after_
     assert_eq!(outcome, AuthorizationVerificationOutcome::Verified);
     let view = f.quota.read(account.id()).await.unwrap();
     assert_eq!(view.plan_type.as_deref(), Some("g1-ultra-tier"));
+    let verified = f.store.get_account(account.id()).await.unwrap().unwrap();
+    assert_eq!(verified.credential_state(), CredentialState::Ready);
+    assert_eq!(verified.last_error_reason(), None);
+    for (state, reason) in [
+        (CredentialState::Banned, Reason::AccountBanned),
+        (CredentialState::Invalid, Reason::UpstreamNotFound),
+        (CredentialState::Invalid, Reason::CredentialInvalid),
+    ] {
+        f.store.primary().loaded.lock().unwrap().account = account.clone().with_account_facts(
+            true,
+            state,
+            account.quota(),
+            Some(reason),
+            Some("old error".into()),
+        );
+        assert_eq!(
+            f.admin.verify_authorization(account.id()).await.unwrap(),
+            AuthorizationVerificationOutcome::Verified
+        );
+        let current = f.store.get_account(account.id()).await.unwrap().unwrap();
+        assert_eq!(current.last_error_reason(), Some(reason));
+        assert_eq!(current.credential_state(), state);
+    }
 }
 
 #[tokio::test]

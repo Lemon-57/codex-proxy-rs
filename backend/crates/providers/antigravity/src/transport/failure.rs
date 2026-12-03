@@ -60,7 +60,7 @@ pub(super) fn body_error(
         error = error.with_retry_after(delay);
     }
     let redacted = !token.is_empty() && body.contains(token);
-    let error = attach_body(error, body, token);
+    let error = attach_body(error, body, token, true);
     if allow_in_stream_bare_429
         && !has_retry_after_header
         && !redacted
@@ -185,10 +185,8 @@ fn matches_exact_bare_generic_429(error: &ProviderError, body: &str) -> bool {
         match key.as_str() {
             "code" | "status" | "message" => {}
             "details" => {
-                let empty = value.is_null()
-                    || value
-                        .as_array()
-                        .is_some_and(|items| items.is_empty());
+                let empty =
+                    value.is_null() || value.as_array().is_some_and(|items| items.is_empty());
                 if !empty {
                     return false;
                 }
@@ -198,7 +196,7 @@ fn matches_exact_bare_generic_429(error: &ProviderError, body: &str) -> bool {
     }
     true
 }
-fn attach_body(error: ProviderError, body: &str, token: &str) -> ProviderError {
+fn attach_body(error: ProviderError, body: &str, token: &str, complete: bool) -> ProviderError {
     let error = if let Some(delay) = retry_info(body) {
         let delay = error
             .retry_after()
@@ -231,7 +229,12 @@ fn attach_body(error: ProviderError, body: &str, token: &str) -> ProviderError {
     } else {
         error
     };
-    error.with_raw_upstream_error(RawUpstreamError::new(text))
+    let raw = RawUpstreamError::new(text);
+    error.with_raw_upstream_error(if complete && end == body.len() {
+        raw
+    } else {
+        raw.incomplete()
+    })
 }
 
 fn unsupported_tool_schema(body: &str) -> bool {
@@ -325,7 +328,7 @@ pub(crate) fn connection_test_error(error: ProviderError, token: &str) -> Provid
     ))
 }
 
-fn google_error(document: &Value) -> Option<&Value> {
+pub(super) fn google_error(document: &Value) -> Option<&Value> {
     document
         .get("error")
         .or_else(|| document.pointer("/response/error"))
@@ -507,7 +510,7 @@ pub(super) async fn successful(
         return Err(error.redact_sensitive_context(&text));
     }
     let redacted = !token.is_empty() && text.contains(token);
-    let error = attach_body(error, &text, token);
+    let error = attach_body(error, &text, token, strict_utf8.is_some());
     if !has_retry_after_header
         && !redacted
         && strict_utf8.is_some_and(|raw| matches_exact_bare_generic_429(&error, raw))

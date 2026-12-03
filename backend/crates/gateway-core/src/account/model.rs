@@ -624,9 +624,20 @@ pub enum AccountErrorReason {
     CredentialExpired,
     CredentialInvalid,
     AccountBanned,
+    UpstreamNotFound,
 }
 
 impl AccountErrorReason {
+    /// The exact credential/error pairs that Antigravity generation can recover.
+    #[must_use]
+    pub const fn antigravity_health_state(self) -> Option<CredentialState> {
+        match self {
+            Self::AccountBanned => Some(CredentialState::Banned),
+            Self::AccountUnverified | Self::UpstreamNotFound => Some(CredentialState::Invalid),
+            _ => None,
+        }
+    }
+
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
@@ -635,6 +646,7 @@ impl AccountErrorReason {
             Self::CredentialExpired => "credential_expired",
             Self::CredentialInvalid => "credential_invalid",
             Self::AccountBanned => "account_banned",
+            Self::UpstreamNotFound => "upstream_not_found",
         }
     }
 
@@ -646,6 +658,7 @@ impl AccountErrorReason {
             "credential_expired" => Some(Self::CredentialExpired),
             "credential_invalid" => Some(Self::CredentialInvalid),
             "account_banned" => Some(Self::AccountBanned),
+            "upstream_not_found" => Some(Self::UpstreamNotFound),
             _ => None,
         }
     }
@@ -760,8 +773,30 @@ pub fn resolve_account_status(
     facts: &AccountStatusFacts,
     now: SystemTime,
 ) -> AccountStatusProjection {
+    resolve_status(facts, now, false)
+}
+
+/// Keep a confirmed Antigravity OAuth ban visible in the account list after disablement.
+pub fn resolve_provider_account_status(
+    facts: &AccountStatusFacts,
+    now: SystemTime,
+    provider: &str,
+    authentication: &str,
+) -> AccountStatusProjection {
+    let show_ban = provider == "antigravity"
+        && authentication == "oauth"
+        && facts.credential_state == CredentialState::Banned
+        && facts.last_error_reason == Some(AccountErrorReason::AccountBanned);
+    resolve_status(facts, now, show_ban)
+}
+
+fn resolve_status(
+    facts: &AccountStatusFacts,
+    now: SystemTime,
+    show_ban: bool,
+) -> AccountStatusProjection {
     // 已确认无效的授权必须可见，暂停事实仍由 enabled 独立保护调度
-    if !facts.enabled && facts.credential_state != CredentialState::Invalid {
+    if !facts.enabled && facts.credential_state != CredentialState::Invalid && !show_ban {
         return status_projection(AccountStatus::Disabled);
     }
     let credential_error = facts.credential_state.error_reason().or_else(|| {
@@ -1150,6 +1185,17 @@ impl ProviderAccount {
         self.has_refresh_token
     }
 
+    #[must_use]
+    pub fn needs_antigravity_health_recheck(&self) -> bool {
+        self.enabled
+            && self.provider.as_str() == "antigravity"
+            && self.authentication_kind() == "oauth"
+            && self
+                .last_error_reason
+                .and_then(AccountErrorReason::antigravity_health_state)
+                == Some(self.credential_state)
+    }
+
     /// 组合持久事实与请求级冷却，交给唯一解析器派生状态
     #[must_use]
     pub fn status_projection(
@@ -1157,7 +1203,7 @@ impl ProviderAccount {
         now: SystemTime,
         cooldown: Option<AccountCooldown>,
     ) -> AccountStatusProjection {
-        resolve_account_status(
+        resolve_provider_account_status(
             &AccountStatusFacts {
                 quota_paused: self.quota_paused,
                 enabled: self.enabled,
@@ -1169,6 +1215,8 @@ impl ProviderAccount {
                 last_error_message: self.last_error_message.clone(),
             },
             now,
+            self.provider.as_str(),
+            self.authentication_kind(),
         )
     }
 }
@@ -1339,6 +1387,7 @@ pub struct CredentialCasUpdate {
     access_token_expires_at: Option<SystemTime>,
     next_refresh_at: Option<SystemTime>,
     account_state: Option<Box<CredentialStateWrite>>,
+    preserve_credential_errors: bool,
     native_refresh_plan: Option<String>,
 }
 
@@ -1395,6 +1444,7 @@ impl CredentialCasUpdate {
             access_token_expires_at,
             next_refresh_at,
             account_state: None,
+            preserve_credential_errors: false,
             native_refresh_plan: None,
         })
     }
@@ -1416,6 +1466,13 @@ impl CredentialCasUpdate {
     #[must_use]
     pub const fn preserving_access_token_expiry(mut self) -> Self {
         self.preserve_access_token_expiry = true;
+        self
+    }
+
+    /// Rotate a refreshed token without resetting a rank-1-or-higher credential failure.
+    #[must_use]
+    pub const fn preserving_credential_errors(mut self) -> Self {
+        self.preserve_credential_errors = true;
         self
     }
 
@@ -1476,6 +1533,11 @@ impl CredentialCasUpdate {
     #[must_use]
     pub const fn next_refresh_at(&self) -> Option<SystemTime> {
         self.next_refresh_at
+    }
+
+    #[must_use]
+    pub const fn preserves_credential_errors(&self) -> bool {
+        self.preserve_credential_errors
     }
 
     #[must_use]
@@ -1585,7 +1647,7 @@ pub struct AccountStateChange {
 /// 凭据状态等级偏序（零例外、永不降级）：
 /// - 0：`unknown` / `ready`（含 `ready + access_token_expired`）
 /// - 1：`expired`（`last_error_reason` 为 null 或 `access_token_expired`，两小时恢复窗耗尽止损 / 无 RT 账号 AT 过期终态）
-/// - 2：`invalid`，或 `expired` 且 `last_error_reason` ∈ {`credential_expired`, `credential_invalid`, `account_unverified`}
+/// - 2：`invalid`，或 `expired` 且 `last_error_reason` ∈ {`credential_expired`, `credential_invalid`, `account_unverified`, `upstream_not_found`}
 /// - 3：`banned`，或 `last_error_reason = account_banned`（最高权威封禁终态）
 ///
 /// 在相同 `credential_revision` 与一致的出口代理绑定前提下单调不降。
@@ -1602,6 +1664,7 @@ pub fn state_rank(state: CredentialState, reason: Option<AccountErrorReason>) ->
                     AccountErrorReason::CredentialExpired
                         | AccountErrorReason::CredentialInvalid
                         | AccountErrorReason::AccountUnverified
+                        | AccountErrorReason::UpstreamNotFound
                 )
             ))
     {

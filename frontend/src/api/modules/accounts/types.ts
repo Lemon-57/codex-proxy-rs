@@ -10,6 +10,7 @@ export type AccountErrorReason
     | 'credential_expired'
     | 'credential_invalid'
     | 'account_banned'
+    | 'upstream_not_found'
 
 export interface AccountQuotaWindow {
   accountWide: boolean

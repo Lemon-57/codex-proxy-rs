@@ -18,8 +18,8 @@ use crate::model::{
     accounts::{
         AccountListQuery, AccountPage, AccountPageItem, AccountRuntimeSnapshot,
         AccountUpdateResult, AccountUsage, AccountUsageWindowQuery, AccountUsageWindowResult,
-        AccountsUpdateResult, BatchUpdateAccounts, DeleteAccounts, NativeRefreshGroupCandidate,
-        NativeRefreshGroupMove, UpdateAccount,
+        AccountsUpdateResult, AntigravityHealthRecheckCandidate, BatchUpdateAccounts,
+        DeleteAccounts, NativeRefreshGroupCandidate, NativeRefreshGroupMove, UpdateAccount,
     },
     auth::{AdminAuditEvent, AuthSession},
     client_keys::{
@@ -123,6 +123,20 @@ pub type BatchClientKeyProfileMerger = Box<
 pub trait AccountStore:
     super::reset_credit_automation::ResetCreditAutomationStore + Send + Sync
 {
+    async fn antigravity_health_recheck_candidates(
+        &self,
+    ) -> AdminStoreResult<Vec<AntigravityHealthRecheckCandidate>> {
+        Ok(Vec::new())
+    }
+
+    async fn clear_antigravity_health_after_probe(
+        &self,
+        _candidate: &AntigravityHealthRecheckCandidate,
+        _observed_at: std::time::SystemTime,
+    ) -> AdminStoreResult<bool> {
+        Ok(false)
+    }
+
     async fn native_refresh_group_candidates(
         &self,
         _command: &NativeRefreshGroupMove,

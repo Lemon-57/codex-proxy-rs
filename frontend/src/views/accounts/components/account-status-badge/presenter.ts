@@ -37,12 +37,14 @@ interface AccountStatusPresentation {
   icon: Component
   hasDetail: boolean
   errorText: string | null
+  errorLink: { label: string, href: string } | null
   times: { key: string, label: string, value: string }[]
   protectionRules: AccountProtectionRule[]
   triggerLabel: string
 }
 
 interface AccountStatusPresentationInput {
+  provider?: string
   quota?: AccountQuota
   status: AccountStatus
   errorReason: AccountErrorReason | null
@@ -150,7 +152,38 @@ const errorRecoveryHints = computed<Record<AccountErrorReason, string>>(() => ({
   credential_expired: t('accounts.status.reauthorizeHelp'),
   credential_invalid: t('accounts.status.replaceCredentialsHelp'),
   account_banned: t('accounts.status.upstreamRestrictionHelp'),
+  upstream_not_found: t('accounts.fields.upstreamNotFoundHelp'),
 }))
+
+function healthErrorLink(input: AccountStatusPresentationInput) {
+  if (input.provider !== 'antigravity' || !input.errorMessage)
+    return null
+  const label = input.errorReason === 'account_unverified'
+    ? 'Verify'
+    : input.errorReason === 'account_banned'
+      ? 'Appeal'
+      : null
+  if (!label)
+    return null
+  const marker = ` ${label}: `
+  const split = input.errorMessage.lastIndexOf(marker)
+  if (split < 0)
+    return null
+  try {
+    const url = new URL(input.errorMessage.slice(split + marker.length))
+    if (url.protocol !== 'https:' || url.username || url.password
+      || !(url.hostname === 'forms.gle' || url.hostname.endsWith('.google.com'))) {
+      return null
+    }
+    return {
+      text: input.errorMessage.slice(0, split),
+      link: { label, href: url.href },
+    }
+  }
+  catch {
+    return null
+  }
+}
 
 export function resolveAccountStatusPresentation(
   input: AccountStatusPresentationInput,
@@ -222,16 +255,25 @@ export function resolveAccountStatusPresentation(
       value: nextRefreshDisplay,
     })
   }
+  const agyOAuthHint = input.provider === 'antigravity'
+    ? input.errorReason === 'account_unverified'
+      ? t('accounts.fields.googleVerificationHelp')
+      : input.errorReason === 'account_banned'
+        ? t('accounts.fields.googleAppealHelp')
+        : null
+    : null
   const recoveryHint = mode !== 'refresh_backoff'
     && mode !== 'rate_limited'
     && input.errorReason
-    ? errorRecoveryHints.value[input.errorReason]
+    ? agyOAuthHint ?? errorRecoveryHints.value[input.errorReason]
     : definition.recoveryHint
   const hasDetail = input.status === 'error' || mode === 'rate_limited' || isBackoff || mode === 'quota_paused'
   const retry = nextRefreshDisplay
     ? t('accounts.status.nextAttempt', { nextRefreshDisplay })
     : ''
   const triggerLabel = t('accounts.status.clickOrFocusToViewDetails', { title, description, retry })
+
+  const errorDetail = healthErrorLink(input)
 
   return {
     mode,
@@ -242,7 +284,8 @@ export function resolveAccountStatusPresentation(
     recoveryHint,
     icon: definition.icon,
     hasDetail,
-    errorText: input.errorMessage || null,
+    errorText: errorDetail?.text ?? (input.errorMessage || null),
+    errorLink: errorDetail?.link ?? null,
     times,
     protectionRules: isProtected
       ? input.protectionRules

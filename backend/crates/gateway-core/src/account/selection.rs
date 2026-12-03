@@ -733,6 +733,7 @@ pub enum AccountEligibilityPolicy {
     #[default]
     Enforce,
     BypassForDiagnostic,
+    AntigravityHealthRecheck,
     FreezeRecovery,
 }
 
@@ -747,7 +748,7 @@ impl AccountEligibilityPolicy {
     pub const fn allows_account_state_mutation(self, enabled: bool) -> bool {
         match self {
             Self::Enforce => true,
-            Self::BypassForDiagnostic => enabled,
+            Self::BypassForDiagnostic | Self::AntigravityHealthRecheck => enabled,
             Self::FreezeRecovery => false,
         }
     }
@@ -1057,6 +1058,11 @@ impl AccountSelector {
             .is_some_and(|scope| !scope.allows(candidate.account.id()))
         {
             return Some(AccountSchedulingBlocker::OutsideClientScope);
+        }
+        if context.eligibility == AccountEligibilityPolicy::AntigravityHealthRecheck
+            && !candidate.account.needs_antigravity_health_recheck()
+        {
+            return Some(AccountSchedulingBlocker::LocalAvailability);
         }
         if !context.eligibility.bypasses_local_eligibility() {
             let status = candidate

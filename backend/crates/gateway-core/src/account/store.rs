@@ -258,6 +258,17 @@ pub trait ProviderAccountStore: Send + Sync {
 
     async fn apply_state_change(&self, change: AccountStateChange) -> Result<(), StoreError>;
 
+    /// Clear only the observed Antigravity OAuth health pair at the expected revision.
+    async fn clear_antigravity_health(
+        &self,
+        _account_id: &ProviderAccountId,
+        _expected_revision: super::CredentialRevision,
+        _expected_reason: AccountErrorReason,
+        _observed_at: std::time::SystemTime,
+    ) -> Result<bool, StoreError> {
+        Err(StoreError::new(crate::error::StoreErrorKind::InvalidData))
+    }
+
     /// 原子校验预期连接（含出口代理绑定）后写入凭据状态；默认拒绝，避免静默忽略连接条件
     async fn apply_state_change_for_connection(
         &self,

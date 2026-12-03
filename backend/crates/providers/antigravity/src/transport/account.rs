@@ -207,9 +207,11 @@ pub(crate) fn validation_challenge_from_error(
 ) -> Option<AuthorizationVerification> {
     let raw = error.raw_upstream_error()?.as_str();
     let document: Value = serde_json::from_str(raw).ok()?;
-    let err = document
-        .get("error")
-        .or_else(|| document.pointer("/response/error"))?;
+    let err = super::failure::google_error(&document)?;
+    validation_challenge_from_document(err)
+}
+
+pub(super) fn validation_challenge_from_document(err: &Value) -> Option<AuthorizationVerification> {
     let top_message = clean_text(err.get("message").and_then(Value::as_str));
     let details = err.get("details")?.as_array()?;
     let mut reason_code = None;
@@ -283,9 +285,9 @@ fn clean_text(value: Option<&str>) -> Option<String> {
     Some(text[..end].to_owned())
 }
 
-fn safe_google_https_url(raw: &str) -> Option<String> {
+pub(super) fn safe_google_https_url(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed.len() > 4096 || trimmed.chars().any(char::is_control) {
+    if trimmed.is_empty() || trimmed.len() > 4096 || trimmed.chars().any(char::is_whitespace) {
         return None;
     }
     let parsed = url::Url::parse(trimmed).ok()?;
@@ -293,8 +295,8 @@ fn safe_google_https_url(raw: &str) -> Option<String> {
         return None;
     }
     let host = parsed.host_str()?.to_ascii_lowercase();
-    if host == "google.com" || host.ends_with(".google.com") {
-        Some(trimmed.to_owned())
+    if host == "forms.gle" || host.ends_with(".google.com") {
+        Some(parsed.into())
     } else {
         None
     }

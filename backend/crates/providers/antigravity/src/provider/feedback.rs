@@ -1,6 +1,7 @@
 //! 按实际发送状态记录账号失败和模型冷却
 
 use super::AntigravityProvider;
+use crate::transport::health;
 use gateway_core::{
     account::ProviderAccount,
     error::{ProviderError, ProviderErrorKind as Kind},
@@ -13,6 +14,32 @@ use std::time::{Duration, SystemTime};
 const BARE_429_COOLDOWN: Duration = Duration::from_secs(5);
 
 impl AntigravityProvider {
+    pub(super) async fn record_generation_health(
+        &self,
+        account: &ProviderAccount,
+        model: &UpstreamModelId,
+        records_account_feedback: bool,
+        error: ProviderError,
+        observed_at: SystemTime,
+        tokens: [&str; 2],
+    ) -> ProviderError {
+        let Some(failure) = health::classify_generation(
+            account.authentication_kind(),
+            &error,
+            model.as_str(),
+            &tokens,
+        ) else {
+            return error;
+        };
+        if records_account_feedback {
+            health::mark_health(self.accounts.as_ref(), account, failure, observed_at).await;
+        }
+        error
+            .with_kind(Kind::PermissionDenied)
+            .with_replay_safe()
+            .with_pre_delivery_retry()
+    }
+
     pub(super) async fn record_failure(
         &self,
         account: &ProviderAccount,
@@ -62,8 +89,7 @@ impl AntigravityProvider {
                 }
                 Kind::RateLimited => {
                     let delay = error.retry_after().unwrap_or(BARE_429_COOLDOWN);
-                    if let Some(until) = SystemTime::now().checked_add(delay)
-                    {
+                    if let Some(until) = SystemTime::now().checked_add(delay) {
                         self.cooldowns
                             .put_scoped_if_later(ProviderScopedCooldown::new(
                                 account.id().clone(),

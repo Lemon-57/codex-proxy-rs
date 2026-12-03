@@ -395,6 +395,11 @@ impl AntigravityProvider {
             .map_err(super::unavailable)?;
         if current.account.revision() != account.revision()
             || ctx.excludes_proxy(current.account.outbound_proxy())
+            || (ctx.account_eligibility()
+                == gateway_core::account::AccountEligibilityPolicy::AntigravityHealthRecheck
+                && !current.account.needs_antigravity_health_recheck())
+            || (!ctx.is_diagnostic_required_account()
+                && current.account.needs_antigravity_health_recheck())
         {
             return Err(unsent(Kind::NoEligibleAccount));
         }

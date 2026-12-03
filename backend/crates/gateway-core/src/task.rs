@@ -29,11 +29,12 @@ pub enum WorkerKind {
     Backup,
     AccountImport,
     AccountFreezeRecovery,
+    AntigravityHealthRecheck,
     ResetCreditAutomation,
 }
 
 impl WorkerKind {
-    pub const ALL: [Self; 12] = [
+    pub const ALL: [Self; 13] = [
         Self::OAuthRefresh,
         Self::QuotaCatalogHealth,
         Self::RuntimeSnapshotReconciliation,
@@ -45,6 +46,7 @@ impl WorkerKind {
         Self::Backup,
         Self::AccountImport,
         Self::AccountFreezeRecovery,
+        Self::AntigravityHealthRecheck,
         Self::ResetCreditAutomation,
     ];
 
@@ -62,6 +64,7 @@ impl WorkerKind {
             Self::Backup => "backup",
             Self::AccountImport => "account_import",
             Self::AccountFreezeRecovery => "account_freeze_recovery",
+            Self::AntigravityHealthRecheck => "antigravity_health_recheck",
             Self::ResetCreditAutomation => "reset_credit_automation",
         }
     }

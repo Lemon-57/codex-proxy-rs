@@ -16,7 +16,10 @@ use gateway_core::{
     upstream::{UpstreamSendState, UpstreamTransport},
 };
 use gateway_protocol::genai::GENAI_PROTOCOL;
-use std::{sync::Arc, time::Instant};
+use std::{
+    sync::Arc,
+    time::{Instant, SystemTime},
+};
 
 enum Resource {
     CloudCode(crate::transport::CloudCodeClient),
@@ -53,8 +56,11 @@ impl AntigravityProvider {
             super::refusal_guard::rewrite_profile_version(self.tuning.wire_compat);
         // 选号前护栏：入站已是原生 GenAI 的生成请求在占用账号与并发租约前先判定，
         // 强制拒绝时零账号/配额查询、零租约占用
-        let is_diagnostic_probe =
-            ctx.account_eligibility() == AccountEligibilityPolicy::BypassForDiagnostic;
+        let is_diagnostic_probe = matches!(
+            ctx.account_eligibility(),
+            AccountEligibilityPolicy::BypassForDiagnostic
+                | AccountEligibilityPolicy::AntigravityHealthRecheck
+        );
         let pre_selection_guard = if !search
             && !is_diagnostic_probe
             && (guard_policy.shadow_enabled || guard_policy.enforce_enabled)
@@ -174,7 +180,7 @@ impl AntigravityProvider {
                     return Err(ProviderError::invalid_request("Middleware changed the required web search after model selection."));
                 }
                 let is_diagnostic_probe =
-                    terminal_context.account_eligibility() == AccountEligibilityPolicy::BypassForDiagnostic;
+                    matches!(terminal_context.account_eligibility(), AccountEligibilityPolicy::BypassForDiagnostic | AccountEligibilityPolicy::AntigravityHealthRecheck);
                 // 在 Chat 翻译和原生请求构建前统一计算按账号隔离的会话键，防止切号分流时
                 // Chat 路径把原绑定账号的 sessionId 写入新账号请求体
                 let isolated_affinity = if search
@@ -470,6 +476,7 @@ impl AntigravityProvider {
                         } else {
                             super::pacing::PacingReservation::noop()
                         };
+                    let mut generation_sent_at = None;
                     let response = tokio::select! {
                         biased;
                         _ = cancellation.cancelled() => Err(ProviderError::new(Kind::Cancelled, UpstreamSendState::Ambiguous)),
@@ -494,6 +501,7 @@ impl AntigravityProvider {
                                 Project::GenAi => return Err(unsent(Kind::ProviderInfrastructureUnavailable)),
                             };
                             pacing_reservation.commit();
+                            generation_sent_at = Some(SystemTime::now());
                             resource
                                 .generate_with_options(&project, model.as_str(), token, &body, mode, &headers, gen_options)
                                 .await
@@ -501,8 +509,27 @@ impl AntigravityProvider {
                     };
                     let response = match response {
                         Ok(response) => response,
-                        Err(error) => Err(record_failure(error).await)?,
+                        Err(error) => {
+                            let error = match (generation_sent_at, &selected.material) {
+                                (Some(observed_at), crate::credential::Authentication::OAuth(material)) => {
+                                    feedback.record_generation_health(&selected.account, &model, records_account_feedback,
+                                        error, observed_at, material.tokens()).await
+                                }
+                                _ => error,
+                            };
+                            Err(record_failure(error).await)?
+                        }
                     };
+                    if terminal_context.account_eligibility() == AccountEligibilityPolicy::AntigravityHealthRecheck
+                        && response.status() != reqwest::StatusCode::OK
+                    {
+                        Err(crate::transport::sent(Kind::Protocol).with_status(response.status().as_u16()))?;
+                    }
+                    let health_clear = generation_sent_at.filter(|_| response.status() == reqwest::StatusCode::OK)
+                        .zip(selected.account.last_error_reason())
+                        .filter(|(_, reason)| (records_account_feedback
+                            || terminal_context.account_eligibility() == AccountEligibilityPolicy::BypassForDiagnostic)
+                            && reason.antigravity_health_state() == Some(selected.account.credential_state()));
                     let context = crate::transport::ResponseContext {
                             stream, model: model.clone(), deadline, cancel: cancellation,
                             token: selected.material.into_token(), pricing, started_at,
@@ -524,6 +551,9 @@ impl AntigravityProvider {
                             matches!(fact, gateway_core::event::GatewayEvent::Completed(_))
                         }) {
                             saw_terminal_completed = true;
+                            if let Some((observed_at, reason)) = health_clear {
+                                crate::transport::health::clear_health(feedback.accounts.as_ref(), &selected.account, reason, observed_at).await;
+                            }
                         }
                         yield event;
                     }

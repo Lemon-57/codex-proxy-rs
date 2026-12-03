@@ -180,6 +180,7 @@ export const errorReasonLabels = computed<Record<AccountErrorReason, string>>(()
   credential_expired: t('accounts.fields.credentialsHaveExpired'),
   credential_invalid: t('accounts.fields.invalidCredentials'),
   account_banned: t('accounts.fields.accountUnavailable'),
+  upstream_not_found: t('accounts.fields.upstreamNotFound'),
 }))
 
 export function visibleSummaryQuotaWindows(windows: AccountQuotaWindow[]) {

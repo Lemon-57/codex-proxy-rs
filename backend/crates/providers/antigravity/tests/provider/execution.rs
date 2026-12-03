@@ -2100,3 +2100,383 @@ async fn fifo_account_pacer_spaces_ten_concurrent_requests_and_never_leaks_uncom
         "10 paced requests must span 9 intervals"
     );
 }
+
+const HEALTH_H1: &str = r#"{"error":{"code":403,"message":"This service has been disabled in this account for violation of Terms of Service. Please submit an appeal to continue using this product.","status":"PERMISSION_DENIED","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"TOS_VIOLATION","domain":"cloudcode-pa.googleapis.com","metadata":{"uiMessage":"true","appeal_url":"https://forms.gle/EXAMPLE","appeal_url_link_text":"Submit Appeal"}}]}}"#;
+const HEALTH_H2: &str = r#"{"error":{"code":403,"message":"Verify your account to continue.","status":"PERMISSION_DENIED","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"VALIDATION_REQUIRED","domain":"cloudcode-pa.googleapis.com","metadata":{"validation_learn_more_link_text":"Learn more","validation_learn_more_url":"https://support.google.com/accounts/answer/EXAMPLE","validation_error_message":"Verify your account to continue.","validation_url_link_text":"Verify your account","validation_url":"https://accounts.google.com/v3/signin/continue?EXAMPLE"}},{"@type":"type.googleapis.com/google.rpc.Help","links":[{"description":"Verify your account","url":"https://accounts.google.com/v3/signin/continue?EXAMPLE"}]}]}}"#;
+const HEALTH_H3: &str =
+    r#"{"error":{"code":404,"message":"Requested entity was not found.","status":"NOT_FOUND"}}"#;
+
+#[tokio::test]
+async fn oauth_generation_health_errors_are_persisted_and_retryable() {
+    use crate::{provider::pacing::RuntimeTuningPolicy, transport::WireCompatOptions};
+    use gateway_core::{
+        account::{AccountErrorReason as Reason, AccountStatus},
+        error::{GatewayError, GatewayErrorKind, PreDeliveryRetry},
+    };
+
+    for (status, body, reason, state, message) in [
+        (
+            403,
+            HEALTH_H1,
+            Reason::AccountBanned,
+            CredentialState::Banned,
+            "Google 403 TOS_VIOLATION: This service has been disabled in this account for violation of Terms of Service. Please submit an appeal to continue using this product. Appeal: https://forms.gle/EXAMPLE",
+        ),
+        (
+            403,
+            HEALTH_H2,
+            Reason::AccountUnverified,
+            CredentialState::Invalid,
+            "Google 403 VALIDATION_REQUIRED: Verify your account to continue. Verify: https://accounts.google.com/v3/signin/continue?EXAMPLE",
+        ),
+        (
+            404,
+            HEALTH_H3,
+            Reason::UpstreamNotFound,
+            CredentialState::Invalid,
+            "Google 404 NOT_FOUND (fixture-model): Requested entity was not found.",
+        ),
+    ] {
+        let upstream = MockServer::start().await;
+        let forced_sse = status == 404;
+        let route = if forced_sse {
+            "/v1internal:streamGenerateContent"
+        } else {
+            "/v1internal:generateContent"
+        };
+        Mock::given(path(route))
+            .respond_with(ResponseTemplate::new(status).set_body_raw(body, "application/json"))
+            .expect(1)
+            .mount(&upstream)
+            .await;
+        let fixture = Fixture::with_accounts_and_tuning(
+            &upstream.uri(),
+            &["fixture"],
+            RuntimeTuningPolicy {
+                wire_compat: WireCompatOptions {
+                    force_upstream_sse: forced_sse,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        );
+        let error = fixture
+            .provider
+            .clone()
+            .execute(
+                request(false),
+                context(frozen_profile(), CancellationToken::new()),
+            )
+            .await
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind(), ProviderErrorKind::PermissionDenied);
+        assert_eq!(error.upstream_status(), Some(status));
+        assert!(error.replay_is_safe());
+        assert!(!error.retries_same_account());
+        assert!(matches!(
+            error.pre_delivery_retry(),
+            Some(PreDeliveryRetry::AccountRotation)
+        ));
+        let mapped = GatewayError::from_provider(&error);
+        assert_eq!(mapped.kind(), GatewayErrorKind::UpstreamUnavailable);
+        assert_eq!(
+            mapped.safe_message(),
+            "The upstream account cannot access the service."
+        );
+        let account = fixture
+            .store
+            .primary()
+            .loaded
+            .lock()
+            .unwrap()
+            .account
+            .clone();
+        assert_eq!(account.credential_state(), state);
+        assert_eq!(account.last_error_reason(), Some(reason));
+        assert_eq!(account.last_error_message(), Some(message));
+        assert_eq!(
+            account.status_projection(SystemTime::now(), None).status,
+            AccountStatus::Error
+        );
+        assert!(account.enabled());
+        assert_eq!(Reason::parse(reason.as_str()), Some(reason));
+        assert!(
+            matches!(fixture.provider.clone().execute(request(false), context(frozen_profile(), CancellationToken::new())).await,
+            Err(error) if error.kind() == ProviderErrorKind::NoEligibleAccount)
+        );
+        upstream.verify().await;
+    }
+}
+
+#[tokio::test]
+async fn health_recheck_recovers_and_handles_class_changes_without_lowering_rank() {
+    use gateway_core::account::AccountErrorReason as Reason;
+
+    for (old_reason, response, expected) in [
+        (
+            Reason::UpstreamNotFound,
+            (
+                200,
+                r#"{"response":{"candidates":[{"content":{"parts":[{"text":"ok"}]},"finishReason":"STOP"}]}}"#,
+            ),
+            None,
+        ),
+        (
+            Reason::UpstreamNotFound,
+            (403, HEALTH_H2),
+            Some(Reason::AccountUnverified),
+        ),
+        (
+            Reason::AccountBanned,
+            (403, HEALTH_H2),
+            Some(Reason::AccountBanned),
+        ),
+    ] {
+        let upstream = MockServer::start().await;
+        mock_project(&upstream).await;
+        Mock::given(path("/v1internal:generateContent"))
+            .respond_with(
+                ResponseTemplate::new(response.0).set_body_raw(response.1, "application/json"),
+            )
+            .expect(1)
+            .mount(&upstream)
+            .await;
+        let fixture = Fixture::new(&upstream.uri());
+        let id = {
+            let mut current = fixture.store.primary().loaded.lock().unwrap();
+            current.account = current.account.clone().with_account_facts(
+                true,
+                old_reason.antigravity_health_state().unwrap(),
+                current.account.quota(),
+                Some(old_reason),
+                None,
+            );
+            current.account.id().clone()
+        };
+        let result = fixture
+            .provider
+            .clone()
+            .execute(
+                request(false),
+                diagnostic_context(AccountProbeTarget::AntigravityHealthRecheck(id)),
+            )
+            .await
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await;
+        assert_eq!(result.is_ok(), response.0 == 200);
+        let account = fixture
+            .store
+            .primary()
+            .loaded
+            .lock()
+            .unwrap()
+            .account
+            .clone();
+        assert_eq!(account.last_error_reason(), expected);
+        assert_eq!(
+            account.credential_state(),
+            expected
+                .and_then(Reason::antigravity_health_state)
+                .unwrap_or(CredentialState::Ready)
+        );
+        upstream.verify().await;
+    }
+}
+
+#[tokio::test]
+async fn health_feedback_is_disabled_for_freeze_recovery_and_disabled_accounts() {
+    use gateway_core::account::AccountErrorReason as Reason;
+
+    for enabled in [true, false] {
+        let server = MockServer::start().await;
+        let fixture = Fixture::new(&server.uri());
+        let id = {
+            let mut current = fixture.store.primary().loaded.lock().unwrap();
+            current.account = current.account.clone().with_account_facts(
+                enabled,
+                CredentialState::Invalid,
+                current.account.quota(),
+                Some(Reason::UpstreamNotFound),
+                None,
+            );
+            current.account.id().clone()
+        };
+        if !enabled {
+            let probe = AccountProbeTarget::AntigravityHealthRecheck(id.clone());
+            let result = fixture
+                .provider
+                .clone()
+                .execute(request(false), diagnostic_context(probe))
+                .await;
+            assert!(
+                matches!(result, Err(error) if error.kind() == ProviderErrorKind::NoEligibleAccount)
+            );
+            assert!(server.received_requests().await.unwrap().is_empty());
+        }
+        mock_project(&server).await;
+        Mock::given(path("/v1internal:generateContent"))
+            .respond_with(ResponseTemplate::new(403).set_body_raw(HEALTH_H1, "application/json"))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let target = if enabled {
+            AccountProbeTarget::FreezeRecovery(id)
+        } else {
+            AccountProbeTarget::ConnectionTest(id)
+        };
+        let error = fixture
+            .provider
+            .clone()
+            .execute(request(false), diagnostic_context(target))
+            .await
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap_err();
+        assert!(error.replay_is_safe());
+        let account = fixture
+            .store
+            .primary()
+            .loaded
+            .lock()
+            .unwrap()
+            .account
+            .clone();
+        assert_eq!(account.last_error_reason(), Some(Reason::UpstreamNotFound));
+    }
+}
+
+#[tokio::test]
+async fn generation_health_classification_ignores_other_errors_and_drops_unsafe_links() {
+    use gateway_core::account::AccountErrorReason as Reason;
+
+    let unsafe_h2 = HEALTH_H2.replace("accounts.google.com", "accounts.google.com.example.test");
+    let plain_403 = HEALTH_H1
+        .replace("violation of Terms of Service", "maintenance")
+        .replace("TOS_VIOLATION", "OTHER_REASON");
+    let missing_status = HEALTH_H3.replace("NOT_FOUND", "OTHER_STATUS");
+    for (status, body, kind, reason) in [
+        (
+            403,
+            plain_403.as_str(),
+            ProviderErrorKind::PermissionDenied,
+            None,
+        ),
+        (
+            404,
+            missing_status.as_str(),
+            ProviderErrorKind::InvalidRequest,
+            None,
+        ),
+        (
+            403,
+            unsafe_h2.as_str(),
+            ProviderErrorKind::PermissionDenied,
+            Some(Reason::AccountUnverified),
+        ),
+    ] {
+        let upstream = MockServer::start().await;
+        Mock::given(path("/v1internal:generateContent"))
+            .respond_with(ResponseTemplate::new(status).set_body_raw(body, "application/json"))
+            .expect(1)
+            .mount(&upstream)
+            .await;
+        let fixture = Fixture::new(&upstream.uri());
+        let error = fixture
+            .provider
+            .clone()
+            .execute(
+                request(false),
+                context(frozen_profile(), CancellationToken::new()),
+            )
+            .await
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind(), kind);
+        assert_eq!(error.replay_is_safe(), reason.is_some());
+        let account = fixture
+            .store
+            .primary()
+            .loaded
+            .lock()
+            .unwrap()
+            .account
+            .clone();
+        assert_eq!(account.last_error_reason(), reason);
+        if reason.is_some() {
+            assert_eq!(
+                account.last_error_message(),
+                Some("Google 403 VALIDATION_REQUIRED: Verify your account to continue.")
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn count_tokens_and_api_key_404_do_not_change_health() {
+    use gateway_core::{
+        engine::provider::ProviderRequest,
+        operation::{Operation, RawJsonPayload, TokenCountRequest},
+    };
+    for api_key in [false, true] {
+        let upstream = MockServer::start().await;
+        let fixture = Fixture::new(&upstream.uri());
+        let req = if api_key {
+            fixture
+                .store
+                .use_api_key(&format!("{}/relay/v1beta/", upstream.uri()));
+            request(false)
+        } else {
+            ProviderRequest::new(
+                Operation::CountTokens(TokenCountRequest::from_raw_json(
+                    RawJsonPayload::new(
+                        "genai",
+                        bytes::Bytes::from_static(
+                            br#"{"contents":[{"parts":[{"text":"hello"}]}]}"#,
+                        ),
+                    )
+                    .unwrap(),
+                )),
+                request(false).candidate().clone(),
+            )
+        };
+        Mock::given(path(if api_key {
+            "/relay/v1beta/models/fixture-model:generateContent"
+        } else {
+            "/v1internal:countTokens"
+        }))
+        .respond_with(ResponseTemplate::new(404).set_body_raw(HEALTH_H3, "application/json"))
+        .expect(1)
+        .mount(&upstream)
+        .await;
+        let error = fixture
+            .provider
+            .clone()
+            .execute(req, context(frozen_profile(), CancellationToken::new()))
+            .await
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind(), ProviderErrorKind::InvalidRequest);
+        assert!(!error.replay_is_safe());
+        assert_eq!(
+            fixture
+                .store
+                .primary()
+                .loaded
+                .lock()
+                .unwrap()
+                .account
+                .last_error_reason(),
+            None
+        );
+        upstream.verify().await;
+    }
+}

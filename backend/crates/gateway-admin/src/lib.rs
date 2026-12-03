@@ -11,6 +11,7 @@ use gateway_core::{
 use secrecy::{ExposeSecret as _, SecretString};
 use serde::Deserialize;
 
+mod antigravity_health_recheck;
 pub mod backup;
 mod bootstrap;
 pub mod freeze_recovery;

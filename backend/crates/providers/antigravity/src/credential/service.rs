@@ -284,6 +284,10 @@ impl CredentialService {
             .await
         {
             Err(failure) if failure.kind() == Kind::CredentialRefreshRequired => {
+                if current.account.needs_antigravity_health_recheck() {
+                    self.defer_refresh(current).await?;
+                    return Err(failure);
+                }
                 self.accounts
                     .apply_state_change(AccountStateChange {
                         account_id: current.account.id().clone(),
