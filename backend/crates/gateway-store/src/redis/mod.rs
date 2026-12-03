@@ -16,6 +16,7 @@ mod native_continuation;
 mod oauth_pending;
 mod provider_session_affinity;
 mod provider_session_exclusion;
+mod recent_requests;
 mod refusal_guard;
 mod runtime_change;
 pub(crate) mod worker_lease;
@@ -33,6 +34,7 @@ pub use native_continuation::*;
 pub use oauth_pending::*;
 pub use provider_session_affinity::*;
 pub use provider_session_exclusion::*;
+pub use recent_requests::*;
 pub use refusal_guard::*;
 pub use runtime_change::*;
 

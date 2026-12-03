@@ -948,6 +948,8 @@ async fn terminal_admin_list_filters_and_sorts_before_pagination_with_retained_u
     let name_page = store
         .list_accounts(
             AccountListQuery {
+                plan_type: None,
+                supplier: None,
                 page: 1,
                 page_size: PageSize::new(4).expect("page size"),
                 provider_kind: None,

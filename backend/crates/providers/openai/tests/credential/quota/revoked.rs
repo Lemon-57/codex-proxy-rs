@@ -18,7 +18,7 @@ async fn revoked_quota_worker_preserves_pause_and_snapshot_without_marking_banne
         }))
         .unwrap();
         quota_service(&store)
-            .synchronize_passive_rate_limits(&account, &[observation])
+            .synchronize_passive_rate_limits(&account, &rate_limit_observations(&[observation]))
             .await
             .unwrap();
         persist_quota_state(&store, &account, exhausted_quota(None)).await;

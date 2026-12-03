@@ -1,5 +1,6 @@
 //! 验证 xAI 管理能力、账号清理与后台目录任务的组装和错误处理
 
+mod api_key;
 mod provider;
 use std::collections::BTreeMap;
 use std::num::NonZeroU32;
@@ -225,6 +226,7 @@ impl ProviderLeasePort for TestLeases {
                         account,
                         AccountRuntimeSignals {
                             in_flight: 0,
+                            recent_requests: 0,
                             last_started_at: None,
                             quota_reset_at: None,
                             quota_reset_windows: None,

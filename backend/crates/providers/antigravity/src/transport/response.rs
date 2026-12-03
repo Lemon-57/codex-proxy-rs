@@ -84,6 +84,18 @@ pub(crate) fn events_from_upstream(
     }
 }
 
+pub(crate) fn genai_events(
+    response: Response,
+    context: ResponseContext,
+) -> impl Stream<Item = Result<ProviderEvent, ProviderError>> + Send + 'static {
+    response_events(
+        response,
+        context,
+        |data| Ok(Bytes::copy_from_slice(data.as_bytes())),
+        None,
+    )
+}
+
 fn aggregate_upstream_sse(
     mut response: Response,
     context: ResponseContext,
@@ -431,9 +443,18 @@ fn embedded_error_status(value: &Value) -> Option<u16> {
 }
 
 pub(crate) fn events_with_prelude_hold_limit(
-    mut response: Response,
+    response: Response,
     context: ResponseContext,
     prelude_hold_limit: Duration,
+) -> impl Stream<Item = Result<ProviderEvent, ProviderError>> + Send + 'static {
+    response_events(response, context, unwrap_frame, Some(prelude_hold_limit))
+}
+
+fn response_events(
+    mut response: Response,
+    context: ResponseContext,
+    frame_body: fn(&str) -> Result<Bytes, ProviderError>,
+    prelude_hold_limit: Option<Duration>,
 ) -> impl Stream<Item = Result<ProviderEvent, ProviderError>> + Send + 'static {
     let ResponseContext {
         stream,
@@ -460,7 +481,7 @@ pub(crate) fn events_with_prelude_hold_limit(
         let mut calculated_cost = None;
         let mut latest_usage: Option<Usage> = None;
         let mut priceable = pricing.is_some();
-        let mut prelude_released = !stream;
+        let mut prelude_released = !stream || prelude_hold_limit.is_none();
         let mut buffered_events: Vec<ProviderEvent> = Vec::new();
         let mut buffered_bytes: usize = 0;
         let mut buffered_frame_count: usize = 0;
@@ -514,7 +535,7 @@ pub(crate) fn events_with_prelude_hold_limit(
                 vec![SseEvent { event: None, data, id: None, retry: None }]
             };
             for frame in frames {
-                let inner = unwrap_frame(&frame.data)?;
+                let inner = frame_body(&frame.data)?;
                 let value: Value = serde_json::from_slice(&inner).map_err(|_| sent(Kind::Protocol))?;
                 if value.get("error").is_some_and(Value::is_object) {
                     if !prelude_released {
@@ -594,11 +615,12 @@ pub(crate) fn events_with_prelude_hold_limit(
                         .saturating_add(sse_meta_len);
                     let next_bytes = buffered_bytes.saturating_add(retained_bytes);
                     if is_placeholder
+                        && let Some(hold_limit) = prelude_hold_limit
                         && buffered_events.len() < MAX_PRELUDE_FRAMES
                         && next_bytes <= MAX_PRELUDE_BYTES
                     {
                         if prelude_deadline.is_none() {
-                            prelude_deadline = Some(tokio::time::Instant::now() + prelude_hold_limit);
+                            prelude_deadline = Some(tokio::time::Instant::now() + hold_limit);
                         }
                         buffered_bytes = next_bytes;
                         buffered_frame_count += 1;

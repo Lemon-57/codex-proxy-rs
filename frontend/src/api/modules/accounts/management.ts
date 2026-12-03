@@ -57,7 +57,7 @@ interface AccountListParams {
 export interface AccountConnectionUpdate {
   baseUrl?: string
   protocol?: 'responses' | 'messages'
-  transport: 'http' | 'prefer_websocket'
+  transport?: 'http' | 'prefer_websocket'
   apiKey?: string
 }
 

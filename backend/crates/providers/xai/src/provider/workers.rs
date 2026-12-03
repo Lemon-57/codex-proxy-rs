@@ -244,6 +244,7 @@ impl XaiQuotaCatalogTask {
 
 pub(super) fn eligible_quota_worker_account(account: &ProviderAccount, now: SystemTime) -> bool {
     account.enabled()
+        && account.authentication_kind() == crate::credential::XAI_AUTHENTICATION_KIND_OAUTH
         && account
             .access_token_expires_at()
             .is_some_and(|expires_at| expires_at > now)

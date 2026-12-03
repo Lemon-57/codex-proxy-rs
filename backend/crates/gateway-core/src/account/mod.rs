@@ -25,6 +25,8 @@ pub use quota_settings::{
 };
 mod proxy;
 pub use proxy::{InvalidOutboundProxy, OutboundProxy};
+mod recent_requests;
+pub use recent_requests::{InvalidRecentRequestSnapshot, RecentRequestSnapshot};
 mod scheduling;
 pub mod scope;
 mod selection;
@@ -41,7 +43,7 @@ pub use selection::*;
 pub use store::{
     AccountCatalogObservation, AccountCatalogOmissions, AutomaticRefreshCommit,
     AutomaticRefreshOutcome, DeferAccountRefresh, OAuthAccessTokenRejected,
-    OAuthAccessTokenRejectedOutcome, ProviderAccountStore, QuotaWarmupState, QuotaWarmupStateUpdate,
-    StoredAccountCatalog,
+    OAuthAccessTokenRejectedOutcome, ProviderAccountStore, QuotaWarmupState,
+    QuotaWarmupStateUpdate, RecentRequestStore, StoredAccountCatalog,
 };
 pub use upstream::*;

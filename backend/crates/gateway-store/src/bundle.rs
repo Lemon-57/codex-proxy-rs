@@ -312,6 +312,21 @@ async fn connect(
         redis_connection.clone(),
         REDIS_NAMESPACE,
     )?));
+    let recent_requests = if matches!(mode, StoreMode::Runtime) && !read_only {
+        let persistence = gateway_core::engine::RecentRequestPersistence::new(
+            provider_ports.account_feedback(),
+            Arc::new(redis::RedisRecentRequestRepository::new(
+                redis_connection.clone(),
+                REDIS_NAMESPACE,
+            )?),
+        );
+        if let Err(error) = persistence.restore().await {
+            tracing::warn!(%error, "近期请求统计恢复失败，将重新积累");
+        }
+        Some(persistence)
+    } else {
+        None
+    };
     let worker_leader_lease = Arc::new(redis::worker_lease::RedisWorkerLeaderLeasePort::new(
         credential_leases,
     ));
@@ -333,6 +348,7 @@ async fn connect(
                 admission_release_writer,
                 budget_writer,
                 lease_cleanup,
+                recent_requests,
             )?,
             None,
         ),

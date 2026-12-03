@@ -1,6 +1,7 @@
 //! Provider 账号持久化端口
 
 use async_trait::async_trait;
+use futures::future::BoxFuture;
 
 use crate::error::StoreError;
 use crate::identity::ProviderKind;
@@ -10,8 +11,18 @@ use super::{
     CredentialRevision, CredentialState, LoadedCredential, NewProviderAccount, PlaintextCredential,
     ProviderAccount, ProviderAccountId, ProviderAccountUpdate, ProviderRefreshQuery,
     QuotaAccessChange, QuotaObservation, QuotaObservationTouch, QuotaObservationVersion,
-    QuotaWriteOutcome,
+    QuotaWriteOutcome, RecentRequestSnapshot,
 };
+
+/// 快照存储只供启动与后台任务使用，数据面不依赖此端口
+pub trait RecentRequestStore: Send + Sync {
+    fn load(&self) -> BoxFuture<'_, Result<Option<RecentRequestSnapshot>, StoreError>>;
+    fn save<'a>(
+        &'a self,
+        snapshot: &'a RecentRequestSnapshot,
+        ttl: std::time::Duration,
+    ) -> BoxFuture<'a, Result<(), StoreError>>;
+}
 
 /// 一个账号最后成功的目录观测；正文由 Provider 解释，归属不能按相同正文合并
 #[derive(Clone)]

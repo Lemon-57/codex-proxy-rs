@@ -18,6 +18,11 @@ use gateway_core::{
 use gateway_protocol::genai::GENAI_PROTOCOL;
 use std::{sync::Arc, time::Instant};
 
+enum Resource {
+    CloudCode(crate::transport::CloudCodeClient),
+    GenAi(crate::transport::GenAiClient),
+}
+
 impl AntigravityProvider {
     pub(super) async fn execute_native(
         self: Arc<Self>,
@@ -91,22 +96,38 @@ impl AntigravityProvider {
         } else {
             None
         };
+        let method = if matches!(request.operation(), Operation::CountTokens(_)) {
+            "countTokens"
+        } else {
+            "generateContent"
+        };
         let selected = self
-            .select_account(&model, &ctx, affinity.as_ref(), search)
+            .select_account(&model, &ctx, affinity.as_ref(), search, method)
             .await?;
         let selection = ProviderSelectionObservation::new(
             u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
             selected.capacity,
         );
-        let profile = ctx
-            .request_profile()
-            .map(crate::profile::ClientProfile::from_frozen)
-            .transpose()
-            .map_err(|e| unsent(Kind::ProviderInfrastructureUnavailable).with_source(e))?
-            .unwrap_or_else(|| crate::profile::default_profile(&self.release));
-        let resource = self
-            .clients
-            .client(&self.origin, &selected.account, &profile)?;
+        let resource = match &selected.material {
+            crate::credential::Authentication::OAuth(_) => {
+                let profile = ctx
+                    .request_profile()
+                    .map(crate::profile::ClientProfile::from_frozen)
+                    .transpose()
+                    .map_err(|e| unsent(Kind::ProviderInfrastructureUnavailable).with_source(e))?
+                    .unwrap_or_else(|| crate::profile::default_profile(&self.release));
+                Resource::CloudCode(self.clients.client(
+                    &self.origin,
+                    &selected.account,
+                    &profile,
+                )?)
+            }
+            crate::credential::Authentication::ApiKey(material) => Resource::GenAi(
+                self.clients
+                    .genai(material.base_url.clone(), &selected.account)?,
+            ),
+        };
+        let native_api = matches!(resource, Resource::GenAi(_));
         let metadata = ProviderCallMetadata::new(
             self.kind.clone(),
             model.clone(),
@@ -185,10 +206,10 @@ impl AntigravityProvider {
                     }
                 };
                 let (operation, translator, count_translator) = if matches!(operation, Operation::CountTokens(_)) {
-                    let (operation, translator) = super::count::prepare(operation, &terminal_context)?;
+                    let (operation, translator) = super::count::prepare(operation, &terminal_context, native_api.then_some(model.as_str()))?;
                     (operation, None, translator)
                 } else {
-                    let (operation, translator) = super::chat::prepare(operation, &terminal_context, isolated_affinity.as_ref())?;
+                    let (operation, translator) = super::chat::prepare(operation, &terminal_context, isolated_affinity.as_ref().filter(|_| !native_api))?;
                     (operation, translator, None)
                 };
                 let headers = crate::transport::request_headers(&operation, headers, selected.account_switch);
@@ -276,7 +297,7 @@ impl AntigravityProvider {
                 // 诊断样本写盘前抹去本次请求使用的访问令牌，仅在记录器启用时复制
                 let redact_token = sample_capture
                     .is_some()
-                    .then(|| selected.material.access_token.clone());
+                    .then(|| selected.material.token().to_owned());
                 let events = async_stream::try_stream! {
                     if cancellation.is_cancelled() {
                         Err(unsent(Kind::Cancelled))?;
@@ -317,14 +338,11 @@ impl AntigravityProvider {
                         }
                     }
                     let probe_token = is_diagnostic_probe
-                        .then(|| selected.material.access_token.clone());
+                        .then(|| selected.material.token().to_owned());
                     // 项目目录事实在发送前即可确定，固定探测的项目发现仍在可取消的发送阶段完成
-                    let (catalog_project, default_max_output_tokens) = match selected.project {
-                        Project::Catalog {
-                            project,
-                            max_output_tokens,
-                        } => (Some(project), max_output_tokens),
-                        Project::Discover => (None, None),
+                    let default_max_output_tokens = match &selected.project {
+                        Project::Catalog { max_output_tokens, .. } => *max_output_tokens,
+                        Project::Discover | Project::GenAi => None,
                     };
                     let gen_options = crate::transport::GenerateRequestOptions {
                         compat: wire_compat,
@@ -337,12 +355,12 @@ impl AntigravityProvider {
                             mode,
                             crate::transport::GenerateMode::Stream
                                 | crate::transport::GenerateMode::Chat { stream: true }
-                        ) || crate::transport::should_force_upstream_sse(
+                        ) || (!native_api && crate::transport::should_force_upstream_sse(
                             mode,
                             model.as_str(),
                             &body,
                             gen_options,
-                        ));
+                        )));
                     let record_failure = async |error| {
                         let error = match &probe_token {
                             Some(token) => crate::transport::connection_test_error(error, token),
@@ -457,14 +475,23 @@ impl AntigravityProvider {
                         _ = cancellation.cancelled() => Err(ProviderError::new(Kind::Cancelled, UpstreamSendState::Ambiguous)),
                         _ = deadline.wait() => Err(ProviderError::new(Kind::Timeout, UpstreamSendState::Ambiguous)),
                         response = async {
-                            let token = &selected.material.access_token;
+                            let token = selected.material.token();
+                            let resource = match &resource {
+                                Resource::GenAi(resource) => {
+                                    let action = if counted { "countTokens" } else if stream { "streamGenerateContent" } else { "generateContent" };
+                                    pacing_reservation.commit();
+                                    return resource.execute(model.as_str(), token, &body, action, &headers).await;
+                                }
+                                Resource::CloudCode(resource) => resource,
+                            };
                             if counted {
                                 return resource.count_tokens(token, &body, &headers).await;
                             }
-                            let project = match catalog_project {
-                                Some(project) => project,
+                            let project = match selected.project {
+                                Project::Catalog { project, .. } => project,
                                 // 固定探测使用该账号实际授权的项目，包括尚无公开目录的停用账号
-                                None => resource.account_info(token).await?.project,
+                                Project::Discover => resource.account_info(token).await?.project,
+                                Project::GenAi => return Err(unsent(Kind::ProviderInfrastructureUnavailable)),
                             };
                             pacing_reservation.commit();
                             resource
@@ -478,10 +505,12 @@ impl AntigravityProvider {
                     };
                     let context = crate::transport::ResponseContext {
                             stream, model: model.clone(), deadline, cancel: cancellation,
-                            token: selected.material.access_token, pricing, started_at,
+                            token: selected.material.into_token(), pricing, started_at,
                         };
                     let mut events: gateway_core::engine::provider::EventStream = if counted {
                         Box::pin(crate::transport::count_events(response, context))
+                    } else if native_api {
+                        Box::pin(crate::transport::genai_events(response, context))
                     } else {
                         Box::pin(crate::transport::events_from_upstream(response, context, upstream_stream))
                     };

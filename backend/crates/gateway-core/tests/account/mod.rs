@@ -6,6 +6,7 @@ mod notifications;
 mod proxy;
 mod quota_reset_priority;
 mod quota_settings;
+mod recent_requests;
 mod scope;
 mod selection;
 mod selection_diagnostics;
@@ -57,6 +58,7 @@ fn candidate(id: &str, in_flight: u32, remaining: Option<u64>) -> AccountCandida
         account: account(id),
         signals: AccountRuntimeSignals {
             in_flight,
+            recent_requests: 0,
             last_started_at: None,
             quota_reset_at: None,
             quota_reset_windows: None,
@@ -230,6 +232,7 @@ fn diagnostic_selection_bypasses_all_local_account_eligibility() {
         ),
         signals: AccountRuntimeSignals {
             in_flight: 0,
+            recent_requests: 0,
             last_started_at: None,
             quota_reset_at: None,
             quota_reset_windows: None,
@@ -250,6 +253,7 @@ fn diagnostic_selection_bypasses_all_local_account_eligibility() {
         ),
         signals: AccountRuntimeSignals {
             in_flight: 0,
+            recent_requests: 0,
             last_started_at: None,
             quota_reset_at: None,
             quota_reset_windows: None,
@@ -680,6 +684,7 @@ fn provider_quota_overlay_should_preserve_store_concurrency_facts() {
     let last_started_at = SystemTime::now();
     let signals = AccountRuntimeSignals {
         in_flight: 2,
+        recent_requests: 0,
         last_started_at: Some(last_started_at),
         quota_reset_at: None,
         quota_reset_windows: None,
@@ -1258,6 +1263,7 @@ fn default_concurrency_rules_resolve_plan_then_provider_then_global_with_unlimit
             account,
             signals: AccountRuntimeSignals {
                 in_flight: 0,
+                recent_requests: 0,
                 last_started_at: None,
                 quota_reset_at: None,
                 quota_reset_windows: None,

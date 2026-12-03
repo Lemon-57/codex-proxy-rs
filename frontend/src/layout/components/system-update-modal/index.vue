@@ -20,6 +20,7 @@ import { storeToRefs } from 'pinia'
 import { computed, nextTick, shallowRef, useTemplateRef, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { checkSystemRestart } from '@/api'
+import { systemUpdateChannelLabels } from '@/layout/constants/system-update-channels'
 import { notification as ZNotification } from '@/plugins/notification'
 import { useSystemUpdateStore } from '@/stores/modules/system-update'
 import { errorMessage } from '@/utils/operation'
@@ -107,13 +108,7 @@ const channelLabels = computed(() => ({
 }))
 const channelOptions = computed(() => availableChannels.value.map(value => ({
   value,
-  label: {
-    stable: 'Stable',
-    rc: 'RC',
-    beta: 'Beta',
-    alpha: 'Alpha',
-    exp: 'Exp',
-  }[value],
+  label: systemUpdateChannelLabels[value],
 })))
 
 async function handleChannelChange(value: string) {
@@ -159,7 +154,7 @@ async function handleCheckUpdates(force = true) {
 
 async function handleUpdateRequest() {
   const detail = updateInfo.value
-  if (!canUpdate.value || !detail)
+  if (!canUpdate.value || !detail?.latestVersion)
     return
   try {
     const result = await updateNow(detail.latestVersion, detail.policy.channel)

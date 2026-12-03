@@ -833,7 +833,7 @@ async fn supplier_filter_applies_before_pagination_and_treats_wildcards_literall
         search: None,
         status: Some(AccountStatus::Disabled),
         sort: Some(AccountSort {
-            field: AccountSortField::Email,
+            field: AccountSortField::Name,
             direction: SortDirection::Asc,
         }),
     };
