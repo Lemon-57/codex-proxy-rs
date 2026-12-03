@@ -107,3 +107,95 @@ Anything else, including migrations, lockfiles, `release/version.yaml`, and othe
 6. Recheck worker: due schedule and backoff, skips disabled accounts, success clears, failure advances.
 7. Client mapping: an H3 exhaustion returns the 502 static account-access message, not 400.
 8. Frontend: `pnpm` typecheck/lint/build pass; keys exist in all three locales.
+
+## Amendment v1.1 (after review round 1)
+
+This amendment replaces any conflicting part of v1. Base: commit 41ea51619640d89c9684a38fcc8a73350e031716.
+
+### A1. Schema
+- Migration `0001_initial.sql` defines `provider_accounts_error_reason_ck`, which rejects `upstream_not_found`. Production has the same constraint.
+- Add one migration, `backend/migrations/0067_antigravity_upstream_not_found_reason.sql`, and register it in `.frozen-sha256`. It contains:
+  - `set local lock_timeout = '5ms';` and `set local statement_timeout = '500ms';`
+  - a single `alter table provider_accounts` that drops the constraint and adds it again as `not valid`, with the same five values plus `'upstream_not_found'`;
+  - `alter table provider_accounts validate constraint provider_accounts_error_reason_ck;`
+- The migration only adds an allowed value, and older gateways never write it.
+- The Non-goals line "No DB migration" now reads: no migration other than 0067.
+
+### A2. Rollout gate
+Older gateways that share the database fail whole account-list queries when a row holds an unknown `last_error_reason`. Their token-refresh CAS can also overwrite health states. While any older gateway runs, nothing from H1–H3 may be persisted.
+
+`CPR_AGY_HEALTH_MARKS_ENABLE_FILE` controls this:
+- Unset or blank: marks are persisted as specified.
+- Set: marks are persisted only while the named path exists. Check the path on every mark attempt.
+
+While the gate is closed:
+- Classification, the failover flags, the 502 mapping, and in-memory strike tracking still apply.
+- Nothing is written to the database.
+- Each deferred mark logs one static info message with the account id and class.
+
+The gate covers data-plane marks, recheck-probe marks, and verify (R2) challenge writes. It never blocks clears. Log the gate configuration once at startup.
+
+### A3. H3 confirmation
+This replaces "persist H3 on the first 404". Keep a bounded, process-local tracker with a window W of 10 minutes:
+- Strike: one classified H3 for an (account, upstream model) pair.
+- Model success: any HTTP 200 generation response for the model, on any account.
+- Model-level suspicion for model M: at least 2 distinct accounts recorded an H3 for M within W, and M had no model success within W.
+
+Rules:
+- Persist H3 for (A, M) only when A has at least 2 strikes for M within W and M is not under model-level suspicion.
+- A first strike only fails over (per-attempt exclusion). It maps to 502 when no attempt succeeds.
+- H1 and H2 are still persisted on a single observation.
+
+Recheck model:
+- Use the model recorded in the H3 message only if it is still in the account's current catalog (`accounts.models(account, false)`).
+- Otherwise use the first model in that catalog.
+
+### A4. Credential failures take precedence over H2/H3
+- Remove the early `defer_refresh` branch for marked accounts in `credential/service.rs`.
+- Remove the SQL guard in `repository.rs` that stops `credential_invalid` from replacing AGY `account_unverified` or `upstream_not_found`.
+- A refresh-token rejection on an H2/H3 account then writes (invalid, credential_invalid) under the normal equal-rank rule. H1 (rank 3) stays.
+
+### A5. Writes off the request path
+- Data-plane marks and clears run in a spawned task with a 2 s timeout.
+- Failures are logged with static messages and never change the response.
+- Verify (R2) may await its write with the same 2 s timeout.
+
+### A6. Recheck worker
+- `probe` returns Succeeded, Failed, or Skipped. Only Failed advances the backoff.
+- Skipped covers a pre-check mismatch, a catalog read error, an empty catalog, and a vanished candidate. A skipped account is evaluated again after one tick, with the attempt count unchanged.
+- For every class, the first due time is counted from max(marked_at, the first cycle this worker ran in this process).
+
+### A7. Small fixes
+- No `expect` on the request path.
+- A safe URL must have no explicit port, or port 443.
+- Trait methods added for the recheck must not have silent `Ok` defaults. An `Err` default is acceptable.
+- The Verify and Appeal link labels shown in the UI come from i18n. The English tokens may remain as parse markers in the stored message.
+- Drop the redundant `coalesce(credential_observed_at, updated_at)`.
+
+### A8. Verification
+- Run PostgreSQL checks against a schema built from the repository migrations 0001–0067, not hand-made tables, so constraints and triggers apply.
+- The whitelist adds `backend/migrations/0067_antigravity_upstream_not_found_reason.sql` and `backend/migrations/.frozen-sha256`.
+
+### A9. Additional acceptance tests
+1. Provider-level failover with two accounts: account A returns H1, H2, or H3 and account B returns 200. The request completes on B and never reuses A. When every attempt fails with H3, the request ends in the 502 path.
+2. Generation 404 on an API-key account is not classified.
+3. Classification works for the non-forced-SSE `generateContent` 404 and for a streaming 403.
+4. An incomplete error body is not classified.
+5. A long multibyte message stays at most 500 characters, is valid UTF-8, and keeps a safe link.
+6. H3 strikes:
+   - The first strike is not persisted and the second is.
+   - Two accounts returning 404 for one model with no success is not persisted.
+   - A recent model success lets the two-strike rule apply.
+7. With the gate closed nothing is written. With the gate open marks are written.
+8. Worker:
+   - At most 2 probes per tick, in due order.
+   - The schedule resets when the class changes or the account is marked again.
+   - Success removes the entry.
+   - Skipped does not advance the backoff.
+   - Disabled accounts are skipped.
+9. PostgreSQL:
+   - `credential_invalid` replaces H2/H3 when its observation is newer.
+   - A rank-1 write is refused over H3.
+   - H1 replaces H3.
+   - The `$17` refresh path keeps ready accounts working.
+   - The relaxed constraint accepts `upstream_not_found`.
