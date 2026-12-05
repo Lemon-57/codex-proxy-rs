@@ -147,7 +147,7 @@ impl From<gateway_core::settings::OpenAiWebSocketPoolSettings> for CodexWebSocke
 
 impl CodexWebSocketPool {
     /// 绑定本轮逻辑键，定位续接出口时保留 `acquire` 的其余身份边界
-    pub fn egress_locator<'a>(
+    pub fn scoped_egress_locator<'a>(
         &'a self,
         key: &'a CodexWebSocketPoolKey,
     ) -> impl EgressContinuationLocator + 'a {

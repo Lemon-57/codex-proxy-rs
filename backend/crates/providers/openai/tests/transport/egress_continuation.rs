@@ -5,18 +5,37 @@ use gateway_core::{
         CredentialRevision, EgressGroup, EgressMember, OutboundProxy, ProviderAccount,
         ProviderAccountId,
     },
+    engine::{
+        AccountAttemptContext, AttemptContext, ContinuationAttempt, ModelRequestId,
+        RequestAttemptContext,
+        continuation::{ContinuationBinding, NativeContinuationPin, PreviousResponseId},
+    },
+    error::ProviderErrorKind,
+    event::WebSocketPoolKind,
+    lifecycle::CancellationToken,
+    operation::{GenerateRequest, Operation, ProtocolPayload, ProviderSessionState},
+    policy::ClientApiKeyId,
     routing::ProviderKind,
+    upstream::UpstreamSendState,
 };
 use provider_openai::{
-    credential::egress::EgressAssignment,
+    credential::{
+        ImportCodexOAuthCredential, ResponsesTransport,
+        egress::{EgressAssignment, EgressPlanner, EgressUse},
+    },
     transport::{
         CodexWebSocketPoolKey,
         client::{EgressContinuationLocator, EgressContinuationState, account_egress_key},
         websocket::PreviousResponseUnavailableReason,
     },
 };
+use std::{num::NonZeroU32, time::SystemTime};
 
 use super::*;
+use crate::provider::support::{
+    assert_no_dial, egress_account_scope, proxy_at, reserve_egress, set_egress_members,
+};
+use crate::support::{MemoryAccountStore, account_policy, profile, secret};
 
 const ACCOUNT: &str = "acct_egress_fixture";
 const CONVERSATION: &str = "egress-continuation";
@@ -48,7 +67,7 @@ impl Fixture {
 
     fn owner(&self, response_id: &str) -> Option<(String, EgressContinuationState)> {
         self.pool
-            .egress_locator(&self.key)
+            .scoped_egress_locator(&self.key)
             .continuation_owner(ACCOUNT, response_id)
     }
 
@@ -136,14 +155,14 @@ async fn idle_owner_matches_the_logical_connection() {
     assert_eq!(
         fixture
             .pool
-            .egress_locator(&other)
+            .scoped_egress_locator(&other)
             .continuation_owner(ACCOUNT, RESPONSE),
         None
     );
     assert_eq!(
         fixture
             .pool
-            .egress_locator(&fixture.key)
+            .scoped_egress_locator(&fixture.key)
             .continuation_owner("different-account", RESPONSE),
         None
     );
@@ -375,7 +394,7 @@ async fn member_owner_is_usable_without_dialing_a_member_in_cooldown() {
     drop(proxy_listener);
     let key = CodexWebSocketPoolKey::new(base_url, ACCOUNT, CONVERSATION);
     assert_eq!(
-        pool.egress_locator(&key)
+        pool.scoped_egress_locator(&key)
             .continuation_owner(ACCOUNT, RESPONSE),
         Some((
             account_egress_key(&account, Some(member.proxy())),
@@ -404,40 +423,274 @@ async fn member_owner_is_usable_without_dialing_a_member_in_cooldown() {
     );
 }
 
+const PROVIDER_ACCOUNT: &str = "acct_provider_egress_continuation";
+const PROVIDER_CLIENT_KEY: &str = "key_openai_initialized";
+
+fn provider_turn(previous: Option<(&str, ProviderSessionState)>) -> Operation {
+    let mut body = json!({"model": "gpt-5.4", "input": "hello", "store": false, "session_id": "egress-owner-session"});
+    if let Some((response_id, _)) = &previous {
+        body["previous_response_id"] = json!(response_id);
+    }
+    let payload = ProtocolPayload::json_object("openai", body.as_object().unwrap().clone())
+        .unwrap()
+        .with_context(Map::from_iter([
+            (
+                "downstream_websocket_connection_id".to_owned(),
+                json!("egress-owner-lane"),
+            ),
+            ("use_websocket".to_owned(), json!(true)),
+        ]));
+    let mut generate = GenerateRequest::from_protocol_payload(payload);
+    if let Some((_, state)) = previous {
+        generate = generate.with_provider_session_state(state);
+    }
+    Operation::Generate(generate)
+}
+
+fn provider_continuation(request_id: &str, response_id: &str) -> AttemptContext {
+    let key = ClientApiKeyId::new(PROVIDER_CLIENT_KEY).unwrap();
+    let pin = NativeContinuationPin::new(
+        PreviousResponseId::new(response_id),
+        PreviousResponseId::new(response_id),
+        key.clone(),
+        ProviderKind::new("openai").unwrap(),
+        ProviderAccountId::new(PROVIDER_ACCOUNT).unwrap(),
+    );
+    AttemptContext::new(
+        RequestAttemptContext::new(ModelRequestId::new(request_id).unwrap(), key),
+        NonZeroU32::MIN,
+        SystemTime::now() + WAIT,
+        account_policy(),
+        AccountAttemptContext::new(Default::default(), None, None)
+            .with_account_scope(egress_account_scope(&[PROVIDER_ACCOUNT])),
+        Some(ContinuationBinding::Pinned(pin)),
+        CancellationToken::new(),
+    )
+    .with_continuation_attempt(ContinuationAttempt::Native)
+}
+
+async fn provider_session_update(
+    mut stream: gateway_core::engine::provider::ProviderStream,
+    expected_pool: WebSocketPoolKind,
+) -> ProviderSessionState {
+    let mut session = None;
+    let mut pool = None;
+    while let Some(event) = stream.next().await {
+        let event = event.expect("successful continuation turn");
+        if let Some(state) = event.session_update() {
+            session = Some(state.clone());
+        }
+        if let Some(observation) = event.response_observation() {
+            pool = observation.websocket_pool().or(pool);
+        }
+    }
+    assert_eq!(pool, Some(expected_pool));
+    let session = session.expect("provider continuation state");
+    assert_eq!(session.payload()["continuation_scope"], "connection_local");
+    session
+}
+
 #[tokio::test]
-async fn ungrouped_primary_preserves_the_http_request_bytes() {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let backend = backend(&format!("http://{}", listener.local_addr().unwrap()));
-    let account = account();
-    let assignment = EgressAssignment::primary(&account);
-    let previous = backend.for_account(&account).unwrap();
-    let assigned = backend.for_account_egress(&account, &assignment).unwrap();
-    let mut request = request("http-wire");
-    request.force_http_sse = true;
-    let mut requests = Vec::new();
-    for client in [previous, assigned] {
-        let other_end = async {
-            let (mut tcp, _) = listener.accept().await.unwrap();
-            let request = read_http_request_with_body(&mut tcp).await;
-            let body = format!("data: {}\n\n", completed_websocket_response(RESPONSE, 2, 1));
-            let headers = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\nContent-Length: {}\r\n\r\n",
-                body.len()
-            );
-            tcp.write_all(headers.as_bytes()).await.unwrap();
-            tcp.write_all(body.as_bytes()).await.unwrap();
-            request
-        };
-        let (response, request_bytes) = timeout(WAIT, async {
-            tokio::join!(client.create_response(&request, context()), other_end)
+async fn provider_locates_the_live_owner_before_binding_its_egress_client() {
+    use crate::admin::{
+        initialized_attempt_context, initialized_provider_request, initialized_test_provider,
+    };
+
+    let origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let primary = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let member = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let store = Arc::new(MemoryAccountStore::default());
+    store
+        .seed_oauth_credential(ImportCodexOAuthCredential {
+            account_id: PROVIDER_ACCOUNT.to_owned(),
+            name: PROVIDER_ACCOUNT.to_owned(),
+            secret: secret("fixture-egress-owner"),
+            verified_account: profile("workspace-egress-owner"),
+            next_refresh_at: None,
+            enabled: true,
         })
+        .await;
+    store.set_oauth_transport(PROVIDER_ACCOUNT, ResponsesTransport::PreferWebsocket);
+    store.set_egress(
+        PROVIDER_ACCOUNT,
+        Some(proxy_at(primary.local_addr().unwrap())),
+        None,
+    );
+    let account = set_egress_members(
+        &store,
+        PROVIDER_ACCOUNT,
+        [EgressMember::new(1, proxy_at(member.local_addr().unwrap()))],
+    )
+    .await;
+    let hold = initialized_attempt_context("req_hold_owner_primary", PROVIDER_ACCOUNT);
+    let primary_in_flight = reserve_egress(&account, &hold).unwrap();
+    assert_eq!(primary_in_flight.position(), 0);
+
+    let origin_address = origin.local_addr().unwrap();
+    let provider =
+        initialized_test_provider(store.clone(), format!("http://{origin_address}")).await;
+    let first = provider
+        .clone()
+        .execute(
+            initialized_provider_request(provider_turn(None), PROVIDER_ACCOUNT),
+            initialized_attempt_context("req_egress_owner_seed", PROVIDER_ACCOUNT),
+        )
         .await
         .unwrap();
-        assert_eq!(response.unwrap().transport, CodexBackendTransport::HttpSse);
-        requests.push(request_bytes);
+    let upstream = async {
+        let (mut tcp, _) = member.accept().await.unwrap();
+        assert!(
+            read_http_request(&mut tcp)
+                .await
+                .starts_with(&format!("CONNECT {origin_address} "))
+        );
+        tcp.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+            .await
+            .unwrap();
+        let mut socket = accept_codex_test_websocket(tcp).await;
+        receive_payload(&mut socket).await;
+        complete(&mut socket, RESPONSE).await;
+        socket
+    };
+    let (first_state, mut socket) = timeout(WAIT, async {
+        tokio::join!(
+            provider_session_update(first, WebSocketPoolKind::New),
+            upstream
+        )
+    })
+    .await
+    .unwrap();
+
+    // 另一条请求的拨号失败进入冷却，已建立的 owner socket 继续存活
+    let failed_attempt = initialized_attempt_context("req_cool_owner_member", PROVIDER_ACCOUNT);
+    let failed = reserve_egress(&account, &failed_attempt).unwrap();
+    assert_eq!(failed.position(), 1);
+    EgressPlanner::shared().record_unreachable(
+        &account,
+        Some(failed_attempt.request_id()),
+        EgressUse::Lease(&failed),
+    );
+    drop(failed);
+    let fresh = initialized_attempt_context("req_fresh_during_owner_cooldown", PROVIDER_ACCOUNT);
+    assert_eq!(reserve_egress(&account, &fresh).unwrap().position(), 0);
+
+    let next = provider
+        .clone()
+        .execute(
+            initialized_provider_request(
+                provider_turn(Some((RESPONSE, first_state))),
+                PROVIDER_ACCOUNT,
+            ),
+            provider_continuation("req_resume_cooled_owner", RESPONSE),
+        )
+        .await
+        .unwrap();
+    const NEXT_RESPONSE: &str = "resp_egress_owner_resumed";
+    let upstream = async {
+        let frame = socket.next().await.unwrap().unwrap().into_text().unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(&frame).unwrap()["previous_response_id"],
+            RESPONSE
+        );
+        complete(&mut socket, NEXT_RESPONSE).await;
+    };
+    let (next_state, ()) = timeout(WAIT, async {
+        tokio::join!(
+            provider_session_update(next, WebSocketPoolKind::Reuse),
+            upstream
+        )
+    })
+    .await
+    .unwrap();
+    assert_no_dial(&member).await;
+
+    set_egress_members(&store, PROVIDER_ACCOUNT, []).await;
+    let mut removed = provider
+        .execute(
+            initialized_provider_request(
+                provider_turn(Some((NEXT_RESPONSE, next_state))),
+                PROVIDER_ACCOUNT,
+            ),
+            provider_continuation("req_resume_removed_owner", NEXT_RESPONSE),
+        )
+        .await
+        .unwrap();
+    let error = timeout(WAIT, async {
+        loop {
+            match removed.next().await {
+                Some(Err(error)) => break error,
+                Some(Ok(event)) => assert!(!event.has_client_event()),
+                None => panic!("removed egress must refuse continuation"),
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        error.kind(),
+        ProviderErrorKind::ContinuationRecoveryRequired
+    );
+    assert_eq!(error.send_state(), UpstreamSendState::NotSent);
+    assert_eq!(
+        error.continuation_unavailable_reason(),
+        Some("fresh_connection_required")
+    );
+    assert_no_dial(&member).await;
+    assert_no_dial(&primary).await;
+    assert_no_dial(&origin).await;
+    drop(primary_in_flight);
+}
+
+#[tokio::test]
+async fn responses_http_egress_preserves_fixed_request_bytes() {
+    for grouped in [false, true] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let backend = backend(&format!("http://{address}"));
+        let baseline = account().with_outbound_proxy(grouped.then(|| proxy_at(address)));
+        let (account, assignment) = if grouped {
+            let member = EgressMember::new(1, proxy_at(address));
+            let assignment = EgressAssignment::member(&member);
+            let account = baseline
+                .clone()
+                .with_outbound_proxy(Some(OutboundProxy::parse("http://127.0.0.1:9").unwrap()))
+                .with_egress(EgressGroup {
+                    declared: true,
+                    members: Arc::from([member]),
+                });
+            (account, assignment)
+        } else {
+            (baseline.clone(), EgressAssignment::primary(&baseline))
+        };
+        let previous = backend.for_account(&baseline).unwrap();
+        let assigned = backend.for_account_egress(&account, &assignment).unwrap();
+        let mut request = request("http-wire");
+        request.force_http_sse = true;
+        let mut requests = Vec::new();
+        for client in [previous, assigned] {
+            let other_end = async {
+                let (mut tcp, _) = listener.accept().await.unwrap();
+                let request = read_http_request_with_body(&mut tcp).await;
+                let body = format!("data: {}\n\n", completed_websocket_response(RESPONSE, 2, 1));
+                let headers = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\nContent-Length: {}\r\n\r\n",
+                    body.len()
+                );
+                tcp.write_all(headers.as_bytes()).await.unwrap();
+                tcp.write_all(body.as_bytes()).await.unwrap();
+                request
+            };
+            let (response, request_bytes) = timeout(WAIT, async {
+                tokio::join!(client.create_response(&request, context()), other_end)
+            })
+            .await
+            .unwrap();
+            assert_eq!(response.unwrap().transport, CodexBackendTransport::HttpSse);
+            requests.push(request_bytes);
+        }
+        assert_eq!(requests[0], requests[1]);
+        assert!(assignment.possibly_sent());
     }
-    assert_eq!(requests[0], requests[1]);
-    assert!(assignment.possibly_sent());
 }
 
 #[tokio::test]
@@ -454,6 +707,10 @@ async fn websocket_upload_stays_marked_when_the_http_fallback_cannot_connect() {
         drop(listener);
         let mut socket = accept_codex_test_websocket(tcp).await;
         receive_payload(&mut socket).await;
+        assert!(
+            assignment.possibly_sent(),
+            "WS upload precedes HTTP fallback"
+        );
         socket
             .send(Message::Close(Some(CloseFrame {
                 code: CloseCode::Size,
@@ -473,8 +730,32 @@ async fn websocket_upload_stays_marked_when_the_http_fallback_cannot_connect() {
 }
 
 #[tokio::test]
+async fn responses_http_marks_handoff_even_when_a_member_refuses_tcp() {
+    let socket = tokio::net::TcpSocket::new_v4().unwrap();
+    socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let proxy = OutboundProxy::parse(&format!("http://{}", socket.local_addr().unwrap())).unwrap();
+    let member = EgressMember::new(1, proxy);
+    let account = account()
+        .with_outbound_proxy(Some(OutboundProxy::parse("http://127.0.0.1:9").unwrap()))
+        .with_egress(EgressGroup {
+            declared: true,
+            members: Arc::from([member.clone()]),
+        });
+    let backend = backend("http://127.0.0.1:9");
+    let assignment = EgressAssignment::member(&member);
+    let client = backend.for_account_egress(&account, &assignment).unwrap();
+    let mut request = request("http-refused");
+    request.force_http_sse = true;
+    assert!(!assignment.possibly_sent());
+    let result = timeout(WAIT, client.create_response(&request, context()))
+        .await
+        .unwrap();
+    assert!(matches!(result, Err(CodexClientError::Http(error)) if error.is_connect()));
+    assert!(assignment.possibly_sent());
+}
+
+#[tokio::test]
 async fn blocked_plugin_upstream_proxy_prevents_http_and_websocket_connections() {
-    use gateway_core::upstream::UpstreamSendState;
     use gateway_host::outbound::{HttpClient, HttpErrorKind, HttpRequest, NetworkPolicy};
     use provider_openai::credential::egress::dial_proxy;
 

@@ -1371,7 +1371,7 @@ impl CodexProvider {
                     affinity_hash,
                 ),
                 upstream_request.previous_response_id().filter(|_| exact),
-                client.egress_locator(),
+                client.downstream_state_locator(),
             )
             .map_err(|error| *error)?;
             lease

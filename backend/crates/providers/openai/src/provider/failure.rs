@@ -843,13 +843,6 @@ pub(super) fn map_client_error(
         return MappedProviderFailure::plain(*error);
     }
     let actual_proxy = egress.proxy().filter(|proxy| !proxy.is_blocked());
-    let payload_already_possible = handshake.is_some_and(|(account, _)| account.egress().declared)
-        && matches!(egress, EgressUse::Lease(assignment) if assignment.possibly_sent());
-    let opening_failure_state = if payload_already_possible {
-        uncertain_state
-    } else {
-        UpstreamSendState::NotSent
-    };
     let local_connection_capacity = crate::transport::connection::is_admission_failure(&error);
     let diagnostic = if local_connection_capacity {
         Some(
@@ -942,8 +935,15 @@ pub(super) fn map_client_error(
         }
         return mapped;
     }
+    let unreachable = actual_proxy.zip(handshake).filter(|_| {
+        diagnostic.as_ref().and_then(ProviderDiagnostic::proxy_hint)
+            == Some(ProxyConnectionHint::Unreachable)
+    });
+    // 拨号失败且已标记的租约不能改钉，同号重试无法绕过失败出口
+    let pinned_unreachable = unreachable.is_some_and(|(_, (account, _))| account.egress().declared)
+        && matches!(egress, EgressUse::Lease(assignment) if assignment.possibly_sent());
     let connect_retry = !local_connection_capacity
-        && !payload_already_possible
+        && !pinned_unreachable
         && matches!(&error, CodexClientError::Http(error) if transient_http_connect(error));
     let mut failure = match &error {
         CodexClientError::Outbound(_) | CodexClientError::Privacy(_) => {
@@ -961,12 +961,6 @@ pub(super) fn map_client_error(
                     ),
                 ),
             )
-        }
-        CodexClientError::ConnectionBudgetExhausted if payload_already_possible => {
-            MappedProviderFailure::plain(provider_error(
-                ProviderErrorKind::Timeout,
-                uncertain_state,
-            ))
         }
         CodexClientError::ConnectionBudgetExhausted => MappedProviderFailure::plain(
             provider_error(ProviderErrorKind::Timeout, UpstreamSendState::NotSent)
@@ -1018,7 +1012,7 @@ pub(super) fn map_client_error(
         }
         CodexClientError::Http(error) | CodexClientError::HttpJson(error) => {
             let send_state = if error.is_connect() {
-                opening_failure_state
+                UpstreamSendState::NotSent
             } else {
                 uncertain_state
             };
@@ -1088,7 +1082,7 @@ pub(super) fn map_client_error(
     if local_connection_capacity {
         failure.error = provider_error(
             ProviderErrorKind::ProviderInfrastructureUnavailable,
-            opening_failure_state,
+            UpstreamSendState::NotSent,
         );
     }
     if connect_retry {
@@ -1105,9 +1099,7 @@ pub(super) fn map_client_error(
             );
     }
     if let Some(diagnostic) = diagnostic {
-        if diagnostic.proxy_hint() == Some(ProxyConnectionHint::Unreachable)
-            && let (Some(proxy), Some((account, request_id))) = (actual_proxy, handshake)
-        {
+        if let Some((proxy, (account, request_id))) = unreachable {
             EgressPlanner::shared().record_unreachable(
                 account,
                 matches!(egress, EgressUse::Lease(_)).then_some(request_id),
@@ -1283,6 +1275,11 @@ fn custom_ca_diagnostic(error: &crate::transport::tls::CustomCaError) -> Provide
         CustomCaError::ProxyConfiguration => {
             return ProviderDiagnostic::new("OpenAI account proxy configuration is invalid")
                 .with_classification("prepare", "account_proxy_invalid")
+                .with_proxy_hint(ProxyConnectionHint::InvalidConfiguration);
+        }
+        CustomCaError::EgressPrimaryBlocked => {
+            return ProviderDiagnostic::new("OpenAI account primary egress is blocked")
+                .with_classification("prepare", "egress_primary_blocked")
                 .with_proxy_hint(ProxyConnectionHint::InvalidConfiguration);
         }
         CustomCaError::ReadCaFile { source_env, .. } => (

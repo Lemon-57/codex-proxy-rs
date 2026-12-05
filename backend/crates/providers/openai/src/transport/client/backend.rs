@@ -71,7 +71,7 @@ pub(in crate::transport) fn build_account_http_client_with_timeout(
     timeout: Duration,
 ) -> Result<Client, CustomCaError> {
     if proxy.is_some_and(OutboundProxy::is_blocked) {
-        return Err(CustomCaError::ProxyConfiguration);
+        return Err(CustomCaError::EgressPrimaryBlocked);
     }
     super::super::tls::ensure_rustls_provider();
     let cache_key = (
@@ -959,7 +959,7 @@ impl CodexBackendClient {
         egress_send_marker: Option<Arc<AtomicBool>>,
     ) -> Result<Self, CodexClientError> {
         if account.egress_blocked() || (proxy.is_none() && account.egress().declared) {
-            return Err(CustomCaError::ProxyConfiguration.into());
+            return Err(CustomCaError::EgressPrimaryBlocked.into());
         }
         let mut client = self.clone();
         client.fedramp_routing = false;
@@ -977,6 +977,10 @@ impl CodexBackendClient {
             self.default_client.clone()
         };
         Ok(client)
+    }
+
+    pub(crate) fn egress_key(&self) -> &str {
+        &self.egress_key
     }
 
     /// 在同一 attempt 内共享累计发送事实，包括 WebSocket 回落到 HTTP

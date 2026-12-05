@@ -3,6 +3,8 @@
 mod contract;
 mod failure;
 mod live;
+pub(crate) mod support;
 mod workers;
 
 pub(crate) use contract::assert_local_connection_capacity_is_not_an_upstream_failure;
+pub(crate) use failure::assert_grouped_messages_admission_rejection_is_not_sent;

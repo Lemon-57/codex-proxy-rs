@@ -5,6 +5,7 @@ mod catalog;
 mod contract;
 mod cookie;
 mod egress;
+mod egress_dial_behavior;
 mod egress_dial_sites;
 mod oauth;
 mod profile_statistics;

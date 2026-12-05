@@ -5,16 +5,10 @@ use gateway_core::diagnostics::{StreamCapture, StreamFormat, TraceContext, diagn
 use std::{
     borrow::Cow,
     future::Future,
-    pin::Pin,
-    sync::{
-        Arc, OnceLock,
-        atomic::{AtomicBool, Ordering},
-    },
-    task::{Context, Poll},
+    sync::{Arc, OnceLock, atomic::Ordering},
     time::{Duration, Instant},
 };
 
-use bytes::Bytes;
 use futures::{StreamExt, TryStreamExt};
 use gateway_protocol::openai::{
     CodexGuardianRole, X_OPENAI_INTERNAL_CODEX_RESPONSES_LITE_HEADER,
@@ -22,7 +16,6 @@ use gateway_protocol::openai::{
     events::{self, retry_after_seconds_from_body},
     sse::{SseEventDecoder, SseFrame},
 };
-use hyper::body::{Body, Frame, SizeHint};
 use reqwest::{
     Response as ReqwestResponse,
     header::{CONTENT_ENCODING, CONTENT_TYPE, HeaderMap, HeaderValue},
@@ -73,16 +66,6 @@ impl CodexBackendClient {
         &self,
         upstream_request: &CodexResponsesRequest,
         context: CodexRequestContext<'_>,
-    ) -> CodexClientResult<CodexBackendStreamingResponse> {
-        self.send_response_http_sse(upstream_request, context, false)
-            .await
-    }
-
-    async fn send_response_http_sse(
-        &self,
-        upstream_request: &CodexResponsesRequest,
-        context: CodexRequestContext<'_>,
-        track_http_body: bool,
     ) -> CodexClientResult<CodexBackendStreamingResponse> {
         if let (Some(pool), Some(connection_id)) = (
             &self.websocket_pool,
@@ -158,7 +141,7 @@ impl CodexBackendClient {
         } else {
             body
         };
-        let mut outbound = self
+        let outbound = self
             .prepare_http_request(endpoint, headers, body.into())
             .await?;
         trace.headers(
@@ -177,31 +160,15 @@ impl CodexBackendClient {
                 .unwrap_or_default(),
         );
         let client = self.http_opening_client()?;
-        let track_http_body = if track_http_body
-            && let Some(marker) = self.egress_send_marker()
-            && let Some(body) = outbound.body_mut().take()
-        {
-            let body = EgressHttpBody {
-                body,
-                marker: Arc::clone(marker),
-            };
-            *outbound.body_mut() = Some(reqwest::Body::wrap(body));
-            true
-        } else {
-            false
-        };
         let headers_started_at = Instant::now();
-        let send = async {
-            client
-                .execute(outbound)
-                .await
-                .map_err(CodexClientError::Http)
-        };
-        let response = if track_http_body {
-            send.await?
-        } else {
-            self.send_with_untracked_http_body(send).await?
-        };
+        let response = self
+            .send_fixed_http_body(async {
+                client
+                    .execute(outbound)
+                    .await
+                    .map_err(CodexClientError::Http)
+            })
+            .await?;
         let upstream_headers_ms = elapsed_duration_millis(headers_started_at.elapsed());
         let http_version = http_version_name(response.version()).to_string();
         let status = response.status();
@@ -299,13 +266,9 @@ impl CodexBackendClient {
         context: CodexRequestContext<'_>,
         pool_account_id: Option<&str>,
     ) -> CodexClientResult<CodexBackendStreamingResponse> {
-        self.create_response_stream_resolving_egress(
-            request,
-            context,
-            pool_account_id,
-            false,
-            |_| Ok(Cow::Borrowed(self)),
-        )
+        self.create_response_stream_resolving_egress(request, context, pool_account_id, |_| {
+            Ok(Cow::Borrowed(self))
+        })
         .await
     }
 
@@ -315,7 +278,6 @@ impl CodexBackendClient {
         request: &CodexResponsesRequest,
         context: CodexRequestContext<'_>,
         pool_account_id: Option<&str>,
-        track_http_body: bool,
         resolve_egress: impl FnOnce(
             Option<&dyn EgressContinuationLocator>,
         ) -> CodexClientResult<Cow<'a, Self>>
@@ -325,7 +287,7 @@ impl CodexBackendClient {
             .prepare_response_transport(request, context, pool_account_id, resolve_egress)
             .await?;
         client
-            .create_response_stream_with_prepared(request, context, prepared, track_http_body)
+            .create_response_stream_with_prepared(request, context, prepared)
             .await
     }
 
@@ -491,7 +453,7 @@ impl CodexBackendClient {
                 .websocket_pool
                 .as_deref()
                 .zip(pool_key.as_ref())
-                .map(|(pool, key)| pool.egress_locator(key));
+                .map(|(pool, key)| pool.scoped_egress_locator(key));
             resolve_egress(
                 locator
                     .as_ref()
@@ -722,10 +684,9 @@ impl CodexBackendClient {
         request: &CodexResponsesRequest,
         context: CodexRequestContext<'_>,
         metrics: CodexTransportMetrics,
-        track_http_body: bool,
     ) -> CodexClientResult<CodexBackendStreamingResponse> {
         let mut response = self
-            .send_response_http_sse(request, context, track_http_body)
+            .create_response_stream_http_sse(request, context)
             .await?;
         merge_preparation_metrics(&mut response.transport_metrics, metrics);
         Ok(response)
@@ -736,7 +697,6 @@ impl CodexBackendClient {
         request: &CodexResponsesRequest,
         context: CodexRequestContext<'_>,
         prepared: PreparedResponseTransport,
-        track_http_body: bool,
     ) -> CodexClientResult<CodexBackendStreamingResponse> {
         let PreparedResponseTransport {
             requirement,
@@ -752,7 +712,7 @@ impl CodexBackendClient {
         );
         match route {
             PreparedResponseRoute::Http => {
-                self.http_stream_with_metrics(request, context, metrics, track_http_body)
+                self.http_stream_with_metrics(request, context, metrics)
                     .await
             }
             PreparedResponseRoute::WebSocket(route) => {
@@ -790,7 +750,7 @@ impl CodexBackendClient {
                         metrics.decision =
                             Some(CodexTransportDecision::Http2WebSocketMessageTooLarge);
                         return self
-                            .http_stream_with_metrics(request, context, metrics, track_http_body)
+                            .http_stream_with_metrics(request, context, metrics)
                             .await;
                     }
                     result => result.map_err(websocket_exchange_error_to_client_error)?,
@@ -868,14 +828,16 @@ impl CodexBackendClient {
         Some(key)
     }
 
-    pub(crate) fn egress_locator(&self) -> Option<&dyn EgressContinuationLocator> {
+    /// 池级定位器只查询下游续接状态，精确 owner 查询需要本轮完整逻辑键
+    pub(crate) fn downstream_state_locator(&self) -> Option<&dyn EgressContinuationLocator> {
         self.websocket_pool
             .as_deref()
             .map(|pool| pool as &dyn EgressContinuationLocator)
     }
 
-    /// 固定字节 body 可被 HTTP client 内部重试，最后的拨号错误无法证明此前未写入
-    pub(crate) async fn send_with_untracked_http_body<T>(
+    /// 保留可克隆的固定字节正文，使 HTTP client 能恢复 HTTP/2 的协议级拒收
+    /// 交付时保守置位只用于出口钉住，最后一次拨号失败不能证明此前未写入
+    pub(crate) async fn send_fixed_http_body<T>(
         &self,
         request: impl Future<Output = CodexClientResult<T>>,
     ) -> CodexClientResult<T> {
@@ -883,35 +845,6 @@ impl CodexBackendClient {
             marker.store(true, Ordering::Release);
         }
         request.await
-    }
-}
-
-struct EgressHttpBody {
-    body: reqwest::Body,
-    marker: Arc<AtomicBool>,
-}
-
-impl Body for EgressHttpBody {
-    type Data = Bytes;
-    type Error = reqwest::Error;
-
-    fn poll_frame(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-    ) -> Poll<Option<Result<Frame<Bytes>, Self::Error>>> {
-        let frame = Pin::new(&mut self.body).poll_frame(cx);
-        if matches!(&frame, Poll::Ready(Some(Ok(frame))) if frame.is_data()) {
-            self.marker.store(true, Ordering::Release);
-        }
-        frame
-    }
-
-    fn size_hint(&self) -> SizeHint {
-        self.body.size_hint()
-    }
-
-    fn is_end_stream(&self) -> bool {
-        self.body.is_end_stream()
     }
 }
 
