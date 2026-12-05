@@ -13,6 +13,7 @@ where
 {
     Router::new()
         .merge(super::import_tasks::router::<S>())
+        .merge(super::egress::router::<S>())
         .route("/api/admin/accounts", get(list_accounts::<S>))
         .route(
             "/api/admin/accounts/diagnostic",
@@ -181,7 +182,7 @@ where
         .await
         .map_err(map_service_error)?;
     let data = AccountDetailData {
-        account: account_view(result, Utc::now(), time),
+        account: account_view_with_egress(result, Utc::now(), time),
         credential_configuration: configuration.map(provider_document_value),
     };
     Ok(AdminResponse::new(StatusCode::OK, AdminEnvelope::ok(data)))

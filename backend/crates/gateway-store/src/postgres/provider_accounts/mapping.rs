@@ -16,8 +16,12 @@ pub(crate) fn admin_account_record(
         outbound_proxy_id: summary.outbound_proxy_id,
         outbound_proxy_enabled: summary.outbound_proxy_enabled,
         outbound_proxy: summary.outbound_proxy,
-        egress_declared: false,
-        egress_endpoints: Vec::new(),
+        egress_declared: !summary.egress_members.is_empty(),
+        egress_endpoints: summary
+            .egress_members
+            .iter()
+            .map(|member| member.endpoint().clone())
+            .collect(),
         id: summary.id,
         provider_kind: ProviderKind::new(summary.provider_kind).map_err(|_| {
             AdminStoreError::new(

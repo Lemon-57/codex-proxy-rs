@@ -61,6 +61,8 @@ pub struct ProviderAccountSummary {
     pub outbound_proxy_enabled: bool,
     pub request_location: Option<gateway_core::account::RequestLocation>,
     pub outbound_proxy: Option<gateway_core::account::OutboundProxy>,
+    pub egress_members: std::sync::Arc<[gateway_core::account::EgressMember]>,
+    pub egress_routing: bool,
     pub id: String,
     pub provider_kind: String,
     pub name: String,
@@ -335,35 +337,51 @@ impl ProviderAccountStateUpdate {
     }
 }
 
-pub(crate) const ACCOUNT_SELECT: &str = "select coalesce(proxy_enabled, true) as outbound_proxy_enabled, coalesce(max_websocket_connections, 0) as outbound_proxy_max_websocket_connections, auto_location, detected_location_json, location_country, location_region, location_city, location_timezone, outbound_proxy_id, outbound_proxy_url, id, provider_kind, name, notes, supplier, manual_starts_at, manual_expires_at, email, upstream_user_id,
+macro_rules! egress_columns {
+    ($account_id:literal) => {
+        concat!(
+            " coalesce((select jsonb_agg(jsonb_build_array(m.position, m.proxy_url) order by m.position)
+                from provider_account_egress_members m where m.account_id = ",
+            $account_id,
+            "), '[]'::jsonb) as egress_members,
+             (select routing_enabled from provider_account_egress_settings where id = 1) as egress_routing"
+        )
+    };
+}
+pub(crate) use egress_columns;
+
+pub(crate) const ACCOUNT_SELECT: &str = concat!("select coalesce(proxy_enabled, true) as outbound_proxy_enabled, coalesce(max_websocket_connections, 0) as outbound_proxy_max_websocket_connections, auto_location, detected_location_json, location_country, location_region, location_city, location_timezone, outbound_proxy_id, outbound_proxy_url, id, provider_kind, name, notes, supplier, manual_starts_at, manual_expires_at, email, upstream_user_id,
             upstream_account_id, plan_type, authentication_kind, provider_credentials_json, credential_revision,
             has_refresh_token, access_token_expires_at, next_refresh_at, enabled, quota_settings, quota_paused, auto_use_quota_credits, concurrency_limit, weight, model_access_json, credential_state,
             quota_access_state, quota_evidence, quota_access_observed_at, quota_reset_at, quota_limit_window_minutes,
             last_error_reason, last_error_message,
-            credential_observed_at, quota_observed_at, created_at, updated_at
+            credential_observed_at, quota_observed_at, created_at, updated_at,",
+    egress_columns!("provider_accounts.id"), "
      from provider_accounts
      left join (select id as location_proxy_id, enabled as proxy_enabled, max_websocket_connections, auto_location, detected_location_json, location_country, location_region, location_city, location_timezone from outbound_proxies) proxy_location
        on outbound_proxy_id = location_proxy_id
-     where id = $1";
+     where id = $1");
 
-pub(crate) const ACCOUNT_SELECT_BY_IDS: &str = "select coalesce(proxy_enabled, true) as outbound_proxy_enabled, coalesce(max_websocket_connections, 0) as outbound_proxy_max_websocket_connections, auto_location, detected_location_json, location_country, location_region, location_city, location_timezone, outbound_proxy_id, outbound_proxy_url, id, provider_kind, name, notes, supplier, manual_starts_at, manual_expires_at, email, upstream_user_id,
+pub(crate) const ACCOUNT_SELECT_BY_IDS: &str = concat!("select coalesce(proxy_enabled, true) as outbound_proxy_enabled, coalesce(max_websocket_connections, 0) as outbound_proxy_max_websocket_connections, auto_location, detected_location_json, location_country, location_region, location_city, location_timezone, outbound_proxy_id, outbound_proxy_url, id, provider_kind, name, notes, supplier, manual_starts_at, manual_expires_at, email, upstream_user_id,
             upstream_account_id, plan_type, authentication_kind, provider_credentials_json, credential_revision,
             has_refresh_token, access_token_expires_at, next_refresh_at, enabled, quota_settings, quota_paused, auto_use_quota_credits, concurrency_limit, weight, model_access_json, credential_state,
             quota_access_state, quota_evidence, quota_access_observed_at, quota_reset_at, quota_limit_window_minutes,
             last_error_reason, last_error_message,
-            credential_observed_at, quota_observed_at, created_at, updated_at
+            credential_observed_at, quota_observed_at, created_at, updated_at,",
+    egress_columns!("provider_accounts.id"), "
      from provider_accounts
      left join (select id as location_proxy_id, enabled as proxy_enabled, max_websocket_connections, auto_location, detected_location_json, location_country, location_region, location_city, location_timezone from outbound_proxies) proxy_location
        on outbound_proxy_id = location_proxy_id
      where id = any($1::text[]) and provider_kind = $2
-     order by id";
+     order by id");
 
-pub(crate) const REFRESH_CANDIDATES_SELECT: &str = "select coalesce(proxy_enabled, true) as outbound_proxy_enabled, coalesce(max_websocket_connections, 0) as outbound_proxy_max_websocket_connections, auto_location, detected_location_json, location_country, location_region, location_city, location_timezone, outbound_proxy_id, outbound_proxy_url, id, provider_kind, name, notes, supplier, manual_starts_at, manual_expires_at, email, upstream_user_id,
+pub(crate) const REFRESH_CANDIDATES_SELECT: &str = concat!("select coalesce(proxy_enabled, true) as outbound_proxy_enabled, coalesce(max_websocket_connections, 0) as outbound_proxy_max_websocket_connections, auto_location, detected_location_json, location_country, location_region, location_city, location_timezone, outbound_proxy_id, outbound_proxy_url, id, provider_kind, name, notes, supplier, manual_starts_at, manual_expires_at, email, upstream_user_id,
             upstream_account_id, plan_type, authentication_kind, provider_credentials_json, credential_revision,
             has_refresh_token, access_token_expires_at, next_refresh_at, enabled, quota_settings, quota_paused, auto_use_quota_credits, concurrency_limit, weight, model_access_json, credential_state,
             quota_access_state, quota_evidence, quota_access_observed_at, quota_reset_at, quota_limit_window_minutes,
             last_error_reason, last_error_message,
-            credential_observed_at, quota_observed_at, created_at, updated_at
+            credential_observed_at, quota_observed_at, created_at, updated_at,",
+    egress_columns!("provider_accounts.id"), "
      from provider_accounts
      left join (select id as location_proxy_id, enabled as proxy_enabled, max_websocket_connections, auto_location, detected_location_json, location_country, location_region, location_city, location_timezone from outbound_proxies) proxy_location
        on outbound_proxy_id = location_proxy_id
@@ -383,7 +401,7 @@ pub(crate) const REFRESH_CANDIDATES_SELECT: &str = "select coalesce(proxy_enable
        )
        and not (id = any($5::text[]))
      order by access_token_expires_at, id
-     limit $6";
+     limit $6");
 
 pub(crate) fn account_record_from_row(
     row: sqlx::postgres::PgRow,
@@ -440,6 +458,14 @@ pub(crate) fn core_account_from_summary(
             .outbound_proxy
             .filter(|_| summary.outbound_proxy_enabled),
     )
+    .with_egress(gateway_core::account::EgressGroup {
+        declared: !summary.egress_members.is_empty(),
+        members: if summary.egress_routing {
+            summary.egress_members
+        } else {
+            Default::default()
+        },
+    })
     .with_request_location(summary.request_location)
     .with_refresh_schedule(
         summary.has_refresh_token,
@@ -512,6 +538,8 @@ pub(crate) fn account_summary_from_row(
                     .map_err(|source| invalid("invalid outbound proxy").with_source(source))
             })
             .transpose()?,
+        egress_members: super::egress::hydrate_members(&row)?,
+        egress_routing: get(&row, "egress_routing")?,
         id: get(&row, "id")?,
         provider_kind: get(&row, "provider_kind")?,
         name: get(&row, "name")?,

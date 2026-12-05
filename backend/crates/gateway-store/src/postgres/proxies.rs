@@ -12,7 +12,7 @@ use gateway_admin::{
     },
     ports::{
         proxy::{ProxyImportGuard, ProxyImportReservation, ProxyStore},
-        store::{AdminStoreError, AdminStoreResult},
+        store::{AdminStoreError, AdminStoreResult, EGRESS_HOST, EGRESS_PORTS},
     },
 };
 use gateway_core::{
@@ -321,12 +321,53 @@ async fn lock_url(
     Ok(())
 }
 
+/// TCP 端点归属不受代理协议、认证或回环别名影响
+pub(super) fn normalized_proxy_endpoint(value: &str) -> Option<(String, u16)> {
+    let url = url::Url::parse(value).ok()?;
+    // SOCKS 等非特殊 scheme 的 DNS 和 IPv4 主机按普通 URL 主机规则再解析
+    let host = match url.host()? {
+        url::Host::Domain(value) => url::Host::parse(value.trim_end_matches('.')).ok()?,
+        url::Host::Ipv4(value) => url::Host::Ipv4(value),
+        url::Host::Ipv6(value) => url::Host::Ipv6(value),
+    };
+    let host = match host {
+        url::Host::Ipv4(value) if value.is_loopback() => EGRESS_HOST.to_owned(),
+        url::Host::Ipv6(value)
+            if value.is_loopback() || value.to_ipv4_mapped().is_some_and(|ip| ip.is_loopback()) =>
+        {
+            EGRESS_HOST.to_owned()
+        }
+        url::Host::Domain(value) if value.eq_ignore_ascii_case("localhost") => {
+            EGRESS_HOST.to_owned()
+        }
+        value => value.to_string(),
+    };
+    Some((host, url.port_or_known_default()?))
+}
+
+fn reject_reserved_endpoint(proxy: &OutboundProxy) -> StoreResult<()> {
+    // 成员表约束保证其历史归属也全部落在永久保留的回环端口段内
+    if let Some((host, port)) = normalized_proxy_endpoint(proxy.expose_url())
+        && host == EGRESS_HOST
+        && EGRESS_PORTS.contains(&port)
+    {
+        return Err(StoreError::Conflict {
+            source: None,
+            entity: ENTITY,
+            id: format!("{host}:{port}"),
+            kind: ConflictKind::EgressEndpointReserved,
+        });
+    }
+    Ok(())
+}
+
 /// 按 URL 复用代理条目，与账号导入或代理创建共用事务
 pub(crate) async fn ensure_proxy_for_url(
     transaction: &mut Transaction<'_, Postgres>,
     proxy: &OutboundProxy,
     name: Option<&str>,
 ) -> StoreResult<(String, bool)> {
+    reject_reserved_endpoint(proxy)?;
     lock_url(transaction, proxy).await?;
     if let Some(id) = sqlx::query_scalar::<_, String>("select id from outbound_proxies where proxy_url = $1 order by created_at, id limit 1 for share")
         .bind(proxy.expose_url()).fetch_optional(&mut **transaction).await.map_err(unavailable)? {
@@ -367,18 +408,17 @@ pub(crate) async fn resolve_proxy_selection(
                 entity: ENTITY,
                 id: id.clone(),
             })?;
+            let proxy =
+                OutboundProxy::parse(&value).map_err(|source| invalid().with_source(source))?;
+            reject_reserved_endpoint(&proxy)?;
             if !enabled {
                 return Err(conflict(id));
             }
             Ok((
                 Some(id.clone()),
-                Some(
-                    OutboundProxy::parse(&value)
-                        .map_err(|source| invalid().with_source(source))?
-                        .with_max_websocket_connections(
-                            u32::try_from(limit).map_err(|source| invalid().with_source(source))?,
-                        ),
-                ),
+                Some(proxy.with_max_websocket_connections(
+                    u32::try_from(limit).map_err(|source| invalid().with_source(source))?,
+                )),
             ))
         }
     }
@@ -637,6 +677,7 @@ impl ProxyStore for PgProxyRepository {
             return Err(store_error(conflict(id)));
         }
         let record = match self.get(id).await.and_then(|record| {
+            reject_reserved_endpoint(&record.proxy).map_err(store_error)?;
             if record.enabled {
                 Ok(record)
             } else {
@@ -801,6 +842,7 @@ impl ProxyStore for PgProxyRepository {
             .await
             .map_err(store_error)?;
         if let Some(proxy) = &command.proxy {
+            reject_reserved_endpoint(proxy).map_err(store_error)?;
             lock_url(&mut transaction, proxy)
                 .await
                 .map_err(store_error)?;

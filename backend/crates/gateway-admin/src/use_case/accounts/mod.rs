@@ -43,7 +43,10 @@ use crate::{
     },
     ports::{
         provider::ProviderAdminRegistry,
-        store::{AccountRuntimeStore, AccountStore},
+        store::{
+            AccountRuntimeStore, AccountStore, EgressAccountsPage, EgressAccountsQuery,
+            EgressCommitInput, EgressReceipt, EgressSettings, UpdateEgressSettings,
+        },
     },
 };
 
@@ -57,6 +60,27 @@ const CONNECTION_TEST_INPUT: &str = "Reply with exactly OK.";
 /// 统一账号页消费的服务
 #[async_trait]
 pub trait AccountsService: Send + Sync {
+    async fn egress_accounts(
+        &self,
+        query: EgressAccountsQuery,
+    ) -> Result<EgressAccountsPage, AdminError>;
+
+    async fn commit_egress(
+        &self,
+        input: EgressCommitInput,
+        context: &MutationContext,
+    ) -> Result<EgressReceipt, AdminError>;
+
+    async fn egress_receipt(&self, key: &str) -> Result<EgressReceipt, AdminError>;
+
+    async fn egress_settings(&self) -> Result<EgressSettings, AdminError>;
+
+    async fn update_egress_settings(
+        &self,
+        command: UpdateEgressSettings,
+        context: &MutationContext,
+    ) -> Result<EgressSettings, AdminError>;
+
     async fn move_native_refresh_group_member(
         &self,
         _context: &MutationContext,
@@ -556,6 +580,49 @@ impl DefaultAccountsService {
 
 #[async_trait]
 impl AccountsService for DefaultAccountsService {
+    async fn egress_accounts(
+        &self,
+        query: EgressAccountsQuery,
+    ) -> Result<EgressAccountsPage, AdminError> {
+        super::egress::list(self.accounts.as_ref(), query).await
+    }
+
+    async fn commit_egress(
+        &self,
+        input: EgressCommitInput,
+        context: &MutationContext,
+    ) -> Result<EgressReceipt, AdminError> {
+        super::egress::commit(
+            self.accounts.as_ref(),
+            self.snapshot.as_ref(),
+            input,
+            context,
+        )
+        .await
+    }
+
+    async fn egress_receipt(&self, key: &str) -> Result<EgressReceipt, AdminError> {
+        super::egress::receipt(self.accounts.as_ref(), key).await
+    }
+
+    async fn egress_settings(&self) -> Result<EgressSettings, AdminError> {
+        super::egress::settings(self.accounts.as_ref()).await
+    }
+
+    async fn update_egress_settings(
+        &self,
+        command: UpdateEgressSettings,
+        context: &MutationContext,
+    ) -> Result<EgressSettings, AdminError> {
+        super::egress::update_settings(
+            self.accounts.as_ref(),
+            self.snapshot.as_ref(),
+            command,
+            context,
+        )
+        .await
+    }
+
     async fn move_native_refresh_group_member(
         &self,
         context: &MutationContext,

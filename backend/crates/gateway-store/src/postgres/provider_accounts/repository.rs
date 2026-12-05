@@ -117,18 +117,19 @@ impl PgProviderAccountRepository {
         account_ids: Option<&[&str]>,
         omissions: Option<&gateway_core::account::AccountCatalogOmissions>,
     ) -> StoreResult<Vec<ProviderAccountSummary>> {
-        let mut query = sqlx::QueryBuilder::<Postgres>::new(
+        let mut query = sqlx::QueryBuilder::<Postgres>::new(concat!(
             "select coalesce(proxy_enabled, true) as outbound_proxy_enabled, coalesce(max_websocket_connections, 0) as outbound_proxy_max_websocket_connections, auto_location, detected_location_json, location_country, location_region, location_city, location_timezone, outbound_proxy_id, outbound_proxy_url, id, provider_kind, name, notes, supplier, manual_starts_at, manual_expires_at, email, upstream_user_id,
                     upstream_account_id, plan_type, authentication_kind, credential_revision, has_refresh_token,
                     access_token_expires_at, next_refresh_at, enabled, quota_settings, quota_paused, auto_use_quota_credits, concurrency_limit, weight, model_access_json, credential_state,
                     credential_observed_at, quota_access_state, quota_evidence,
                     quota_access_observed_at, quota_reset_at, quota_limit_window_minutes,
-                    quota_observed_at, last_error_reason, last_error_message, created_at, updated_at
+                    quota_observed_at, last_error_reason, last_error_message, created_at, updated_at,",
+            egress_columns!("provider_accounts.id"), "
              from provider_accounts
              left join (select id as location_proxy_id, enabled as proxy_enabled, max_websocket_connections, auto_location, detected_location_json, location_country, location_region, location_city, location_timezone from outbound_proxies) proxy_location
                on outbound_proxy_id = location_proxy_id
              where true",
-        );
+        ));
         if let Some(provider_kind) = provider_kind {
             query.push(" and provider_kind = ").push_bind(provider_kind);
         }
@@ -215,13 +216,14 @@ impl ProviderAccountRepository for PgProviderAccountRepository {
         if limit <= 0 {
             return Err(invalid("plugin account page limit must be positive"));
         }
-        let rows = sqlx::query(
+        let rows = sqlx::query(concat!(
             "select coalesce(proxy_enabled, true) as outbound_proxy_enabled, coalesce(max_websocket_connections, 0) as outbound_proxy_max_websocket_connections, auto_location, detected_location_json, location_country, location_region, location_city, location_timezone, outbound_proxy_id, outbound_proxy_url, id, provider_kind, name, notes, supplier, manual_starts_at, manual_expires_at, email, upstream_user_id,
                     upstream_account_id, plan_type, authentication_kind, credential_revision, has_refresh_token,
                     access_token_expires_at, next_refresh_at, enabled, quota_settings, quota_paused, auto_use_quota_credits, concurrency_limit, weight, model_access_json, credential_state,
                     credential_observed_at, quota_access_state, quota_evidence,
                     quota_access_observed_at, quota_reset_at, quota_limit_window_minutes,
-                    quota_observed_at, last_error_reason, last_error_message, created_at, updated_at
+                    quota_observed_at, last_error_reason, last_error_message, created_at, updated_at,",
+            egress_columns!("provider_accounts.id"), "
                from provider_accounts
                left join (select id as location_proxy_id, enabled as proxy_enabled, max_websocket_connections, auto_location, detected_location_json, location_country, location_region, location_city, location_timezone from outbound_proxies) proxy_location
                  on outbound_proxy_id = location_proxy_id
@@ -229,7 +231,7 @@ impl ProviderAccountRepository for PgProviderAccountRepository {
                 and ($2::text is null or id > $2)
               order by id
               limit $3",
-        )
+        ))
         .bind(provider_kind)
         .bind(cursor)
         .bind(limit)
@@ -1305,13 +1307,14 @@ impl PgProviderAccountRepository {
             .iter()
             .map(AccountGroupId::as_str)
             .collect::<Vec<_>>();
-        let rows = sqlx::query(
+        let rows = sqlx::query(concat!(
             "select coalesce(proxy_enabled, true) as outbound_proxy_enabled, coalesce(max_websocket_connections, 0) as outbound_proxy_max_websocket_connections, auto_location, detected_location_json, location_country, location_region, location_city, location_timezone, outbound_proxy_id, outbound_proxy_url, id, provider_kind, name, notes, supplier, manual_starts_at, manual_expires_at, email, upstream_user_id,
                     upstream_account_id, plan_type, authentication_kind, credential_revision, has_refresh_token,
                     access_token_expires_at, next_refresh_at, enabled, quota_settings, quota_paused, auto_use_quota_credits, concurrency_limit, weight, model_access_json, credential_state,
                     credential_observed_at, quota_access_state, quota_evidence,
                     quota_access_observed_at, quota_reset_at, quota_limit_window_minutes,
-                    quota_observed_at, last_error_reason, last_error_message, created_at, updated_at
+                    quota_observed_at, last_error_reason, last_error_message, created_at, updated_at,",
+            egress_columns!("provider_accounts.id"), "
                from provider_accounts
                left join (select id as location_proxy_id, enabled as proxy_enabled, max_websocket_connections, auto_location, detected_location_json, location_country, location_region, location_city, location_timezone from outbound_proxies) proxy_location
                  on outbound_proxy_id = location_proxy_id
@@ -1321,7 +1324,7 @@ impl PgProviderAccountRepository {
                 where membership.provider_account_id = provider_accounts.id
                   and account_group.enabled and account_group.id = any($2::text[])
               ) order by id",
-        )
+        ))
         .bind(account_ids)
         .bind(group_ids)
         .fetch_all(&self.pool)

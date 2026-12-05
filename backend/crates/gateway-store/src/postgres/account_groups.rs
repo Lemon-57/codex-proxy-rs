@@ -236,7 +236,7 @@ impl AccountGroupStore for PgAccountGroupRepository {
             .iter()
             .map(|group_id| group_id.as_str().to_owned())
             .collect::<Vec<_>>();
-        let rows = sqlx::query(
+        let rows = sqlx::query(concat!(
             "select coalesce(proxy.enabled, true) as outbound_proxy_enabled, coalesce(proxy.max_websocket_connections, 0) as outbound_proxy_max_websocket_connections, proxy.auto_location, proxy.detected_location_json, proxy.location_country, proxy.location_region, proxy.location_city, proxy.location_timezone, membership.account_group_id,
                     account.id, account.provider_kind, account.name, account.notes, account.supplier, account.manual_starts_at, account.manual_expires_at, account.email,
                     account.upstream_user_id, account.upstream_account_id, account.plan_type,
@@ -247,7 +247,8 @@ impl AccountGroupStore for PgAccountGroupRepository {
                     account.quota_evidence, account.quota_access_observed_at,
                     account.quota_reset_at, account.quota_limit_window_minutes, account.last_error_reason,
                     account.last_error_message, account.credential_observed_at,
-                    account.created_at, account.updated_at,
+                    account.created_at, account.updated_at,",
+            super::provider_accounts::egress_columns!("account.id"), ",
                     settings.max_concurrent_per_account,
                     settings.default_concurrency_rules_json
                from account_group_accounts membership
@@ -257,7 +258,7 @@ impl AccountGroupStore for PgAccountGroupRepository {
               where settings.id = 1
                 and membership.account_group_id = any($1::text[])
               order by membership.account_group_id, membership.provider_account_id",
-        )
+        ))
         .bind(group_ids)
         .fetch_all(&self.pool)
         .await

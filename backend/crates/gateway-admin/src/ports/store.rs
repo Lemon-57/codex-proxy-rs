@@ -6,6 +6,8 @@ use std::{collections::BTreeMap, net::IpAddr, sync::Arc, time::Duration};
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
+use gateway_core::account::{OutboundProxy, ProviderAccountId};
+use serde::{Deserialize, Serialize};
 
 use super::backup::BackupStorePorts;
 use crate::model::{
@@ -64,6 +66,7 @@ pub struct AdminStoreError {
     resource: &'static str,
     message: String,
     source: Option<gateway_core::error::ErrorSource>,
+    egress_rejection: Option<EgressRejection>,
 }
 
 impl AdminStoreError {
@@ -78,7 +81,31 @@ impl AdminStoreError {
             resource,
             message: message.into(),
             source: None,
+            egress_rejection: None,
         }
+    }
+
+    #[must_use]
+    pub fn egress(rejection: EgressRejection) -> Self {
+        let kind = match rejection {
+            EgressRejection::InvalidRequest | EgressRejection::UrlNotCanonical => {
+                AdminStoreErrorKind::Invalid
+            }
+            EgressRejection::AccountNotFound | EgressRejection::CommitNotFound => {
+                AdminStoreErrorKind::NotFound
+            }
+            EgressRejection::LockTimeout => AdminStoreErrorKind::Unavailable,
+            _ => AdminStoreErrorKind::Conflict,
+        };
+        Self {
+            egress_rejection: Some(rejection),
+            ..Self::new(kind, "account egress", rejection.code())
+        }
+    }
+
+    #[must_use]
+    pub const fn egress_rejection(&self) -> Option<EgressRejection> {
+        self.egress_rejection
     }
 
     /// 来源留在内部诊断链，公开消息不展开基础设施错误
@@ -111,6 +138,196 @@ impl AdminStoreError {
 
 pub type AdminStoreResult<T> = Result<T, AdminStoreError>;
 
+/// 管理客户端依赖的出口操作结果分类
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EgressRejection {
+    AccountNotFound,
+    CommitNotFound,
+    IdempotencyConflict,
+    WritesDisabled,
+    UnsupportedAccount,
+    AccountPredatesActivation,
+    PrimaryChanged,
+    PrimaryUnavailable,
+    GroupChanged,
+    PlanChanged,
+    EndpointConflict,
+    EndpointReserved,
+    GroupFull,
+    SettingsRevisionConflict,
+    InvalidRequest,
+    UrlNotCanonical,
+    LockTimeout,
+}
+
+impl EgressRejection {
+    #[must_use]
+    pub const fn code(self) -> &'static str {
+        match self {
+            Self::AccountNotFound => "account_not_found",
+            Self::CommitNotFound => "egress_commit_not_found",
+            Self::IdempotencyConflict => "egress_idempotency_conflict",
+            Self::WritesDisabled => "egress_writes_disabled",
+            Self::UnsupportedAccount => "egress_unsupported_account",
+            Self::AccountPredatesActivation => "egress_account_predates_activation",
+            Self::PrimaryChanged => "egress_primary_changed",
+            Self::PrimaryUnavailable => "egress_primary_unavailable",
+            Self::GroupChanged => "egress_group_changed",
+            Self::PlanChanged => "egress_plan_changed",
+            Self::EndpointConflict => "egress_endpoint_conflict",
+            Self::EndpointReserved => "egress_endpoint_reserved",
+            Self::GroupFull => "egress_group_full",
+            Self::SettingsRevisionConflict => "egress_settings_revision_conflict",
+            Self::InvalidRequest => "egress_invalid_request",
+            Self::UrlNotCanonical => "egress_url_not_canonical",
+            Self::LockTimeout => "egress_lock_timeout",
+        }
+    }
+}
+
+pub const EGRESS_MAX_POSITION: u16 = 31;
+pub const EGRESS_HOST: &str = "127.0.0.1";
+pub const EGRESS_PORTS: std::ops::RangeInclusive<u16> = 30000..=32767;
+
+/// 成员 URL 必须保留认证字节并使用规范的 HTTP 回环端点
+#[must_use]
+pub fn parse_egress_member_url(value: &str) -> Option<OutboundProxy> {
+    if !(16..=512).contains(&value.len()) || !value.starts_with("http://") {
+        return None;
+    }
+    let proxy = OutboundProxy::parse(value).ok()?;
+    let endpoint = proxy.dial_endpoint();
+    let url = url::Url::parse(value).ok()?;
+    (proxy.expose_url() == value
+        && endpoint.host() == EGRESS_HOST
+        && EGRESS_PORTS.contains(&endpoint.port())
+        && !url.username().is_empty()
+        && url.password().is_some_and(|password| !password.is_empty()))
+    .then_some(proxy)
+}
+
+#[derive(Clone, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct EgressMemberExpectation {
+    pub position: u16,
+    pub endpoint: String,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct EgressExpectedAccount {
+    pub outbound_proxy_id: String,
+    pub primary_url_sha256: String,
+    pub plan_type: String,
+    pub members: Vec<EgressMemberExpectation>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct EgressMemberInput {
+    pub position: u16,
+    pub proxy_url: String,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct EgressCommitInput {
+    pub account_id: String,
+    pub idempotency_key: String,
+    pub expected: EgressExpectedAccount,
+    pub add: Vec<EgressMemberInput>,
+}
+
+pub struct EgressAddition {
+    pub position: u16,
+    pub proxy: OutboundProxy,
+}
+
+pub struct EgressCommit {
+    pub account_id: ProviderAccountId,
+    pub idempotency_key: String,
+    pub request_sha256: String,
+    pub expected: EgressExpectedAccount,
+    pub add: Vec<EgressAddition>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct EgressMemberReceipt {
+    pub position: u16,
+    pub endpoint: String,
+    pub url_sha256: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct EgressReceipt {
+    pub account_id: String,
+    pub idempotency_key: String,
+    pub replayed: bool,
+    pub config_revision: Revision,
+    pub members: Vec<EgressMemberReceipt>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct EgressAccountsQuery {
+    pub account_id: Option<String>,
+    pub created_since: Option<DateTime<Utc>>,
+    pub after_id: Option<String>,
+    pub limit: Option<u16>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EgressAccountMember {
+    #[serde(flatten)]
+    pub member: EgressMemberReceipt,
+    pub created_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EgressAccount {
+    pub account_id: String,
+    pub plan_type: Option<String>,
+    pub created_at: DateTime<Utc>,
+    pub enabled: bool,
+    pub credential_revision: Revision,
+    pub outbound_proxy_id: Option<String>,
+    pub outbound_proxy_endpoint: Option<String>,
+    pub primary_usable: bool,
+    pub primary_url_sha256: Option<String>,
+    pub members: Vec<EgressAccountMember>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EgressAccountsPage {
+    pub items: Vec<EgressAccount>,
+    pub next_after_id: Option<String>,
+    pub activated_at: Option<DateTime<Utc>>,
+    pub group_writes_enabled: bool,
+    pub routing_enabled: bool,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct EgressSettings {
+    pub group_writes_enabled: bool,
+    pub routing_enabled: bool,
+    pub activated_at: Option<DateTime<Utc>>,
+    pub revision: Revision,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct UpdateEgressSettings {
+    pub expected_revision: u64,
+    pub group_writes_enabled: Option<bool>,
+    pub routing_enabled: Option<bool>,
+}
+
 /// 在持有密钥行锁时用 Provider 准备好的纯合并操作更新原有画像
 pub type BatchClientKeyProfileMerger = Box<
     dyn Fn(&mut crate::model::client_keys::ProviderRequestProfileOverrides) -> AdminStoreResult<()>
@@ -123,6 +340,37 @@ pub type BatchClientKeyProfileMerger = Box<
 pub trait AccountStore:
     super::reset_credit_automation::ResetCreditAutomationStore + Send + Sync
 {
+    async fn egress_accounts(
+        &self,
+        _query: EgressAccountsQuery,
+    ) -> AdminStoreResult<EgressAccountsPage> {
+        Err(egress_store_unavailable())
+    }
+
+    async fn commit_egress(
+        &self,
+        _command: EgressCommit,
+        _context: &MutationContext,
+    ) -> AdminStoreResult<EgressReceipt> {
+        Err(egress_store_unavailable())
+    }
+
+    async fn egress_receipt(&self, _key: &str) -> AdminStoreResult<Option<EgressReceipt>> {
+        Err(egress_store_unavailable())
+    }
+
+    async fn egress_settings(&self) -> AdminStoreResult<EgressSettings> {
+        Err(egress_store_unavailable())
+    }
+
+    async fn update_egress_settings(
+        &self,
+        _command: UpdateEgressSettings,
+        _context: &MutationContext,
+    ) -> AdminStoreResult<(EgressSettings, Revision)> {
+        Err(egress_store_unavailable())
+    }
+
     async fn antigravity_health_recheck_candidates(
         &self,
     ) -> AdminStoreResult<Vec<AntigravityHealthRecheckCandidate>> {
@@ -335,6 +583,14 @@ pub trait AccountStore:
         account_ids: &[gateway_core::account::ProviderAccountId],
         context: &MutationContext,
     ) -> AdminStoreResult<()>;
+}
+
+fn egress_store_unavailable() -> AdminStoreError {
+    AdminStoreError::new(
+        AdminStoreErrorKind::Unavailable,
+        "account egress",
+        "store operation unavailable",
+    )
 }
 
 /// 可丢失账号运行态的管理读端口；跨存储编排由 Admin application service 拥有

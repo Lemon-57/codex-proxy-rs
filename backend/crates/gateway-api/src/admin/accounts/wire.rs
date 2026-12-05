@@ -361,6 +361,8 @@ pub struct AccountView {
     pub capabilities: AccountCapabilitiesView,
     pub outbound_proxy_id: Option<String>,
     pub outbound_proxy_endpoint: Option<String>,
+    #[serde(flatten)]
+    pub(super) egress: Option<AccountEgressView>,
     pub id: String,
     pub name: String,
     pub notes: Option<String>,
@@ -397,6 +399,13 @@ pub struct AccountView {
     pub updated_at_display: String,
     pub quota: AccountQuotaView,
     pub usage: AccountUsageView,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct AccountEgressView {
+    pub(super) outbound_egress_endpoints: Vec<String>,
+    pub(super) egress_primary_blocked: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]

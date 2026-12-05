@@ -4455,7 +4455,7 @@ async fn antigravity_health_v11_rank_transitions_and_ready_refresh() {
             .fetch_all(&database.pool)
             .await
             .unwrap();
-    assert_eq!(migrations, (1..=67).collect::<Vec<_>>());
+    assert_eq!(migrations, (1..=68).collect::<Vec<_>>());
     let repository = PgProviderAccountRepository::new(database.pool.clone());
     let revision = CredentialRevision::new(1).unwrap();
     let insert = async |suffix| {

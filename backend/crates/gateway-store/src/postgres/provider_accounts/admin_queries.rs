@@ -127,6 +127,7 @@ pub(crate) async fn load_admin_account_page(
                 a.credential_state, a.quota_access_state, a.quota_evidence,
                 a.quota_observed_at, a.quota_access_observed_at, a.quota_reset_at, a.quota_limit_window_minutes, a.last_error_reason,
                 a.last_error_message, a.credential_observed_at, a.created_at, a.updated_at,
+                {egress_columns},
                 filtered_total.filtered_total,
                 global_summary.summary_total, global_summary.summary_normal,
                 global_summary.summary_quota_paused, global_summary.summary_quota_exhausted, global_summary.summary_rate_limited,
@@ -149,7 +150,8 @@ pub(crate) async fn load_admin_account_page(
            ) page on true
            left join provider_accounts a on a.id = page.id
            left join outbound_proxies p on p.id = a.outbound_proxy_id
-          order by page.page_position"
+          order by page.page_position",
+        egress_columns = egress_columns!("a.id"),
     );
     // 排序事实与本页总数共享同一快照，避免一次查询混入不同源版本
     let rows = budget
