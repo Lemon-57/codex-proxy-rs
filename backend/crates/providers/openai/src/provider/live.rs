@@ -3,15 +3,14 @@
 //! 通话引导（`POST /v1/live`）复用 Provider HTTP 端点通道：Core 路由按客户端
 //! Key 的账号范围选路，Provider 把固定端点 `codex/realtime/calls` 映射到
 //! Codex backend，并把成功响应 `Location` 里的 call id 登记到进程内注册表。
-//! 后续 sideband / hangup 由 [`CodexLiveGateway`] 用钉住账号的凭据直连
-//! `api.openai.com`；音频不经过网关。
+//! 后续 sideband / hangup 由 [`CodexLiveGateway`] 复核账号与创建通话时的主出口
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
-use gateway_core::account::scope::FrozenAccountScope;
+use gateway_core::account::{OutboundProxy, ProviderAccountId, scope::FrozenAccountScope};
 use gateway_core::engine::provider::{ProviderSelectionObservation, ProviderStream};
 use gateway_core::error::{ProviderError, ProviderErrorKind};
 use gateway_core::event::{
@@ -36,6 +35,7 @@ use crate::credential::{
     SelectCodexProviderEndpointCredential,
 };
 use crate::profile::CodexWireProfile;
+use crate::transport::client::account_egress_key;
 use crate::transport::headers::websocket_header_pairs;
 use crate::transport::websocket::{connect_live_sideband, into_live_relay};
 use crate::transport::{CODEX_REALTIME_CALLS_PATH, CodexRequestContext};
@@ -77,9 +77,16 @@ impl LiveClaimError {
     }
 }
 
-struct LiveRegistryEntry {
-    account_id: gateway_core::account::ProviderAccountId,
+#[derive(Clone)]
+struct LiveCallOwner {
+    account_id: ProviderAccountId,
     profile: CodexWireProfile,
+    egress_key: String,
+    egress_declared: bool,
+}
+
+struct LiveRegistryEntry {
+    owner: LiveCallOwner,
     upstream_model: UpstreamModelId,
     client_api_key_id: ClientApiKeyId,
     expires_at: Instant,
@@ -101,10 +108,10 @@ impl CodexLiveRegistry {
     }
 
     /// 登记成功创建的通话；call id 非法时忽略。
-    pub(crate) fn register(
+    fn register(
         &self,
         call_id: &str,
-        account_id: gateway_core::account::ProviderAccountId,
+        account: &ProviderAccount,
         client_api_key_id: ClientApiKeyId,
         upstream_model: UpstreamModelId,
         profile: CodexWireProfile,
@@ -117,8 +124,12 @@ impl CodexLiveRegistry {
         entries.insert(
             call_id.to_owned(),
             LiveRegistryEntry {
-                account_id,
-                profile,
+                owner: LiveCallOwner {
+                    account_id: account.id().clone(),
+                    profile,
+                    egress_key: account_egress_key(account, dial_proxy(account)),
+                    egress_declared: account.egress().declared,
+                },
                 upstream_model,
                 client_api_key_id,
                 expires_at: Instant::now() + LIVE_SESSION_TTL,
@@ -137,7 +148,7 @@ impl CodexLiveRegistry {
         call_id: &str,
         client_api_key_id: &ClientApiKeyId,
         account_scope: &FrozenAccountScope,
-    ) -> Result<(gateway_core::account::ProviderAccountId, CodexWireProfile), LiveClaimError> {
+    ) -> Result<LiveCallOwner, LiveClaimError> {
         if !is_valid_call_id(call_id) {
             return Err(LiveClaimError::Invalid);
         }
@@ -150,14 +161,14 @@ impl CodexLiveRegistry {
             return Err(LiveClaimError::Busy);
         }
         if &entry.client_api_key_id != client_api_key_id
-            || !account_scope.allows_model(&entry.account_id, entry.upstream_model.as_str())
+            || !account_scope.allows_model(&entry.owner.account_id, entry.upstream_model.as_str())
         {
             return Err(LiveClaimError::OwnerMismatch);
         }
         entry.claimed = true;
         // 认领期间暂停过期；guard 释放时恢复计时。guard 覆盖全部退出路径，
         // 不存在认领后无法回收的窗口。
-        Ok((entry.account_id.clone(), entry.profile.clone()))
+        Ok(entry.owner.clone())
     }
 
     /// 归还认领；由 [`LiveCallClaim`] 的 Drop 触发，过期计时恢复。
@@ -180,7 +191,7 @@ impl CodexLiveRegistry {
         &self,
         call_id: &str,
         client_api_key_id: &ClientApiKeyId,
-    ) -> Result<(gateway_core::account::ProviderAccountId, CodexWireProfile), LiveClaimError> {
+    ) -> Result<LiveCallOwner, LiveClaimError> {
         if !is_valid_call_id(call_id) {
             return Err(LiveClaimError::Invalid);
         }
@@ -192,7 +203,7 @@ impl CodexLiveRegistry {
         if &entry.client_api_key_id != client_api_key_id {
             return Err(LiveClaimError::OwnerMismatch);
         }
-        Ok((entry.account_id.clone(), entry.profile.clone()))
+        Ok(entry.owner.clone())
     }
 }
 
@@ -370,7 +381,15 @@ impl CodexProvider {
                     &self.client_for_request(&context, lease.account())?,
                     lease.account(),
                 )
-                .map_err(|error| map_client_error(error, UpstreamSendState::NotSent, None).error)?
+                .map_err(|error| {
+                    map_client_error(
+                        error,
+                        UpstreamSendState::NotSent,
+                        EgressUse::Fixed(dial_proxy(lease.account())),
+                        None,
+                    )
+                    .error
+                })?
                 .with_middleware_headers(middleware_headers)
                 .with_outbound_middleware(outbound_middleware),
             registry: Arc::clone(&self.live_registry),
@@ -481,7 +500,9 @@ fn cold_live_call_stream(request: ColdLiveCall) -> EventStream {
                 error,
             );
         }
-        let response = match attempt.map_err(|error| map_handshake_attempt_error(error, &active_account)) {
+        let response = match attempt.map_err(|error| map_handshake_attempt_error(
+            error, &active_account, EgressUse::Fixed(dial_proxy(&active_account)), request.context.request_id(),
+        )) {
             Ok(response) => response,
             Err(mut failure) => {
                 if let Some(observation) = failure.observation.take() {
@@ -513,7 +534,7 @@ fn cold_live_call_stream(request: ColdLiveCall) -> EventStream {
         {
             request.registry.register(
                 &call_id,
-                active_account.id().clone(),
+                &active_account,
                 request.context.client_api_key_ref().clone(),
                 request.upstream_model.clone(),
                 profile,
@@ -561,7 +582,7 @@ impl CodexLiveGateway {
     /// 解析钉住账号的运行时凭据；非 OAuth 账号不支持 realtime 端点。
     async fn load_pinned_credential(
         &self,
-        account_id: &gateway_core::account::ProviderAccountId,
+        owner: &LiveCallOwner,
     ) -> Result<(ProviderAccount, SecretString, String), LiveGatewayError> {
         let credential_unavailable = |message: &'static str| {
             LiveGatewayError::new(LiveGatewayErrorKind::CredentialUnavailable, message)
@@ -569,7 +590,7 @@ impl CodexLiveGateway {
         let account = self
             .repository
             .store()
-            .get_account(account_id)
+            .get_account(&owner.account_id)
             .await
             .map_err(|_| credential_unavailable("The account for this voice call is unavailable."))?
             .ok_or_else(|| {
@@ -579,6 +600,16 @@ impl CodexLiveGateway {
             return Err(LiveGatewayError::new(
                 LiveGatewayErrorKind::Unsupported,
                 "Voice calls require an OpenAI OAuth account.",
+            ));
+        }
+        let proxy = dial_proxy(&account);
+        // 通话建立时已入组或随后入组，都沿用建立时的主出口身份
+        if (owner.egress_declared || account.egress().declared)
+            && (proxy.is_some_and(OutboundProxy::is_blocked)
+                || account_egress_key(&account, proxy) != owner.egress_key)
+        {
+            return Err(credential_unavailable(
+                "The account connection for this voice call is unavailable.",
             ));
         }
         let credential = self
@@ -675,7 +706,7 @@ impl LiveGateway for CodexLiveGateway {
         request: LiveSidebandRequest<'a>,
     ) -> BoxFuture<'a, Result<LiveRelay, LiveGatewayError>> {
         Box::pin(async move {
-            let (account_id, profile) = self
+            let owner = self
                 .registry
                 .claim(
                     request.call_id,
@@ -688,10 +719,10 @@ impl LiveGateway for CodexLiveGateway {
             // 认领与 guard 构造之间没有 await 点，取消不会留下孤儿认领。
             let claim = LiveCallClaim::new(Arc::clone(&self.registry), request.call_id.to_owned());
             let (account, authorization, installation_id) =
-                self.load_pinned_credential(&account_id).await?;
-            let installation_id = profile.effective_installation_id(
+                self.load_pinned_credential(&owner).await?;
+            let installation_id = owner.profile.effective_installation_id(
                 request.client_api_key_id,
-                &account_id,
+                &owner.account_id,
                 &installation_id,
             );
             if !account.enabled() {
@@ -701,7 +732,7 @@ impl LiveGateway for CodexLiveGateway {
                 ));
             }
             let endpoint = Self::sideband_endpoint(request.style, request.call_id);
-            let client = self.client.clone().with_request_profile(profile);
+            let client = self.client.clone().with_request_profile(owner.profile);
             let context = CodexRequestContext::auxiliary(
                 authorization.expose_secret(),
                 account.upstream_account_id(),
@@ -718,8 +749,7 @@ impl LiveGateway for CodexLiveGateway {
                     request.subprotocols.join(", "),
                 ));
             }
-            match connect_live_sideband(endpoint, headers, account.outbound_proxy().cloned()).await
-            {
+            match connect_live_sideband(endpoint, headers, dial_proxy(&account).cloned()).await {
                 Ok(sideband) => {
                     let mut relay = into_live_relay(sideband.stream, sideband.subprotocol);
                     // guard 随中继存活：传输中断只释放占用，绑定保留到会话 TTL，
@@ -744,17 +774,17 @@ impl LiveGateway for CodexLiveGateway {
         request: LiveHangupRequest<'a>,
     ) -> BoxFuture<'a, Result<LiveCallOutcome, LiveGatewayError>> {
         Box::pin(async move {
-            let (account_id, profile) = self
+            let owner = self
                 .registry
                 .peek_owner(request.call_id, request.client_api_key_id)
                 .map_err(|claim_error| {
                     LiveGatewayError::new(claim_error.kind(), claim_error.message())
                 })?;
             let (account, authorization, installation_id) =
-                self.load_pinned_credential(&account_id).await?;
-            let installation_id = profile.effective_installation_id(
+                self.load_pinned_credential(&owner).await?;
+            let installation_id = owner.profile.effective_installation_id(
                 request.client_api_key_id,
-                &account_id,
+                &owner.account_id,
                 &installation_id,
             );
             // hangup 与引导同源：必须走钉住账号的出口代理与连接池，
@@ -762,7 +792,7 @@ impl LiveGateway for CodexLiveGateway {
             let client = self
                 .client
                 .clone()
-                .with_request_profile(profile)
+                .with_request_profile(owner.profile)
                 .for_account(&account)
                 .map_err(|_| {
                     LiveGatewayError::new(

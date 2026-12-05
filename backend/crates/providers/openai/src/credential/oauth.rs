@@ -541,7 +541,7 @@ impl CodexOAuthAdminService {
                 current
                     .as_ref()
                     .map_or(pending.mutation.outbound_proxy(), |current| {
-                        current.account.outbound_proxy()
+                        super::egress::dial_proxy(&current.account)
                     }),
             )
             .await?;

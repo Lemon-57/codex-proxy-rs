@@ -18,7 +18,7 @@ use gateway_core::engine::provider::{
 };
 use gateway_core::engine::upstream_adapter::UpstreamAdapterSelection;
 use gateway_core::engine::{
-    AttemptContext, AttemptTransport, ClientReplayTrigger, ContinuationAttempt,
+    AttemptContext, AttemptTransport, ClientReplayTrigger, ContinuationAttempt, ModelRequestId,
 };
 use gateway_core::error::{
     ClientVisibleUpstreamError, ClientVisibleUpstreamResponse, ContinuationFailure,
@@ -30,7 +30,6 @@ use gateway_core::event::{
     ProviderResponseMetadata, ProviderResponseObservation, ProviderResponseTimings, ResponseMeta,
     UpstreamHttpVersion, WebSocketPoolKind,
 };
-use gateway_core::lifecycle::CancellationToken;
 use gateway_core::operation::{
     CapabilityRequirements, GenerateRequest, ImageRequest, ImageRequestKind, Operation,
     OperationKind, ProviderSessionState, StandaloneSearchRequest,
@@ -56,6 +55,10 @@ use url::Url;
 use uuid::Uuid;
 
 use crate::billing::normalize_service_tier;
+use crate::credential::egress::{
+    EgressAssignment, EgressContinuationLocator, EgressHints, EgressPlanner, EgressStickyKey,
+    EgressUse, dial_proxy,
+};
 use crate::credential::{
     CodexAccountFailure, CodexCredentialCatalogError, CodexCredentialCatalogService,
     CodexCredentialLease, CodexCredentialQuotaService, CodexCredentialRefreshOutcome,
@@ -231,6 +234,66 @@ struct SelectedGenerate {
     account_selection_wait_ms: u64,
     frozen_requirements: CapabilityRequirements,
     direct_model: bool,
+    session_affinity_hash: Option<String>,
+}
+
+fn egress_sticky_key<'a>(
+    downstream_id: Option<&'a str>,
+    affinity_hash: Option<&'a str>,
+) -> Option<EgressStickyKey<'a>> {
+    downstream_id
+        .map(EgressStickyKey::DownstreamWebSocket)
+        .or_else(|| affinity_hash.map(EgressStickyKey::SessionAffinity))
+}
+
+fn select_attempt_egress<'a>(
+    lease: &'a CodexCredentialLease,
+    attempt: &AttemptContext,
+    sticky_key: Option<EgressStickyKey<'_>>,
+    exact_response_id: Option<&str>,
+    locator: Option<&dyn EgressContinuationLocator>,
+) -> Result<&'a EgressAssignment, Box<ProviderError>> {
+    let hints = EgressHints {
+        request_id: attempt.request_id(),
+        sticky_key,
+        response_id: exact_response_id,
+        exact_websocket_continuation: exact_response_id.is_some(),
+    };
+    let assignment = EgressPlanner::shared().select(
+        lease.account(),
+        lease.egress_capacity(),
+        &hints,
+        attempt,
+        locator,
+    )?;
+    if lease.set_egress(assignment).is_err() {
+        return Err(Box::new(
+            provider_error(
+                ProviderErrorKind::ProviderInfrastructureUnavailable,
+                UpstreamSendState::NotSent,
+            )
+            .with_diagnostic(
+                ProviderDiagnostic::new("Multiple exit selections for one attempt")
+                    .with_classification("prepare", "egress_assignment_conflict"),
+            ),
+        ));
+    }
+    Ok(lease
+        .egress()
+        .expect("the current attempt has installed its egress assignment"))
+}
+
+fn lease_egress_use(lease: &CodexCredentialLease) -> EgressUse<'_> {
+    match lease.egress() {
+        Some(assignment) => EgressUse::Lease(assignment),
+        None => EgressUse::Fixed(dial_proxy(lease.account())),
+    }
+}
+
+fn record_attempt_egress_success(lease: &CodexCredentialLease) {
+    if let Some(assignment) = lease.egress() {
+        EgressPlanner::shared().record_success(lease.account(), assignment);
+    }
 }
 
 impl CodexProvider {
@@ -904,6 +967,10 @@ impl Provider for CodexProvider {
         let provider = Arc::clone(&self);
         let terminal_context = context.clone();
         let terminal_model = upstream_model.clone();
+        let session_affinity_hash = selection_session_affinity
+            .as_ref()
+            .or(messages_affinity.as_ref())
+            .map(|affinity| affinity.persistence_hash().to_owned());
         context
             .execute_middleware(
                 operation,
@@ -935,6 +1002,7 @@ impl Provider for CodexProvider {
                                     account_selection_wait_ms,
                                     frozen_requirements,
                                     direct_model,
+                                    session_affinity_hash,
                                 },
                             )
                             .await
@@ -959,6 +1027,7 @@ impl CodexProvider {
             account_selection_wait_ms,
             frozen_requirements,
             direct_model,
+            ..
         } = selected;
         let Operation::Generate(generate) = operation else {
             return Err(provider_error(
@@ -1282,12 +1351,46 @@ impl CodexProvider {
             AttemptTransport::Retry(retry_index) => retry_index.get(),
             AttemptTransport::Default | AttemptTransport::Fallback => 0,
         };
+        let affinity_hash = processed
+            .session_affinity
+            .as_ref()
+            .map(CodexSessionAffinity::persistence_hash);
+        let exact = requirement == TransportRequirement::ExactWebSocketContinuation;
+        let locate_owner = exact && lease.account().egress().declared;
+        let client = if locate_owner {
+            // 最终握手头参与续接定位，先完成协议配置，池查询后再构建账号 client
+            lease.authentication().with_model_route(client)
+        } else {
+            let assignment = select_attempt_egress(
+                &lease,
+                &context,
+                egress_sticky_key(
+                    upstream_request
+                        .downstream_websocket_connection_id
+                        .as_deref(),
+                    affinity_hash,
+                ),
+                upstream_request.previous_response_id().filter(|_| exact),
+                client.egress_locator(),
+            )
+            .map_err(|error| *error)?;
+            lease
+                .authentication()
+                .model_client_for_egress(&client, lease.account(), assignment)
+                .map_err(|error| {
+                    map_client_error(
+                        error,
+                        UpstreamSendState::NotSent,
+                        EgressUse::Lease(assignment),
+                        None,
+                    )
+                    .error
+                })?
+        };
         let events = cold_response_stream(ColdResponse {
             installation_id,
-            client: lease
-                .authentication()
-                .model_client_for_account(&client, lease.account())
-                .map_err(|error| map_client_error(error, UpstreamSendState::NotSent, None).error)?
+            exact_egress_affinity_hash: affinity_hash.filter(|_| locate_owner).map(str::to_owned),
+            client: client
                 .with_routing_affinity(
                     guardian_parent
                         .filter(|_| guardian_role == Some(CodexGuardianRole::Reviewer))
@@ -1300,10 +1403,7 @@ impl CodexProvider {
                     context.privacy(),
                     context.cancellation().clone(),
                     lease.account(),
-                    processed
-                        .session_affinity
-                        .as_ref()
-                        .map(|affinity| affinity.persistence_hash()),
+                    affinity_hash,
                 ),
             response_origin: self.responses_url.clone(),
             request: upstream_request,

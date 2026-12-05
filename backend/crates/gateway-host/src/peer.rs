@@ -37,6 +37,9 @@ impl PeerTransport for HttpPeerTransport {
         account: &ProviderAccount,
         authentication: &PeerConnection,
     ) -> Result<Vec<u8>, PeerFetchFailure> {
+        if account.egress_blocked() {
+            return Err(UpstreamInfoFailure::Unavailable.into());
+        }
         let builder = gateway_egress::http_client(account.outbound_proxy())
             .map_err(|_| UpstreamInfoFailure::Unavailable)?
             .redirect(reqwest::redirect::Policy::none())

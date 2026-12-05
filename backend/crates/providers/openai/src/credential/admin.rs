@@ -981,7 +981,7 @@ impl CodexCredentialAdminService {
             }
             ExistingRefresh::Replacement(_) => self
                 .refresher
-                .refresh_with_proxy(refresh_token, current.account.outbound_proxy())
+                .refresh_with_proxy(refresh_token, super::egress::dial_proxy(&current.account))
                 .await
                 .map_err(map_supplied_refresh_failure)?,
         };

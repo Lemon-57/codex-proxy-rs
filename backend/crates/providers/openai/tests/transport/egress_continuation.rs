@@ -1,0 +1,518 @@
+//! 用回环握手验证出口定位、续接复核与主出口兼容
+
+use gateway_core::{
+    account::{
+        CredentialRevision, EgressGroup, EgressMember, OutboundProxy, ProviderAccount,
+        ProviderAccountId,
+    },
+    routing::ProviderKind,
+};
+use provider_openai::{
+    credential::egress::EgressAssignment,
+    transport::{
+        CodexWebSocketPoolKey,
+        client::{EgressContinuationLocator, EgressContinuationState, account_egress_key},
+        websocket::PreviousResponseUnavailableReason,
+    },
+};
+
+use super::*;
+
+const ACCOUNT: &str = "acct_egress_fixture";
+const CONVERSATION: &str = "egress-continuation";
+const RESPONSE: &str = "resp_egress_initial";
+const WAIT: Duration = Duration::from_secs(5);
+type Socket = tokio_tungstenite::WebSocketStream<TcpStream>;
+
+struct Fixture {
+    listener: TcpListener,
+    pool: Arc<CodexWebSocketPool>,
+    backend: CodexBackendClient,
+    key: CodexWebSocketPoolKey,
+}
+
+impl Fixture {
+    async fn new() -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_url = format!("http://{}", listener.local_addr().unwrap());
+        let pool = Arc::new(CodexWebSocketPool::new(Duration::from_mins(55)));
+        let backend = backend(&base_url).with_websocket_pool(Arc::clone(&pool));
+        let key = CodexWebSocketPoolKey::new(base_url, ACCOUNT, CONVERSATION);
+        Self {
+            listener,
+            pool,
+            backend,
+            key,
+        }
+    }
+
+    fn owner(&self, response_id: &str) -> Option<(String, EgressContinuationState)> {
+        self.pool
+            .egress_locator(&self.key)
+            .continuation_owner(ACCOUNT, response_id)
+    }
+
+    async fn first_turn(&self, downstream: &str) -> Socket {
+        let request = request(downstream);
+        let other_end = async {
+            let (tcp, _) = self.listener.accept().await.unwrap();
+            let mut socket = accept_codex_test_websocket(tcp).await;
+            receive_payload(&mut socket).await;
+            complete(&mut socket, RESPONSE).await;
+            socket
+        };
+        let (response, socket) = timeout(WAIT, async {
+            tokio::join!(self.backend.create_response(&request, context()), other_end)
+        })
+        .await
+        .unwrap();
+        assert!(response.unwrap().connection_local_continuation);
+        socket
+    }
+}
+
+fn backend(base_url: &str) -> CodexBackendClient {
+    CodexBackendClient::new(
+        reqwest::Client::builder().no_proxy().build().unwrap(),
+        base_url,
+        test_wire_profile(),
+    )
+}
+
+fn context() -> CodexRequestContext<'static> {
+    request_context("req-egress-fixture", Some(ACCOUNT))
+}
+
+fn request(downstream: &str) -> CodexResponsesRequest {
+    let mut body = codex_request_body("gpt-test", "be brief", Vec::new());
+    body.insert("store".to_owned(), Value::Bool(false));
+    let mut request = CodexResponsesRequest::from_body(body);
+    request.local_conversation_id = Some(CONVERSATION.to_owned());
+    request.downstream_websocket_connection_id = Some(downstream.to_owned());
+    request
+}
+
+fn continuation(downstream: &str) -> CodexResponsesRequest {
+    let mut request = request(downstream);
+    request.set_previous_response_id(Some(RESPONSE.to_owned()));
+    request.previous_response_scope = Some(PreviousResponseScope::ConnectionLocal);
+    request
+}
+
+async fn receive_payload(socket: &mut Socket) {
+    assert!(matches!(
+        socket.next().await.unwrap().unwrap(),
+        Message::Text(_)
+    ));
+}
+
+async fn complete(socket: &mut Socket, response_id: &str) {
+    socket
+        .send(Message::Text(
+            completed_websocket_response(response_id, 2, 1).into(),
+        ))
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn idle_owner_matches_the_logical_connection() {
+    let fixture = Fixture::new().await;
+    let _socket = fixture.first_turn("idle-lane").await;
+    assert_eq!(
+        fixture.owner(RESPONSE),
+        Some((String::new(), EgressContinuationState::Live))
+    );
+    assert!(
+        fixture
+            .pool
+            .downstream_has_continuation_state(ACCOUNT, "idle-lane")
+    );
+    let other = CodexWebSocketPoolKey::new(
+        format!("http://{}", fixture.listener.local_addr().unwrap()),
+        ACCOUNT,
+        "different-conversation",
+    );
+    assert_eq!(
+        fixture
+            .pool
+            .egress_locator(&other)
+            .continuation_owner(ACCOUNT, RESPONSE),
+        None
+    );
+    assert_eq!(
+        fixture
+            .pool
+            .egress_locator(&fixture.key)
+            .continuation_owner("different-account", RESPONSE),
+        None
+    );
+}
+
+#[tokio::test]
+async fn busy_owner_remains_bound_during_the_next_upload() {
+    let fixture = Fixture::new().await;
+    let mut socket = fixture.first_turn("busy-lane").await;
+    let request = continuation("busy-lane");
+    let other_end = async {
+        receive_payload(&mut socket).await;
+        assert_eq!(
+            fixture.owner(RESPONSE),
+            Some((String::new(), EgressContinuationState::Live))
+        );
+        assert!(
+            fixture
+                .pool
+                .downstream_has_continuation_state(ACCOUNT, "busy-lane")
+        );
+        let duplicate = fixture
+            .backend
+            .create_response(&request, context())
+            .await
+            .unwrap_err();
+        let CodexClientError::WebSocket(error) = duplicate else {
+            panic!("expected a busy continuation")
+        };
+        assert_eq!(
+            error.continuation_unavailable_reason(),
+            Some(PreviousResponseUnavailableReason::ConnectionBusy)
+        );
+        complete(&mut socket, "resp_egress_busy_completed").await;
+    };
+    let (response, ()) = timeout(WAIT, async {
+        tokio::join!(
+            fixture.backend.create_response(&request, context()),
+            other_end
+        )
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        response.unwrap().websocket_pool_decision.unwrap().kind(),
+        "reuse"
+    );
+}
+
+#[tokio::test]
+async fn connecting_slot_has_no_response_owner() {
+    let fixture = Fixture::new().await;
+    let request = request("connecting-lane");
+    let other_end = async {
+        let (tcp, _) = fixture.listener.accept().await.unwrap();
+        assert_eq!(fixture.owner(RESPONSE), None);
+        assert!(
+            !fixture
+                .pool
+                .downstream_has_continuation_state(ACCOUNT, "connecting-lane")
+        );
+        let mut socket = accept_codex_test_websocket(tcp).await;
+        receive_payload(&mut socket).await;
+        complete(&mut socket, RESPONSE).await;
+        socket
+    };
+    let (response, _socket) = timeout(WAIT, async {
+        tokio::join!(
+            fixture.backend.create_response(&request, context()),
+            other_end
+        )
+    })
+    .await
+    .unwrap();
+    assert!(response.unwrap().connection_local_continuation);
+    assert_eq!(
+        fixture.owner(RESPONSE).unwrap().1,
+        EgressContinuationState::Live
+    );
+}
+
+#[tokio::test]
+async fn lost_owner_is_visible_only_until_the_tombstone_expires() {
+    let fixture = Fixture::new().await;
+    drop(fixture.first_turn("lost-lane").await);
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_mins(56)).await;
+    fixture.pool.maintain_idle_connections().await;
+    assert_eq!(
+        fixture.owner(RESPONSE),
+        Some((String::new(), EgressContinuationState::Lost))
+    );
+    let error = fixture
+        .backend
+        .create_response(&continuation("lost-lane"), context())
+        .await
+        .unwrap_err();
+    let CodexClientError::WebSocket(error) = error else {
+        panic!("expected a lost continuation")
+    };
+    assert_eq!(
+        error.continuation_unavailable_reason(),
+        Some(PreviousResponseUnavailableReason::ReusedConnectionLost)
+    );
+    assert!(
+        !fixture
+            .pool
+            .downstream_has_continuation_state(ACCOUNT, "lost-lane")
+    );
+    tokio::time::advance(Duration::from_mins(30)).await;
+    assert_eq!(fixture.owner(RESPONSE), None);
+}
+
+#[tokio::test]
+async fn missing_owner_does_not_open_a_socket() {
+    let fixture = Fixture::new().await;
+    assert_eq!(fixture.owner(RESPONSE), None);
+    let result = timeout(
+        WAIT,
+        fixture
+            .backend
+            .create_response(&continuation("unknown-lane"), context()),
+    )
+    .await
+    .unwrap();
+    let CodexClientError::WebSocket(error) = result.unwrap_err() else {
+        panic!("expected a missing continuation")
+    };
+    assert_eq!(
+        error.continuation_unavailable_reason(),
+        Some(PreviousResponseUnavailableReason::FreshConnectionRequired)
+    );
+    assert!(
+        timeout(Duration::from_millis(30), fixture.listener.accept())
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test]
+async fn exact_owner_can_be_transferred_to_another_downstream() {
+    let fixture = Fixture::new().await;
+    let mut socket = fixture.first_turn("old-lane").await;
+    let next = continuation("new-lane");
+    assert_eq!(
+        fixture.owner(RESPONSE).unwrap().1,
+        EgressContinuationState::Live
+    );
+    let other_end = async {
+        receive_payload(&mut socket).await;
+        complete(&mut socket, "resp_egress_new_lane").await;
+    };
+    let (response, ()) = timeout(WAIT, async {
+        tokio::join!(fixture.backend.create_response(&next, context()), other_end)
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        response.unwrap().websocket_pool_decision.unwrap().kind(),
+        "reuse"
+    );
+    assert!(
+        !fixture
+            .pool
+            .downstream_has_continuation_state(ACCOUNT, "old-lane")
+    );
+    assert!(
+        fixture
+            .pool
+            .downstream_has_continuation_state(ACCOUNT, "new-lane")
+    );
+}
+
+fn account() -> ProviderAccount {
+    ProviderAccount::new(
+        ProviderAccountId::new(ACCOUNT).unwrap(),
+        ProviderKind::new("openai").unwrap(),
+        ACCOUNT.to_owned(),
+        Some(ACCOUNT.to_owned()),
+        "oauth".to_owned(),
+        CredentialRevision::new(1).unwrap(),
+        None,
+    )
+}
+
+#[tokio::test]
+async fn member_owner_is_usable_without_dialing_a_member_in_cooldown() {
+    let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy =
+        OutboundProxy::parse(&format!("http://{}", proxy_listener.local_addr().unwrap())).unwrap();
+    let member = EgressMember::new(1, proxy);
+    let primary = OutboundProxy::parse("http://127.0.0.1:9").unwrap();
+    let account = account()
+        .with_outbound_proxy(Some(primary))
+        .with_egress(EgressGroup {
+            declared: true,
+            members: Arc::from([member.clone()]),
+        });
+    let assignment = EgressAssignment::member(&member);
+    let base_url = "http://127.0.0.1:9";
+    let pool = Arc::new(CodexWebSocketPool::new(Duration::from_mins(55)));
+    let backend = backend(base_url).with_websocket_pool(Arc::clone(&pool));
+    let client = backend.for_account_egress(&account, &assignment).unwrap();
+    let first = request("member-lane");
+    let other_end = async {
+        let (mut stream, _) = proxy_listener.accept().await.unwrap();
+        assert!(
+            read_http_request(&mut stream)
+                .await
+                .starts_with("CONNECT 127.0.0.1:9 ")
+        );
+        stream
+            .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+            .await
+            .unwrap();
+        let mut socket = accept_codex_test_websocket(stream).await;
+        receive_payload(&mut socket).await;
+        assert!(assignment.possibly_sent());
+        complete(&mut socket, RESPONSE).await;
+        socket
+    };
+    let (response, mut socket) = timeout(WAIT, async {
+        tokio::join!(client.create_response(&first, context()), other_end)
+    })
+    .await
+    .unwrap();
+    assert!(response.unwrap().connection_local_continuation);
+    // 保留旧 tunnel，关闭接受新拨号的 listener，模拟只限制新拨号的冷却
+    drop(proxy_listener);
+    let key = CodexWebSocketPoolKey::new(base_url, ACCOUNT, CONVERSATION);
+    assert_eq!(
+        pool.egress_locator(&key)
+            .continuation_owner(ACCOUNT, RESPONSE),
+        Some((
+            account_egress_key(&account, Some(member.proxy())),
+            EgressContinuationState::Live
+        ))
+    );
+
+    let next = continuation("member-lane");
+    let next_assignment = EgressAssignment::member(&member);
+    let client = backend
+        .for_account_egress(&account, &next_assignment)
+        .unwrap();
+    let other_end = async {
+        receive_payload(&mut socket).await;
+        assert!(next_assignment.possibly_sent());
+        complete(&mut socket, "resp_egress_member_reused").await;
+    };
+    let (response, ()) = timeout(WAIT, async {
+        tokio::join!(client.create_response(&next, context()), other_end)
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        response.unwrap().websocket_pool_decision.unwrap().kind(),
+        "reuse"
+    );
+}
+
+#[tokio::test]
+async fn ungrouped_primary_preserves_the_http_request_bytes() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let backend = backend(&format!("http://{}", listener.local_addr().unwrap()));
+    let account = account();
+    let assignment = EgressAssignment::primary(&account);
+    let previous = backend.for_account(&account).unwrap();
+    let assigned = backend.for_account_egress(&account, &assignment).unwrap();
+    let mut request = request("http-wire");
+    request.force_http_sse = true;
+    let mut requests = Vec::new();
+    for client in [previous, assigned] {
+        let other_end = async {
+            let (mut tcp, _) = listener.accept().await.unwrap();
+            let request = read_http_request_with_body(&mut tcp).await;
+            let body = format!("data: {}\n\n", completed_websocket_response(RESPONSE, 2, 1));
+            let headers = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\nContent-Length: {}\r\n\r\n",
+                body.len()
+            );
+            tcp.write_all(headers.as_bytes()).await.unwrap();
+            tcp.write_all(body.as_bytes()).await.unwrap();
+            request
+        };
+        let (response, request_bytes) = timeout(WAIT, async {
+            tokio::join!(client.create_response(&request, context()), other_end)
+        })
+        .await
+        .unwrap();
+        assert_eq!(response.unwrap().transport, CodexBackendTransport::HttpSse);
+        requests.push(request_bytes);
+    }
+    assert_eq!(requests[0], requests[1]);
+    assert!(assignment.possibly_sent());
+}
+
+#[tokio::test]
+async fn websocket_upload_stays_marked_when_the_http_fallback_cannot_connect() {
+    use tokio_tungstenite::tungstenite::protocol::{CloseFrame, frame::coding::CloseCode};
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let backend = backend(&format!("http://{}", listener.local_addr().unwrap()));
+    let assignment = EgressAssignment::primary(&account());
+    let client = backend.for_account_egress(&account(), &assignment).unwrap();
+    let request = pooled_websocket_request(CONVERSATION);
+    let other_end = async {
+        let (tcp, _) = listener.accept().await.unwrap();
+        drop(listener);
+        let mut socket = accept_codex_test_websocket(tcp).await;
+        receive_payload(&mut socket).await;
+        socket
+            .send(Message::Close(Some(CloseFrame {
+                code: CloseCode::Size,
+                reason: "fixture close".into(),
+            })))
+            .await
+            .unwrap();
+        socket
+    };
+    let (result, _socket) = timeout(WAIT, async {
+        tokio::join!(client.create_response(&request, context()), other_end)
+    })
+    .await
+    .unwrap();
+    assert!(matches!(result, Err(CodexClientError::Http(error)) if error.is_connect()));
+    assert!(assignment.possibly_sent());
+}
+
+#[tokio::test]
+async fn blocked_plugin_upstream_proxy_prevents_http_and_websocket_connections() {
+    use gateway_core::upstream::UpstreamSendState;
+    use gateway_host::outbound::{HttpClient, HttpErrorKind, HttpRequest, NetworkPolicy};
+    use provider_openai::credential::egress::dial_proxy;
+
+    let blocked = account().with_egress(EgressGroup {
+        declared: true,
+        members: Arc::from([EgressMember::new(
+            1,
+            OutboundProxy::parse("http://127.0.0.1:9").unwrap(),
+        )]),
+    });
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let client = HttpClient::new().unwrap();
+    let network = NetworkPolicy::new(&["127.0.0.1/32".to_owned()]).unwrap();
+    let request = || HttpRequest {
+        method: "GET".to_owned(),
+        url: url.clone(),
+        headers: Vec::new(),
+        body: Vec::new(),
+        maximum_body_bytes: 0,
+    };
+    // 适配器返回 dial_proxy 投影，HTTP 与 WS 回调均交给宿主受管 client
+    let proxy = dial_proxy(&blocked);
+    let http = client.open(request(), proxy, &network, WAIT).await;
+    let ws = client
+        .open_websocket(request(), proxy, &network, WAIT)
+        .await;
+    for error in [
+        http.err().expect("blocked HTTP"),
+        ws.err().expect("blocked WS"),
+    ] {
+        assert_eq!(error.kind(), HttpErrorKind::InvalidRequest);
+        assert_eq!(error.reason(), "proxy");
+        assert_eq!(error.send_state, UpstreamSendState::NotSent);
+    }
+    assert!(
+        timeout(Duration::from_millis(30), listener.accept())
+            .await
+            .is_err()
+    );
+}
