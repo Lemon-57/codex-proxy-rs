@@ -89,7 +89,13 @@ impl PluginAccounts {
                 "account credential revision has changed",
             ));
         }
-        Ok(account.effective_outbound_proxy().cloned())
+        let proxy = account.effective_outbound_proxy();
+        if account.egress_declared
+            && proxy.is_none_or(gateway_core::account::OutboundProxy::is_blocked)
+        {
+            return Err(PluginFault::new(ErrorCode::Conflict, "账号主出口不可用"));
+        }
+        Ok(proxy.cloned())
     }
 
     pub(super) async fn call(

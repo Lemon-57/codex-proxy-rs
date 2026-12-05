@@ -41,7 +41,7 @@ use super::affinity::CodexSessionAffinity;
 use super::catalog::CodexCredentialCatalogService;
 use super::codec::CodexRuntimeAuthentication;
 use super::cookie::CodexCookiePolicy;
-use super::egress::EgressAssignment;
+use super::egress::{EgressAssignment, EgressPlanner};
 use super::eligibility::CodexSelectionModel;
 use super::quota::CodexCredentialQuotaService;
 use super::repository::{CodexCredentialRepository, CredentialRepositoryError};
@@ -1221,24 +1221,29 @@ impl CodexCredentialSelector {
                 .prepare_cyber_policy_scope(cyber_policy_session_key)
                 .await;
             let mut excluded = request.attempt.excluded_accounts().clone();
-            if !diagnostic {
-                for candidate in &candidates {
-                    if request
-                        .attempt
-                        .excludes_proxy(candidate.account.outbound_proxy())
+            let egress = EgressPlanner::shared();
+            // 原生续接的连接归属在拿到账号后核实，选号时只跳过该归属账号的拨号冷却
+            let continuation_can_reuse =
+                request.attempt.continuation_attempt() == ContinuationAttempt::Native;
+            let egress_excluded = |account: &ProviderAccount| {
+                let check_cooldown =
+                    !continuation_can_reuse || continuation_account.as_ref() != Some(account.id());
+                egress.excludes_account(account, request.attempt, check_cooldown)
+            };
+            for candidate in &candidates {
+                let account = &candidate.account;
+                if (account.egress().declared || !diagnostic) && egress_excluded(account) {
+                    excluded.insert(account.id().clone());
+                }
+                if !diagnostic && account.quota_paused() {
+                    if follow_only
+                        && binding
+                            .as_ref()
+                            .is_some_and(|binding| binding.account_id() == account.id())
                     {
-                        excluded.insert(candidate.account.id().clone());
+                        return Err(CredentialSelectionError::PolicyFiltered);
                     }
-                    if candidate.account.quota_paused() {
-                        if follow_only
-                            && binding.as_ref().is_some_and(|binding| {
-                                binding.account_id() == candidate.account.id()
-                            })
-                        {
-                            return Err(CredentialSelectionError::PolicyFiltered);
-                        }
-                        excluded.insert(candidate.account.id().clone());
-                    }
+                    excluded.insert(account.id().clone());
                 }
             }
             if let Some(state) = cyber_policy_scope
@@ -1429,13 +1434,11 @@ impl CodexCredentialSelector {
                 }
                 let Some(selection) = selection else {
                     if follow_only && let Some(binding) = binding.as_ref() {
-                        // 如果整个候选池共用本请求已排除的入口，等待根线程迁移也没有可用出口
+                        // 整个候选池已经没有可用出口时，等待根线程迁移无法恢复本次选择
                         if !candidates.is_empty()
-                            && candidates.iter().all(|candidate| {
-                                request
-                                    .attempt
-                                    .excludes_proxy(candidate.account.outbound_proxy())
-                            })
+                            && candidates
+                                .iter()
+                                .all(|candidate| egress_excluded(&candidate.account))
                         {
                             return Err(CredentialSelectionError::NoEligibleCredential);
                         }
