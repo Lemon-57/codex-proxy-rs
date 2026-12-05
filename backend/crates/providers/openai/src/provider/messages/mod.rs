@@ -25,12 +25,12 @@ impl CodexProvider {
         {
             return Err(invalid_request());
         }
+        let affinity = crate::credential::derive_messages_session_affinity(
+            generate.protocol_payload(),
+            &headers,
+            context.client_api_key_ref(),
+        );
         if !context.is_diagnostic_required_account() {
-            let affinity = crate::credential::derive_messages_session_affinity(
-                generate.protocol_payload(),
-                &headers,
-                context.client_api_key_ref(),
-            );
             self.selector
                 .validate_selected_affinity(
                     &mut selected.lease,
@@ -41,6 +41,9 @@ impl CodexProvider {
                 .await
                 .map_err(map_selection_error)?;
         }
+        selected.session_affinity_hash = affinity
+            .as_ref()
+            .map(|affinity| affinity.persistence_hash().to_owned());
         let mut body = generate.protocol_payload().body().clone();
         body.insert("model".to_owned(), Value::String(model.as_str().to_owned()));
         self.execute_selected_messages(
@@ -66,8 +69,22 @@ impl CodexProvider {
         let SelectedGenerate {
             lease,
             account_selection_wait_ms,
+            session_affinity_hash,
             ..
         } = selected;
+        select_attempt_egress(
+            &lease,
+            &context,
+            egress_sticky_key(
+                source_context
+                    .get("downstream_websocket_connection_id")
+                    .and_then(Value::as_str),
+                session_affinity_hash.as_deref(),
+            ),
+            None,
+            self.client.egress_locator(),
+        )
+        .map_err(|error| *error)?;
         self.messages_stream(
             body,
             source_context,
@@ -115,24 +132,34 @@ impl CodexProvider {
             account_selection_wait_ms,
             lease.capacity_snapshot(),
         ));
-        let client = self
-            .client_for_request(&context, lease.account())?
-            .for_account(lease.account())
-            .map_err(|error| map_client_error(error, UpstreamSendState::NotSent, None).error)?
-            .with_messages_api_base_url(&authentication.configuration.base_url)
-            .with_connection_budget(context.connection_budget().clone())
-            .with_middleware_headers(headers)
-            .with_outbound_middleware(context.outbound_middleware(
-                provider,
-                Some(model.as_str().to_owned()),
-                lease.account_id().clone(),
-            ))
-            .with_account_privacy(
-                context.privacy(),
-                context.cancellation().clone(),
-                lease.account(),
+        let client = self.client_for_request(&context, lease.account())?;
+        let client = match lease.egress() {
+            Some(assignment) => client.for_account_egress(lease.account(), assignment),
+            None => client.for_account(lease.account()),
+        }
+        .map_err(|error| {
+            map_client_error(
+                error,
+                UpstreamSendState::NotSent,
+                lease_egress_use(&lease),
                 None,
-            );
+            )
+            .error
+        })?
+        .with_messages_api_base_url(&authentication.configuration.base_url)
+        .with_connection_budget(context.connection_budget().clone())
+        .with_middleware_headers(headers)
+        .with_outbound_middleware(context.outbound_middleware(
+            provider,
+            Some(model.as_str().to_owned()),
+            lease.account_id().clone(),
+        ))
+        .with_account_privacy(
+            context.privacy(),
+            context.cancellation().clone(),
+            lease.account(),
+            None,
+        );
         let response_origin = Url::parse(&crate::transport::endpoint_url(
             &authentication.configuration.base_url,
             "/messages",

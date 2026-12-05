@@ -2,6 +2,7 @@
 
 use std::{
     future::Future,
+    sync::atomic::{AtomicBool, Ordering},
     time::{Duration, Instant},
 };
 
@@ -612,6 +613,7 @@ pub(crate) async fn execute_prepared_response_create_request_stream(
     generate: bool,
     prepared: PreparedWebSocket,
     response_control: Option<gateway_core::engine::response_control::ResponseControl>,
+    egress_send_marker: Option<&AtomicBool>,
     trace: gateway_core::diagnostics::TraceContext,
 ) -> Result<CodexWebSocketStreamingExchange, CodexWebSocketExchangeError> {
     let PreparedWebSocket {
@@ -637,6 +639,10 @@ pub(crate) async fn execute_prepared_response_create_request_stream(
         "headers": gateway_core::diagnostics::diagnostic_headers(metadata.diagnostics.trace_headers.iter().map(|(name, value)| (name.as_str(), value.as_str()))),
     }));
     trace.capture("upstream.request.body", request.payload_text().as_bytes());
+    // pump 接单后可独立写帧，调用方取消等待也不能抹去发送事实
+    if let Some(marker) = egress_send_marker {
+        marker.store(true, Ordering::Release);
+    }
     match websocket
         .upload(request.payload_text().to_owned().into())
         .await

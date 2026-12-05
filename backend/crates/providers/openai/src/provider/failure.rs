@@ -780,10 +780,13 @@ fn continuation_replay_response(
     .with_headers(headers)
 }
 
-pub(super) fn map_stream_error(error: CodexClientError) -> MappedProviderFailure {
+pub(super) fn map_stream_error(
+    error: CodexClientError,
+    egress: EgressUse<'_>,
+) -> MappedProviderFailure {
     let allows_pre_delivery_retry = stream_transport_allows_pre_delivery_retry(&error);
     let websocket_failure = error.transport() == Some(CodexBackendTransport::WebSocket);
-    let mut failure = map_client_error(error, UpstreamSendState::Sent, None);
+    let mut failure = map_client_error(error, UpstreamSendState::Sent, egress, None);
     failure.websocket_transport_retryable = allows_pre_delivery_retry && websocket_failure;
     if allows_pre_delivery_retry && !websocket_failure {
         failure.error = failure.error.with_pre_delivery_retry();
@@ -833,11 +836,20 @@ pub(super) fn map_canonical_error(
 pub(super) fn map_client_error(
     error: CodexClientError,
     uncertain_state: UpstreamSendState,
-    handshake_account: Option<&ProviderAccount>,
+    egress: EgressUse<'_>,
+    handshake: Option<(&ProviderAccount, &ModelRequestId)>,
 ) -> MappedProviderFailure {
     if let CodexClientError::Outbound(error) = error {
         return MappedProviderFailure::plain(*error);
     }
+    let actual_proxy = egress.proxy().filter(|proxy| !proxy.is_blocked());
+    let payload_already_possible = handshake.is_some_and(|(account, _)| account.egress().declared)
+        && matches!(egress, EgressUse::Lease(assignment) if assignment.possibly_sent());
+    let opening_failure_state = if payload_already_possible {
+        uncertain_state
+    } else {
+        UpstreamSendState::NotSent
+    };
     let local_connection_capacity = crate::transport::connection::is_admission_failure(&error);
     let diagnostic = if local_connection_capacity {
         Some(
@@ -845,10 +857,7 @@ pub(super) fn map_client_error(
                 .with_classification("admission", "local_connection_capacity"),
         )
     } else {
-        client_diagnostic(
-            &error,
-            handshake_account.is_some_and(|account| account.outbound_proxy().is_some()),
-        )
+        client_diagnostic(&error, handshake.is_some() && actual_proxy.is_some())
     };
     let raw_upstream_error = match &error {
         CodexClientError::WebSocket(error) => websocket_raw_error(error),
@@ -883,7 +892,7 @@ pub(super) fn map_client_error(
         }),
         _ => None,
     };
-    let observation = handshake_account.and_then(|_| codex_error_observation(&error));
+    let observation = handshake.and_then(|_| codex_error_observation(&error));
     if let Some(failure) = error.upstream_failure() {
         let websocket_opening = matches!(
             &error,
@@ -934,6 +943,7 @@ pub(super) fn map_client_error(
         return mapped;
     }
     let connect_retry = !local_connection_capacity
+        && !payload_already_possible
         && matches!(&error, CodexClientError::Http(error) if transient_http_connect(error));
     let mut failure = match &error {
         CodexClientError::Outbound(_) | CodexClientError::Privacy(_) => {
@@ -951,6 +961,12 @@ pub(super) fn map_client_error(
                     ),
                 ),
             )
+        }
+        CodexClientError::ConnectionBudgetExhausted if payload_already_possible => {
+            MappedProviderFailure::plain(provider_error(
+                ProviderErrorKind::Timeout,
+                uncertain_state,
+            ))
         }
         CodexClientError::ConnectionBudgetExhausted => MappedProviderFailure::plain(
             provider_error(ProviderErrorKind::Timeout, UpstreamSendState::NotSent)
@@ -1002,7 +1018,7 @@ pub(super) fn map_client_error(
         }
         CodexClientError::Http(error) | CodexClientError::HttpJson(error) => {
             let send_state = if error.is_connect() {
-                UpstreamSendState::NotSent
+                opening_failure_state
             } else {
                 uncertain_state
             };
@@ -1072,7 +1088,7 @@ pub(super) fn map_client_error(
     if local_connection_capacity {
         failure.error = provider_error(
             ProviderErrorKind::ProviderInfrastructureUnavailable,
-            UpstreamSendState::NotSent,
+            opening_failure_state,
         );
     }
     if connect_retry {
@@ -1090,8 +1106,13 @@ pub(super) fn map_client_error(
     }
     if let Some(diagnostic) = diagnostic {
         if diagnostic.proxy_hint() == Some(ProxyConnectionHint::Unreachable)
-            && let Some(proxy) = handshake_account.and_then(ProviderAccount::outbound_proxy)
+            && let (Some(proxy), Some((account, request_id))) = (actual_proxy, handshake)
         {
+            EgressPlanner::shared().record_unreachable(
+                account,
+                matches!(egress, EgressUse::Lease(_)).then_some(request_id),
+                egress,
+            );
             failure.error = failure.error.with_unreachable_proxy(proxy.dial_endpoint());
         }
         failure.error = failure.error.with_diagnostic(diagnostic);
