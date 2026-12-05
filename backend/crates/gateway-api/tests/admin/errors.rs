@@ -579,6 +579,8 @@ mod provider {
                 manual_expires_at: None,
                 outbound_proxy_id: None,
                 outbound_proxy_enabled: true,
+                egress_declared: false,
+                egress_endpoints: Vec::new(),
                 notes: None,
                 model_access: Default::default(),
                 id: "acct_error_test".to_owned(),

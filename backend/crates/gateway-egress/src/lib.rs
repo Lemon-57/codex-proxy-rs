@@ -66,6 +66,9 @@ fn environment() -> Result<&'static Environment, InvalidOutboundProxy> {
 
 /// 每个请求（包括重定向）按目标匹配环境代理；显式代理不受 NO_PROXY 影响
 pub fn http_client(proxy: Option<&OutboundProxy>) -> Result<ClientBuilder, InvalidOutboundProxy> {
+    if proxy.is_some_and(OutboundProxy::is_blocked) {
+        return Err(InvalidOutboundProxy);
+    }
     let mut builder = Client::builder().no_proxy();
     if let Some(proxy) = proxy {
         return Ok(builder.proxy(Proxy::all(proxy.expose_url()).map_err(|_| InvalidOutboundProxy)?));
@@ -94,6 +97,9 @@ pub fn for_destination<'a>(
     proxy: Option<&'a OutboundProxy>,
     url: &Url,
 ) -> Result<Option<&'a OutboundProxy>, InvalidOutboundProxy> {
+    if proxy.is_some_and(OutboundProxy::is_blocked) {
+        return Err(InvalidOutboundProxy);
+    }
     if proxy.is_some() {
         return Ok(proxy);
     }

@@ -40,6 +40,8 @@ fn account() -> AccountRecord {
         manual_expires_at: None,
         outbound_proxy_id: None,
         outbound_proxy_enabled: true,
+        egress_declared: false,
+        egress_endpoints: Vec::new(),
         id: "acct_facts".into(),
         provider_kind: ProviderKind::new("openai").unwrap(),
         groups: vec![gateway_admin::model::account_groups::AccountGroupRef {

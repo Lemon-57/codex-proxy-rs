@@ -2,6 +2,8 @@
 
 mod concurrency_defaults;
 pub use concurrency_defaults::{AccountConcurrencyDefaults, ProviderAccountConcurrencyDefaults};
+mod egress;
+pub use egress::{EgressGroup, EgressMember};
 mod error;
 mod error_protection;
 pub use error_protection::*;

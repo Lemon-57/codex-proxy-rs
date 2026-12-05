@@ -554,6 +554,8 @@ pub(crate) fn account_record() -> gateway_admin::model::accounts::AccountRecord 
         outbound_proxy_id: None,
         outbound_proxy: None,
         outbound_proxy_enabled: true,
+        egress_declared: false,
+        egress_endpoints: Vec::new(),
         credential_state: CredentialState::Ready,
         credential_observed_at: chrono::Utc::now(),
         quota: QuotaState::unknown(),

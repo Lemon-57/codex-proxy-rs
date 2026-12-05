@@ -126,6 +126,8 @@ async fn fixture(sharing: ClientPeerSharing, plaintext: &str) -> (AdminTestFixtu
             outbound_proxy_id: None,
             outbound_proxy: None,
             outbound_proxy_enabled: true,
+            egress_declared: false,
+            egress_endpoints: Vec::new(),
             credential_state: facts.credential_state,
             credential_observed_at: now,
             quota: facts.quota,

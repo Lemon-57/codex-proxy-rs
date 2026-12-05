@@ -9,6 +9,7 @@ use crate::upstream::ProxyEndpoint;
 pub struct OutboundProxy {
     url: Url,
     max_websocket_connections: u32,
+    blocked: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
@@ -33,7 +34,22 @@ impl OutboundProxy {
         Ok(Self {
             url,
             max_websocket_connections: 0,
+            blocked: false,
         })
+    }
+
+    /// 有组账号的主出口不可用时，将阻断事实传给拨号入口
+    #[must_use]
+    pub fn blocked() -> Self {
+        Self {
+            blocked: true,
+            ..Self::parse("http://egress-blocked.invalid:9/").expect("valid blocked proxy URL")
+        }
+    }
+
+    #[must_use]
+    pub const fn is_blocked(&self) -> bool {
+        self.blocked
     }
 
     /// 此出口的上游 WebSocket 容量，零值表示不限制

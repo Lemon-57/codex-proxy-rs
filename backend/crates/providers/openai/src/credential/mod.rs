@@ -6,6 +6,7 @@ mod api_key;
 mod catalog;
 mod codec;
 mod cookie;
+pub mod egress;
 mod eligibility;
 mod oauth;
 mod profile_statistics;

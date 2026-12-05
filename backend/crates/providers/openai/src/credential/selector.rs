@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, SystemTime};
 
 use super::api_key::ApiKeyProtocol;
-use gateway_core::account::CredentialRevision;
+use gateway_core::account::{AccountConcurrency, CredentialRevision};
 use gateway_core::error::ErrorSource;
 
 use gateway_core::account::{
@@ -41,6 +41,7 @@ use super::affinity::CodexSessionAffinity;
 use super::catalog::CodexCredentialCatalogService;
 use super::codec::CodexRuntimeAuthentication;
 use super::cookie::CodexCookiePolicy;
+use super::egress::EgressAssignment;
 use super::eligibility::CodexSelectionModel;
 use super::quota::CodexCredentialQuotaService;
 use super::repository::{CodexCredentialRepository, CredentialRepositoryError};
@@ -1544,6 +1545,7 @@ impl CodexCredentialSelector {
                 }
                 let allows_account_state_mutation =
                     eligibility.allows_account_state_mutation(account.enabled());
+                let concurrency_limit = context.concurrency_limit(selected);
                 let guard = match self
                     .leases
                     .try_acquire(ProviderLeaseRequest::Scheduling(
@@ -1551,7 +1553,7 @@ impl CodexCredentialSelector {
                             self.provider_kind.clone(),
                             account.id().clone(),
                             account.revision(),
-                            context.concurrency_limit(selected),
+                            concurrency_limit,
                             request.attempt.deadline(),
                         )
                         .with_metadata(request.attempt.lease_metadata())
@@ -1690,6 +1692,10 @@ impl CodexCredentialSelector {
                     affinity_telemetry,
                     admitted_session: binding_key.filter(|_| !cache_preference).cloned(),
                     capacity: capacity.map(AccountCapacitySnapshot::with_acquired_request),
+                    egress: LeaseEgress {
+                        assignment: OnceLock::new(),
+                        capacity: (concurrency_pool, concurrency_limit),
+                    },
                     guard,
                 });
             }
@@ -2375,6 +2381,11 @@ impl fmt::Debug for CodexCredentialSelector {
     }
 }
 
+struct LeaseEgress {
+    assignment: OnceLock<EgressAssignment>,
+    capacity: (ProviderConcurrencyPool, AccountConcurrency),
+}
+
 pub struct CodexCredentialLease {
     transport: super::ResponsesTransport,
     account: ProviderAccount,
@@ -2387,6 +2398,7 @@ pub struct CodexCredentialLease {
     // 已准入请求允许完成；只有中间件改变会话身份时才需要再次认领
     admitted_session: Option<ProviderSessionAffinityKey>,
     capacity: Option<AccountCapacitySnapshot>,
+    egress: LeaseEgress,
     guard: Box<dyn ProviderLeaseGuard>,
 }
 
@@ -2407,6 +2419,22 @@ impl CodexCredentialLease {
     #[must_use]
     pub const fn account_id(&self) -> &ProviderAccountId {
         self.account.id()
+    }
+
+    #[must_use]
+    pub fn egress(&self) -> Option<&EgressAssignment> {
+        self.egress.assignment.get()
+    }
+
+    /// 出口选择复用已取得租约的并发池及单账号上限
+    #[must_use]
+    pub const fn egress_capacity(&self) -> (ProviderConcurrencyPool, AccountConcurrency) {
+        self.egress.capacity
+    }
+
+    /// 只允许设定一次出口，重复设定时将未采用的分配归还调用方
+    pub fn set_egress(&self, assignment: EgressAssignment) -> Result<(), Box<EgressAssignment>> {
+        self.egress.assignment.set(assignment).map_err(Box::new)
     }
 
     #[must_use]

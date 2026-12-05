@@ -20,6 +20,8 @@ use tokio::sync::Notify;
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 use uuid::Uuid;
 
+use crate::transport::client::{EgressContinuationLocator, EgressContinuationState};
+
 use self::state::{
     WebSocketPoolConnecting, WebSocketPoolSlot, WebSocketPoolState, close_pooled_connection,
     close_pooled_connections, idle_connection_loss,
@@ -55,6 +57,20 @@ pub struct CodexWebSocketPool {
     maintenance_started: Arc<AtomicBool>,
     proxy_capacities: Arc<Mutex<HashMap<String, Weak<ProxyCapacity>>>>,
     capacity_changed: Arc<Notify>,
+}
+
+impl EgressContinuationLocator for CodexWebSocketPool {
+    fn continuation_owner(
+        &self,
+        _account_id: &str,
+        _response_id: &str,
+    ) -> Option<(String, EgressContinuationState)> {
+        None
+    }
+
+    fn downstream_has_continuation_state(&self, _account_id: &str, _downstream_id: &str) -> bool {
+        false
+    }
 }
 
 impl Default for CodexWebSocketPool {
