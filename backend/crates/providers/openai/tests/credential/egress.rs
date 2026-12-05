@@ -2,7 +2,7 @@
 
 use std::{
     num::NonZeroU32,
-    sync::Arc,
+    sync::{Arc, atomic::Ordering},
     time::{Duration, SystemTime},
 };
 
@@ -25,7 +25,11 @@ use provider_openai::{
         EgressAssignment, EgressContinuationLocator, EgressContinuationState, EgressHints,
         EgressPlanner, EgressStickyKey, EgressUse,
     },
-    transport::client::account_egress_key,
+    profile::{CodexWireProfile, CodexWireProfileState},
+    transport::{
+        client::{CodexBackendClient, CodexClientError, account_egress_key},
+        tls::CustomCaError,
+    },
 };
 use tokio::sync::Barrier;
 use tokio::time::advance;
@@ -58,13 +62,46 @@ fn account(outlets: u16) -> ProviderAccount {
     account_with_id("acct_egress", outlets)
 }
 
+fn metadata(
+    request_id: &ModelRequestId,
+    client_key_id: &ClientApiKeyId,
+) -> Arc<ProviderLeaseMetadata> {
+    Arc::new(ProviderLeaseMetadata {
+        request_id: request_id.as_str().to_owned(),
+        client_key_id: client_key_id.clone(),
+        client_key_name: None,
+        model: None,
+        client_ip: None,
+        started_at: SystemTime::now(),
+    })
+}
+
+pub(super) fn request(id: impl Into<String>) -> RequestAttemptContext {
+    let id = ModelRequestId::new(id).unwrap();
+    let key = ClientApiKeyId::new("key_egress").unwrap();
+    let metadata = metadata(&id, &key);
+    RequestAttemptContext::new(id, key).with_lease_metadata(metadata)
+}
+
 fn attempt(request_number: usize) -> AttemptContext {
-    let id = ModelRequestId::new(format!("req_egress_{request_number}")).unwrap();
     context(
-        RequestAttemptContext::new(id, ClientApiKeyId::new("key_egress").unwrap()),
+        request(format!("req_egress_{request_number}")),
         1,
         None,
         CancellationToken::new(),
+    )
+}
+
+fn traced_attempt(id: &str) -> (AttemptContext, TraceContext) {
+    let trace = TraceContext::new(id);
+    (
+        context(
+            request(id).with_trace(trace.clone()),
+            1,
+            None,
+            CancellationToken::new(),
+        ),
+        trace,
     )
 }
 
@@ -85,7 +122,7 @@ fn context(
     )
 }
 
-fn hints<'a>(
+pub(super) fn hints<'a>(
     attempt: &'a AttemptContext,
     sticky_key: Option<EgressStickyKey<'a>>,
 ) -> EgressHints<'a> {
@@ -97,7 +134,7 @@ fn hints<'a>(
     }
 }
 
-fn capacity(limit: u32) -> (ProviderConcurrencyPool, AccountConcurrency) {
+pub(super) fn capacity(limit: u32) -> (ProviderConcurrencyPool, AccountConcurrency) {
     (
         ProviderConcurrencyPool::Shared,
         AccountConcurrency::new(limit),
@@ -132,13 +169,21 @@ fn assert_unavailable(error: &ProviderError, code: &'static str) {
     assert_eq!(error.kind(), expected);
     assert_eq!(error.send_state(), UpstreamSendState::NotSent);
     assert_eq!(error.diagnostic().unwrap().code(), Some(code));
+    if code == "egress_pinned_unavailable" {
+        assert!(!error.retry_is_prohibited());
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn concurrent_launches_balance_new_sessions_and_bind_one_sticky_session() {
-    for (count, limit, same_sticky) in [(200, 200, false), (78, 100, false), (200, 1000, true)] {
+    for (outlets, count, limit, same_sticky) in [
+        (5, 200, 200, false),
+        (5, 78, 100, false),
+        (5, 200, 1000, true),
+        (10, 10, 10, false),
+    ] {
         let planner = Arc::new(EgressPlanner::new());
-        let account = Arc::new(account(5));
+        let account = Arc::new(account(outlets));
         let barrier = Arc::new(Barrier::new(count + 1));
         let mut tasks = Vec::new();
         for index in 0..count {
@@ -155,7 +200,7 @@ async fn concurrent_launches_balance_new_sessions_and_bind_one_sticky_session() 
         }
         barrier.wait().await;
         let assignments = futures::future::join_all(tasks).await;
-        let mut distribution = [0; 5];
+        let mut distribution = vec![0; usize::from(outlets)];
         for assignment in assignments {
             distribution[usize::from(assignment.unwrap().position())] += 1;
         }
@@ -315,7 +360,7 @@ fn hysteresis_moves_a_new_chain_but_a_pin_and_exact_owner_keep_their_outlet() {
 }
 
 #[test]
-fn websocket_sticky_with_history_stays_even_when_another_outlet_is_empty() {
+fn downstream_websocket_keeps_an_available_binding_and_rebinds_after_failure() {
     let planner = EgressPlanner::new();
     let account = account(2);
     let locator = Locator {
@@ -323,23 +368,21 @@ fn websocket_sticky_with_history_stays_even_when_another_outlet_is_empty() {
         downstream_has_state: true,
     };
     let sticky = Some(EgressStickyKey::DownstreamWebSocket("socket"));
-    let first = attempt(0);
-    assert_unavailable(
-        &planner
-            .select(
-                &account,
-                capacity(6),
-                &hints(&first, sticky),
-                &first,
-                Some(&locator),
-            )
-            .unwrap_err(),
-        "egress_pool_unavailable",
-    );
+    let (first, trace) = traced_attempt("req_missing_ws_binding");
     let initial = planner
-        .select(&account, capacity(6), &hints(&first, sticky), &first, None)
+        .select(
+            &account,
+            capacity(6),
+            &hints(&first, sticky),
+            &first,
+            Some(&locator),
+        )
         .unwrap();
     assert_eq!(initial.position(), 0);
+    assert_eq!(
+        trace.snapshot().unwrap()["events"][0]["stage"],
+        "egress.sticky_rebound"
+    );
     let assignments: Vec<_> = (1..4)
         .map(|index| {
             let attempt = attempt(index);
@@ -361,8 +404,8 @@ fn websocket_sticky_with_history_stays_even_when_another_outlet_is_empty() {
     );
 
     planner.record_unreachable(&account, None, EgressUse::Fixed(account.outbound_proxy()));
-    let next = attempt(4);
-    let error = planner
+    let (next, trace) = traced_attempt("req_cooling_ws_binding");
+    let rebound = planner
         .select(
             &account,
             capacity(6),
@@ -370,8 +413,118 @@ fn websocket_sticky_with_history_stays_even_when_another_outlet_is_empty() {
             &next,
             Some(&locator),
         )
-        .unwrap_err();
-    assert_unavailable(&error, "egress_pool_unavailable");
+        .unwrap();
+    assert_eq!(rebound.position(), 1);
+    assert_eq!(
+        trace.snapshot().unwrap()["events"][0]["stage"],
+        "egress.sticky_rebound"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn downstream_websocket_survives_the_first_member_and_keeps_its_idle_binding() {
+    let planner = EgressPlanner::new();
+    let grouped = account(2);
+    let legacy = grouped.clone().with_egress(EgressGroup::default());
+    let sticky = Some(EgressStickyKey::DownstreamWebSocket("socket"));
+    let first = attempt(0);
+    let assigned = planner
+        .select(&legacy, capacity(2), &hints(&first, sticky), &first, None)
+        .unwrap();
+    assert_eq!(assigned.position(), 0);
+    drop((assigned, first));
+    advance(Duration::from_mins(55)).await;
+
+    let locator = Locator {
+        owner: None,
+        downstream_has_state: true,
+    };
+    let held = fresh(&planner, &grouped, 2, 1, None);
+    assert_eq!(held.position(), 0);
+    let (next, trace) = traced_attempt("req_ws_after_first_member");
+    let assigned = planner
+        .select(
+            &grouped,
+            capacity(2),
+            &hints(&next, sticky),
+            &next,
+            Some(&locator),
+        )
+        .unwrap();
+    assert_eq!(assigned.position(), 0);
+    assert_eq!(
+        trace.snapshot().unwrap()["events"][0]["stage"],
+        "egress.selected"
+    );
+    drop((assigned, next, held));
+
+    advance(Duration::from_mins(60)).await;
+    let held = fresh(&planner, &grouped, 2, 2, None);
+    let (next, trace) = traced_attempt("req_ws_binding_expired");
+    let rebound = planner
+        .select(
+            &grouped,
+            capacity(2),
+            &hints(&next, sticky),
+            &next,
+            Some(&locator),
+        )
+        .unwrap();
+    assert_ne!(rebound.position(), held.position());
+    assert_eq!(
+        trace.snapshot().unwrap()["events"][0]["stage"],
+        "egress.sticky_rebound"
+    );
+}
+
+#[test]
+fn exact_owner_handoff_updates_downstream_sticky_and_an_older_pin_preserves_it() {
+    let planner = EgressPlanner::new();
+    let account = account(2);
+    let sticky = Some(EgressStickyKey::DownstreamWebSocket("socket"));
+    let first = attempt(0);
+    let initial = planner
+        .select(&account, capacity(2), &hints(&first, sticky), &first, None)
+        .unwrap();
+    assert_eq!(initial.position(), 0);
+
+    let handoff = attempt(1);
+    let owner = Locator {
+        downstream_has_state: true,
+        ..owner(&account, 1, EgressContinuationState::Live)
+    };
+    let continued = planner
+        .select(
+            &account,
+            capacity(2),
+            &exact(&handoff, sticky),
+            &handoff,
+            Some(&owner),
+        )
+        .unwrap();
+    assert_eq!(continued.position(), 1);
+    let retry = planner
+        .select(
+            &account,
+            capacity(2),
+            &hints(&first, sticky),
+            &first,
+            Some(&owner),
+        )
+        .unwrap();
+    assert_eq!(retry.position(), 0);
+
+    let next = attempt(2);
+    let selected = planner
+        .select(
+            &account,
+            capacity(2),
+            &hints(&next, sticky),
+            &next,
+            Some(&owner),
+        )
+        .unwrap();
+    assert_eq!(selected.position(), 1);
 }
 
 #[test]
@@ -455,6 +608,39 @@ fn a_send_marker_survives_unsent_proxy_feedback_within_the_same_attempt() {
     drop(assignment);
     let error = planner
         .select(&account, capacity(6), &hints, &request, None)
+        .unwrap_err();
+    assert_unavailable(&error, "egress_pinned_unavailable");
+}
+
+#[test]
+fn completed_sent_attempt_prevents_a_later_unsent_failure_from_moving_the_pin() {
+    let planner = EgressPlanner::new();
+    let account = account(2);
+    let request = request("req_sequential_egress");
+    let first = context(request.clone(), 1, None, CancellationToken::new());
+    let sent = planner
+        .select(&account, capacity(6), &hints(&first, None), &first, None)
+        .unwrap();
+    assert_eq!(sent.position(), 0);
+    sent.mark_possibly_sent();
+    drop((sent, first));
+
+    let second = context(request.clone(), 2, None, CancellationToken::new());
+    let failed = planner
+        .select(&account, capacity(6), &hints(&second, None), &second, None)
+        .unwrap();
+    assert_eq!(failed.position(), 0);
+    assert!(!failed.possibly_sent());
+    planner.record_unreachable(
+        &account,
+        Some(second.request_id()),
+        EgressUse::Lease(&failed),
+    );
+    drop((failed, second));
+
+    let third = context(request, 3, None, CancellationToken::new());
+    let error = planner
+        .select(&account, capacity(6), &hints(&third, None), &third, None)
         .unwrap_err();
     assert_unavailable(&error, "egress_pinned_unavailable");
 }
@@ -655,6 +841,145 @@ async fn cooldown_backoff_is_capped_and_only_current_epoch_success_resets_it() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn concurrent_failures_back_off_once_and_reused_owner_success_does_not_reset() {
+    let planner = EgressPlanner::new();
+    let account = account(1);
+    let concurrent: Vec<_> = (0..3)
+        .map(|index| {
+            let attempt = attempt(index);
+            let lease = planner
+                .select(
+                    &account,
+                    capacity(6),
+                    &hints(&attempt, None),
+                    &attempt,
+                    None,
+                )
+                .unwrap();
+            (attempt, lease)
+        })
+        .collect();
+    for (attempt, lease) in &concurrent[..2] {
+        planner.record_unreachable(
+            &account,
+            Some(attempt.request_id()),
+            EgressUse::Lease(lease),
+        );
+    }
+
+    let next = attempt(3);
+    let owner = owner(&account, 0, EgressContinuationState::Live);
+    let reused = planner
+        .select(
+            &account,
+            capacity(6),
+            &exact(&next, None),
+            &next,
+            Some(&owner),
+        )
+        .unwrap();
+    planner.record_success(&account, &reused);
+    let probe = attempt(4);
+    advance(Duration::from_secs(29)).await;
+    let error = planner
+        .select(&account, capacity(6), &hints(&probe, None), &probe, None)
+        .unwrap_err();
+    assert_unavailable(&error, "egress_pool_unavailable");
+    advance(Duration::from_secs(1)).await;
+
+    let (late_attempt, late_lease) = &concurrent[2];
+    planner.record_unreachable(
+        &account,
+        Some(late_attempt.request_id()),
+        EgressUse::Lease(late_lease),
+    );
+    let current = planner
+        .select(&account, capacity(6), &hints(&probe, None), &probe, None)
+        .unwrap();
+    planner.record_unreachable(
+        &account,
+        Some(probe.request_id()),
+        EgressUse::Lease(&current),
+    );
+    let next = attempt(5);
+    advance(Duration::from_secs(59)).await;
+    let error = planner
+        .select(&account, capacity(6), &hints(&next, None), &next, None)
+        .unwrap_err();
+    assert_unavailable(&error, "egress_pool_unavailable");
+    advance(Duration::from_secs(1)).await;
+    assert_eq!(
+        planner
+            .select(&account, capacity(6), &hints(&next, None), &next, None)
+            .unwrap()
+            .position(),
+        0
+    );
+}
+
+#[test]
+fn client_checks_the_assignment_account_and_shares_its_send_marker() {
+    let planner = EgressPlanner::new();
+    let account = account(2);
+    let other = account_with_id("acct_egress_wrong_account", 1);
+    let backend = CodexBackendClient::new(
+        reqwest::Client::builder().no_proxy().build().unwrap(),
+        "http://127.0.0.1:9/",
+        CodexWireProfileState::new(CodexWireProfile::default()),
+    );
+    let main = fresh(&planner, &account, 2, 0, None);
+    assert_eq!(main.position(), 0);
+    let member = fresh(&planner, &account, 2, 1, None);
+    assert_eq!(member.position(), 1);
+    let standalone_member = EgressAssignment::member(&account.egress().members[0]);
+    let standalone_primary = EgressAssignment::primary(&account);
+    for assignment in [&main, &member, &standalone_member, &standalone_primary] {
+        assert!(matches!(
+            backend.for_account_egress(&other, assignment),
+            Err(CodexClientError::CustomCa(
+                CustomCaError::ProxyConfiguration
+            ))
+        ));
+        let client = backend.for_account_egress(&account, assignment).unwrap();
+        let clone = client.clone();
+        let marker = client.egress_send_marker().unwrap();
+        let clone_marker = clone.egress_send_marker().unwrap();
+        assert!(Arc::ptr_eq(marker, clone_marker));
+        assert!(!assignment.possibly_sent());
+        clone_marker.store(true, Ordering::Release);
+        assert!(assignment.possibly_sent());
+    }
+}
+
+#[test]
+fn grouped_requests_need_lease_metadata_to_record_a_pin() {
+    let planner = EgressPlanner::new();
+    let grouped = account(2);
+    let legacy = grouped.clone().with_egress(EgressGroup::default());
+    let attempt = context(
+        RequestAttemptContext::new(
+            ModelRequestId::new("req_missing_lease_metadata").unwrap(),
+            ClientApiKeyId::new("key_egress").unwrap(),
+        ),
+        1,
+        None,
+        CancellationToken::new(),
+    );
+    let hints = hints(&attempt, None);
+    let error = planner
+        .select(&grouped, capacity(6), &hints, &attempt, None)
+        .unwrap_err();
+    assert_unavailable(&error, "egress_pin_metadata_missing");
+    assert_eq!(
+        planner
+            .select(&legacy, capacity(6), &hints, &attempt, None)
+            .unwrap()
+            .position(),
+        0
+    );
+}
+
+#[tokio::test(start_paused = true)]
 async fn sticky_entries_expire_and_the_least_recently_used_entry_is_evicted() {
     let planner = EgressPlanner::new();
     let account = account(2);
@@ -764,8 +1089,7 @@ fn member_retry_leaves_fixed_account_and_opening_budget_to_the_coordinator() {
     let planner = EgressPlanner::new();
     let account = account(2);
     let required = Some(account.id().clone());
-    let id = ModelRequestId::new("req_fixed_egress").unwrap();
-    let request = RequestAttemptContext::new(id, ClientApiKeyId::new("key_egress").unwrap());
+    let request = request("req_fixed_egress");
     let first = context(
         request.clone(),
         1,
@@ -811,10 +1135,12 @@ fn member_retry_leaves_fixed_account_and_opening_budget_to_the_coordinator() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn pin_capacity_is_global_and_full_table_never_evicts_a_live_pin() {
+async fn pin_capacity_is_global_and_remembers_legacy_sends_across_an_overflow() {
     let planner = EgressPlanner::new();
     let accounts = [account(2), account_with_id("acct_egress_other", 2)];
     let cancellation = CancellationToken::new();
+    let key = ClientApiKeyId::new("key_egress").unwrap();
+    let batch_owner = metadata(&ModelRequestId::new("req_capacity_batch").unwrap(), &key);
     let oldest = attempt(0);
     let primary = planner
         .select(
@@ -829,8 +1155,9 @@ async fn pin_capacity_is_global_and_full_table_never_evicts_a_live_pin() {
     for index in 1..1_000_000 {
         let request = RequestAttemptContext::new(
             ModelRequestId::new(format!("req_capacity_{index}")).unwrap(),
-            ClientApiKeyId::new("key_egress").unwrap(),
-        );
+            key.clone(),
+        )
+        .with_lease_metadata(batch_owner.clone());
         let attempt = context(request, 1, None, cancellation.clone());
         drop(
             planner
@@ -844,7 +1171,8 @@ async fn pin_capacity_is_global_and_full_table_never_evicts_a_live_pin() {
                 .unwrap(),
         );
     }
-    let overflow = attempt(1);
+    let overflow_request = request("req_capacity_overflow");
+    let overflow = context(overflow_request.clone(), 1, None, CancellationToken::new());
     let error = planner
         .select(
             &accounts[0],
@@ -877,27 +1205,53 @@ async fn pin_capacity_is_global_and_full_table_never_evicts_a_live_pin() {
         )
         .unwrap();
     assert_eq!(legacy_outlet.position(), 0);
-    cancellation.cancel();
-    advance(Duration::from_secs(1)).await;
-    assert!(
-        planner
-            .select(
-                &accounts[1],
-                capacity(6),
-                &hints(&attempt(2), None),
-                &attempt(2),
-                None
-            )
-            .is_ok()
+    legacy_outlet.mark_possibly_sent();
+    drop((legacy_outlet, overflow));
+    drop(batch_owner);
+
+    // 每次只清扫有限条目，轮到有已结清请求的分片后重新获得容量
+    let newcomer = attempt(2);
+    let mut recovered = false;
+    for _ in 0..64 {
+        advance(Duration::from_secs(1)).await;
+        let result = planner.select(
+            &accounts[1],
+            capacity(6),
+            &hints(&newcomer, None),
+            &newcomer,
+            None,
+        );
+        match result {
+            Ok(_) => {
+                recovered = true;
+                break;
+            }
+            Err(error) => assert_unavailable(&error, "egress_pin_capacity"),
+        }
+    }
+    assert!(recovered);
+    let second = context(overflow_request.clone(), 2, None, CancellationToken::new());
+    let failed = planner
+        .select(&legacy, capacity(6), &hints(&second, None), &second, None)
+        .unwrap();
+    assert_eq!(failed.position(), 0);
+    assert!(!failed.possibly_sent());
+    planner.record_unreachable(
+        &legacy,
+        Some(second.request_id()),
+        EgressUse::Lease(&failed),
     );
+    drop((failed, second));
+
+    let third = context(overflow_request, 3, None, CancellationToken::new());
     let error = planner
         .select(
             &accounts[0],
             capacity(6),
-            &hints(&overflow, None),
-            &overflow,
+            &hints(&third, None),
+            &third,
             None,
         )
         .unwrap_err();
-    assert_unavailable(&error, "egress_pin_capacity");
+    assert_unavailable(&error, "egress_pinned_unavailable");
 }

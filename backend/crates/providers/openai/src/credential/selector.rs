@@ -1221,20 +1221,8 @@ impl CodexCredentialSelector {
                 .prepare_cyber_policy_scope(cyber_policy_session_key)
                 .await;
             let mut excluded = request.attempt.excluded_accounts().clone();
-            let egress = EgressPlanner::shared();
-            // 原生续接的连接归属在拿到账号后核实，选号时只跳过该归属账号的拨号冷却
-            let continuation_can_reuse =
-                request.attempt.continuation_attempt() == ContinuationAttempt::Native;
-            let egress_excluded = |account: &ProviderAccount| {
-                let check_cooldown =
-                    !continuation_can_reuse || continuation_account.as_ref() != Some(account.id());
-                egress.excludes_account(account, request.attempt, check_cooldown)
-            };
             for candidate in &candidates {
                 let account = &candidate.account;
-                if (account.egress().declared || !diagnostic) && egress_excluded(account) {
-                    excluded.insert(account.id().clone());
-                }
                 if !diagnostic && account.quota_paused() {
                     if follow_only
                         && binding
@@ -1267,6 +1255,30 @@ impl CodexCredentialSelector {
                     affinity.escape(AffinityEscapeReason::PinnedAccount);
                 }
             }
+            // 原生续接的连接归属在拿到账号后核实，选号时只跳过该归属账号的拨号冷却
+            let possible_owner = continuation_account
+                .as_ref()
+                .filter(|_| request.attempt.continuation_attempt() == ContinuationAttempt::Native);
+            let egress_excluded = EgressPlanner::shared().selection_exclusions(
+                candidates
+                    .iter()
+                    .map(|candidate| &candidate.account)
+                    .filter(|account| follow_only || !excluded.contains(account.id())),
+                request.attempt,
+                possible_owner,
+            );
+            let followed_account = binding
+                .as_ref()
+                .filter(|_| follow_only)
+                .map(ProviderSessionBinding::account_id);
+            let egress_retry_at = egress_excluded
+                .iter()
+                .filter(|(id, _)| {
+                    !excluded.contains(*id) && followed_account.is_none_or(|bound| bound == **id)
+                })
+                .filter_map(|(_, until)| *until)
+                .min();
+            excluded.extend(egress_excluded.keys().map(|&id| id.clone()));
             let mut shortest_retry = None;
             let mut busy_accounts = std::collections::BTreeSet::new();
             let binding_wait_error = |rejection| {
@@ -1343,8 +1355,10 @@ impl CodexCredentialSelector {
                 };
                 let mut wait_candidates = AccountSelector.wait_candidates(&candidates, &context);
                 if let Some(queued) = queued_account.as_ref() {
-                    if waiting.can_try(queued) && selection.is_some() {
-                        // 目标已有空位，恢复完整容量观测后再尝试准入
+                    if (waiting.can_try(queued) && selection.is_some())
+                        || (follow_only && egress_excluded.contains_key(queued))
+                    {
+                        // 恢复完整候选，重新检查准入容量和跟随会话可用出口
                         refresh_candidates = true;
                     } else if follow_only || wait_candidates.contains(queued) {
                         waiting
@@ -1433,14 +1447,20 @@ impl CodexCredentialSelector {
                     continue 'capacity;
                 }
                 let Some(selection) = selection else {
+                    let egress_retry = egress_retry_at
+                        .map(|until| until.saturating_duration_since(tokio::time::Instant::now()));
+                    if egress_retry == Some(Duration::ZERO) {
+                        continue 'capacity;
+                    }
                     if follow_only && let Some(binding) = binding.as_ref() {
                         // 整个候选池已经没有可用出口时，等待根线程迁移无法恢复本次选择
-                        if !candidates.is_empty()
-                            && candidates
-                                .iter()
-                                .all(|candidate| egress_excluded(&candidate.account))
-                        {
-                            return Err(CredentialSelectionError::NoEligibleCredential);
+                        if !candidates.is_empty() && egress_excluded.len() == candidates.len() {
+                            return Err(egress_retry.map_or(
+                                CredentialSelectionError::NoEligibleCredential,
+                                |retry| CredentialSelectionError::CapacityUnavailable {
+                                    retry_after: Some(retry),
+                                },
+                            ));
                         }
                         // 冷却、排除、停用或当前账号不在本次范围时也只等待根线程恢复或迁移
                         waiting
@@ -1486,6 +1506,7 @@ impl CodexCredentialSelector {
                     let quota_exhausted = !diagnostic
                         && statuses.next() == Some(AccountStatus::QuotaExhausted)
                         && statuses.all(|status| status == AccountStatus::QuotaExhausted);
+                    let shortest_retry = minimum_duration(shortest_retry, egress_retry);
                     return if !wait_candidates.is_empty() || shortest_retry.is_some() {
                         Err(CredentialSelectionError::CapacityUnavailable {
                             retry_after: shortest_retry,
@@ -2401,13 +2422,16 @@ pub struct CodexCredentialLease {
     // 已准入请求允许完成；只有中间件改变会话身份时才需要再次认领
     admitted_session: Option<ProviderSessionAffinityKey>,
     capacity: Option<AccountCapacitySnapshot>,
+    // 释放并发名额前先更新出口在途计数，下一次准入才能看到准确负载
     egress: LeaseEgress,
     guard: Box<dyn ProviderLeaseGuard>,
 }
 
 impl CodexCredentialLease {
     pub(crate) async fn release(self) -> Result<(), CredentialSelectionError> {
-        Ok(self.guard.release().await?)
+        let Self { egress, guard, .. } = self;
+        drop(egress);
+        Ok(guard.release().await?)
     }
 
     pub(crate) const fn transport(&self) -> super::ResponsesTransport {

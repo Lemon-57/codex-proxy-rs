@@ -28,6 +28,25 @@ fn declared_egress_requires_a_primary_even_with_routing_disabled() {
 }
 
 #[test]
+fn with_egress_declares_members_and_normalizes_their_order() {
+    let account = super::account("acct_unsorted_egress");
+    assert_eq!(account.clone().with_egress(EgressGroup::default()), account);
+
+    let first = EgressMember::new(1, OutboundProxy::parse("http://127.0.0.1:30001/").unwrap());
+    let second = EgressMember::new(2, OutboundProxy::parse("http://127.0.0.1:30002/").unwrap());
+    let sorted = account.clone().with_egress(EgressGroup {
+        declared: true,
+        members: Arc::from([first.clone(), second.clone()]),
+    });
+    let projected = account.with_egress(EgressGroup {
+        declared: false,
+        members: Arc::from([second, first]),
+    });
+    assert_eq!(projected, sorted);
+    assert!(projected.egress_blocked());
+}
+
+#[test]
 fn member_uses_its_dial_endpoint_and_redacts_the_proxy_url() {
     let url = "http://fixture-user:fixture-password@127.0.0.1:30002/";
     let proxy = OutboundProxy::parse(url)

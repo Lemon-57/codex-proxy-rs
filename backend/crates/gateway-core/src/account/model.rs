@@ -2,7 +2,7 @@
 
 use std::fmt;
 use std::num::{NonZeroU16, NonZeroU32, NonZeroU64};
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock};
 use std::time::{Duration, SystemTime};
 
 use serde_json::{Map, Value};
@@ -1030,8 +1030,15 @@ impl ProviderAccount {
     }
 
     #[must_use]
-    pub fn with_egress(mut self, egress: super::EgressGroup) -> Self {
-        self.egress = (egress.declared || !egress.members.is_empty()).then_some(egress);
+    pub fn with_egress(mut self, mut egress: super::EgressGroup) -> Self {
+        egress.declared |= !egress.members.is_empty();
+        if !egress
+            .members
+            .is_sorted_by_key(super::EgressMember::position)
+        {
+            Arc::make_mut(&mut egress.members).sort_by_key(super::EgressMember::position);
+        }
+        self.egress = egress.declared.then_some(egress);
         self
     }
 
