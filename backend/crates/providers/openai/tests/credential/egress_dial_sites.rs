@@ -68,11 +68,12 @@ fn proxy_reads_are_limited_to_registered_sites() {
                 ".personal_access_token_metadata(token, candidate.outbound_proxy.as_ref())", // 新账号 PAT 校验
                 ".with_outbound_proxy(candidate.outbound_proxy),", // 新账号导入
                 r#"account.outbound_proxy = if ["outboundProxyUrl", "outbound_proxy_url", "proxy_key"]"#, // 导入字段解析
+                ".outbound_proxy", // 拨号前检查导入代理是否落在附加出口保留段
             ],
         ),
         (
             "providers/openai/src/credential/egress.rs",
-            &["return attempt.excludes_proxy(account.outbound_proxy());"], // 无组账号的排除比较
+            &["} else if !diagnostic && attempt.excludes_proxy(account.outbound_proxy()) {"], // 无组账号的排除比较
         ),
         (
             "providers/openai/src/credential/oauth.rs",

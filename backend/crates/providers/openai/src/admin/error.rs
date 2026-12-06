@@ -60,6 +60,8 @@ pub(super) fn map_credential_admin_error(error: CodexCredentialAdminError) -> Pr
             }),
         ),
         Error::RefreshAmbiguous { .. } => (Kind::Ambiguous, "刷新结果未知，核对账号状态前请勿重试"),
+        // 与普通代理保留检查同一机器码，调用方按 message 区分
+        Error::EgressEndpointReserved => (Kind::Conflict, "egress_endpoint_reserved"),
     };
     let error = provider_admin_error(kind).with_public_message(public_message);
     match upstream_message {
@@ -97,6 +99,7 @@ pub(super) const fn credential_admin_error_code(error: &CodexCredentialAdminErro
         CodexCredentialAdminError::RefreshUnavailable => "refresh_unavailable",
         CodexCredentialAdminError::RefreshUpstream { .. } => "refresh_upstream_failed",
         CodexCredentialAdminError::RefreshAmbiguous { .. } => "refresh_ambiguous",
+        CodexCredentialAdminError::EgressEndpointReserved => "egress_endpoint_reserved",
     }
 }
 

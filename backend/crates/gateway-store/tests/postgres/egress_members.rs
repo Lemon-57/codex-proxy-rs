@@ -251,6 +251,44 @@ async fn hydration_keeps_members_in_all_account_reads_and_when_routing_is_off() 
     assert_eq!(details.egress_endpoints, endpoints);
     assert!(details.effective_outbound_proxy().is_none());
 
+    // 无组账号从真实行水合时不声明出口组，详情与列表都没有附加端点且主出口未阻断
+    let plain_id = ProviderAccountId::new("acct_egress_plain").unwrap();
+    seed(
+        &db.pool,
+        plain_id.as_str(),
+        "http://plain:plain-pass@127.0.0.1:28901/",
+    )
+    .await;
+    let plain = repository.get_account(&plain_id).await.unwrap().unwrap();
+    assert!(!plain.egress().declared && plain.egress().members.is_empty());
+    assert!(!plain.egress_blocked());
+    let record = store.load_account_record(&plain_id).await.unwrap().unwrap();
+    assert!(!record.egress_declared && record.egress_endpoints.is_empty());
+    assert!(!record.egress_primary_blocked());
+    let listed = store
+        .list_accounts(
+            AccountListQuery {
+                plan_type: None,
+                supplier: None,
+                page: 1,
+                page_size: PageSize::new(20).unwrap(),
+                provider_kind: Some(ProviderKind::new("openai").unwrap()),
+                group_filter: None,
+                search: None,
+                status: None,
+                sort: None,
+            },
+            Default::default(),
+        )
+        .await
+        .unwrap();
+    let row = listed
+        .items
+        .iter()
+        .find(|item| item.account.id == plain_id.as_str())
+        .unwrap();
+    assert!(!row.account.egress_declared && row.account.egress_endpoints.is_empty());
+
     db.close().await;
 }
 

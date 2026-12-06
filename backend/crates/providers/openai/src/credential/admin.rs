@@ -367,6 +367,8 @@ pub enum CodexCredentialAdminError {
     },
     #[error("Codex refresh send state is ambiguous")]
     RefreshAmbiguous { message: Option<String> },
+    #[error("Codex import proxy uses a reserved egress endpoint")]
+    EgressEndpointReserved,
 }
 
 impl CodexCredentialAdminError {
@@ -384,7 +386,8 @@ impl CodexCredentialAdminError {
             | Self::MissingRefreshToken
             | Self::RefreshLeaseUnavailable
             | Self::RefreshCredentialChanged
-            | Self::RefreshUnavailable => None,
+            | Self::RefreshUnavailable
+            | Self::EgressEndpointReserved => None,
         }
     }
 }
@@ -1144,6 +1147,16 @@ impl CodexCredentialAdminService {
         let candidates = parse_import_document(&payload, default_proxy)?;
         if candidates.is_empty() || candidates.len() > MAX_BATCH {
             return Err(CodexCredentialAdminError::InvalidInput);
+        }
+        // 换取令牌和 whoami 都会经导入代理出站，落在附加出口保留段时须在拨号前拒绝
+        if candidates.iter().any(|candidate| {
+            candidate
+                .outbound_proxy
+                .as_ref()
+                .and_then(gateway_admin::ports::store::reserved_egress_port)
+                .is_some()
+        }) {
+            return Err(CodexCredentialAdminError::EgressEndpointReserved);
         }
         let mut accounts = Vec::with_capacity(candidates.len());
         for candidate in candidates {
