@@ -421,6 +421,45 @@ fn downstream_websocket_keeps_an_available_binding_and_rebinds_after_failure() {
     );
 }
 
+#[test]
+fn a_downstream_websocket_without_continuation_state_moves_without_a_rebound() {
+    let planner = EgressPlanner::new();
+    let account = account(2);
+    let stateless = Locator {
+        owner: None,
+        downstream_has_state: false,
+    };
+    let sticky = Some(EgressStickyKey::DownstreamWebSocket("socket"));
+    let first = attempt(0);
+    let initial = planner
+        .select(
+            &account,
+            capacity(6),
+            &hints(&first, sticky),
+            &first,
+            Some(&stateless),
+        )
+        .unwrap();
+    assert_eq!(initial.position(), 0);
+    drop(initial);
+
+    planner.record_unreachable(&account, None, EgressUse::Fixed(account.outbound_proxy()));
+    let (next, trace) = traced_attempt("req_stateless_ws_binding");
+    let moved = planner
+        .select(
+            &account,
+            capacity(6),
+            &hints(&next, sticky),
+            &next,
+            Some(&stateless),
+        )
+        .unwrap();
+    assert_eq!(moved.position(), 1);
+    let event = &trace.snapshot().unwrap()["events"][0];
+    assert_eq!(event["stage"], "egress.selected");
+    assert_eq!(event["data"]["migrated"], true);
+}
+
 #[tokio::test(start_paused = true)]
 async fn downstream_websocket_survives_the_first_member_and_keeps_its_idle_binding() {
     let planner = EgressPlanner::new();
@@ -525,6 +564,48 @@ fn exact_owner_handoff_updates_downstream_sticky_and_an_older_pin_preserves_it()
         )
         .unwrap();
     assert_eq!(selected.position(), 1);
+}
+
+#[test]
+fn a_lost_owner_keeps_the_downstream_binding_on_its_current_outlet() {
+    let planner = EgressPlanner::new();
+    let account = account(2);
+    let sticky = Some(EgressStickyKey::DownstreamWebSocket("socket"));
+    let first = attempt(0);
+    let initial = planner
+        .select(&account, capacity(2), &hints(&first, sticky), &first, None)
+        .unwrap();
+    assert_eq!(initial.position(), 0);
+
+    // 旧响应只剩墓碑时仍按归属出口失败，但不能把会话的后续新链拉回该出口
+    let replay = attempt(1);
+    let lost = Locator {
+        downstream_has_state: true,
+        ..owner(&account, 1, EgressContinuationState::Lost)
+    };
+    let continued = planner
+        .select(
+            &account,
+            capacity(2),
+            &exact(&replay, sticky),
+            &replay,
+            Some(&lost),
+        )
+        .unwrap();
+    assert_eq!(continued.position(), 1);
+    drop(continued);
+
+    let next = attempt(2);
+    let selected = planner
+        .select(
+            &account,
+            capacity(2),
+            &hints(&next, sticky),
+            &next,
+            Some(&lost),
+        )
+        .unwrap();
+    assert_eq!(selected.position(), 0);
 }
 
 #[test]
@@ -918,6 +999,34 @@ async fn concurrent_failures_back_off_once_and_reused_owner_success_does_not_res
 }
 
 #[test]
+fn a_late_failure_from_an_older_dial_batch_still_moves_its_unsent_request() {
+    let planner = EgressPlanner::new();
+    let account = account(2);
+    let sticky = Some(EgressStickyKey::SessionAffinity("dial-batch"));
+    let late = attempt(0);
+    let stale = planner
+        .select(&account, capacity(6), &hints(&late, sticky), &late, None)
+        .unwrap();
+    let first = attempt(1);
+    let current = planner
+        .select(&account, capacity(6), &hints(&first, sticky), &first, None)
+        .unwrap();
+    assert_eq!((stale.position(), current.position()), (0, 0));
+
+    planner.record_unreachable(
+        &account,
+        Some(first.request_id()),
+        EgressUse::Lease(&current),
+    );
+    // 同批拨号已由首个反馈推进冷却，迟到失败只记录本请求的失败出口
+    planner.record_unreachable(&account, Some(late.request_id()), EgressUse::Lease(&stale));
+    let moved = planner
+        .select(&account, capacity(6), &hints(&late, None), &late, None)
+        .unwrap();
+    assert_eq!(moved.position(), 1);
+}
+
+#[test]
 fn client_checks_the_assignment_account_and_shares_its_send_marker() {
     let planner = EgressPlanner::new();
     let account = account(2);
@@ -1016,6 +1125,80 @@ async fn sticky_entries_expire_and_the_least_recently_used_entry_is_evicted() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn an_expired_session_binding_is_not_reported_as_a_migration() {
+    let planner = EgressPlanner::new();
+    let account = account_with_id("acct_egress_expired_migration", 2);
+    let held = fresh(&planner, &account, 6, 0, Some("expiring"));
+    assert_eq!(held.position(), 0);
+    advance(Duration::from_secs(30 * 60)).await;
+
+    let (next, trace) = traced_attempt("req_expired_session_binding");
+    let selected = planner
+        .select(
+            &account,
+            capacity(6),
+            &hints(&next, Some(EgressStickyKey::SessionAffinity("expiring"))),
+            &next,
+            None,
+        )
+        .unwrap();
+    assert_eq!(selected.position(), 1);
+    assert_eq!(
+        trace.snapshot().unwrap()["events"][0]["data"]["migrated"],
+        false
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_active_account_drops_expired_sticky_entries_on_selection_and_sweep() {
+    let planner = EgressPlanner::new();
+    let account = account_with_id("acct_egress_sticky_expiry", 2);
+    let sticky_entries = |planner: &EgressPlanner| {
+        planner
+            .retained_state(account.id())
+            .map(|(_, sticky)| sticky)
+    };
+    // 在途请求让账号保持活跃，只能靠过期清理回收旧绑定
+    let held = fresh(&planner, &account, 0, 0, None);
+    for index in 1..=100 {
+        drop(fresh(
+            &planner,
+            &account,
+            0,
+            index,
+            Some(&format!("expired-{index}")),
+        ));
+    }
+    assert_eq!(sticky_entries(&planner), Some(100));
+    advance(Duration::from_secs(30 * 60)).await;
+    drop(fresh(&planner, &account, 0, 101, Some("live")));
+    assert_eq!(sticky_entries(&planner), Some(1));
+
+    for index in 102..=150 {
+        drop(fresh(
+            &planner,
+            &account,
+            0,
+            index,
+            Some(&format!("later-{index}")),
+        ));
+    }
+    assert_eq!(sticky_entries(&planner), Some(50));
+    advance(Duration::from_secs(30 * 60)).await;
+    // 不再访问该账号，由全局清扫逐个分片回收过期条目
+    let driver = account_with_id("acct_egress_sticky_sweep_driver", 2);
+    for index in 151..=250 {
+        advance(Duration::from_secs(1)).await;
+        drop(fresh(&planner, &driver, 0, index, None));
+        if sticky_entries(&planner) == Some(0) {
+            break;
+        }
+    }
+    assert_eq!(sticky_entries(&planner), Some(0));
+    drop(held);
+}
+
+#[tokio::test(start_paused = true)]
 async fn an_idle_account_with_a_finished_request_restarts_with_empty_counters() {
     let planner = EgressPlanner::new();
     let account = account(2);
@@ -1060,6 +1243,39 @@ async fn an_idle_account_with_a_finished_request_restarts_with_empty_counters() 
     // 全局轮询尚未再运行，回访账号时也应兑现空闲回收
     advance(Duration::from_millis(500)).await;
     assert_eq!(fresh(&planner, &account, 4, 2, None).position(), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_backlog_larger_than_one_sweep_is_reclaimed_in_consecutive_short_rounds() {
+    let planner = EgressPlanner::new();
+    let account = account_with_id("acct_egress_pin_backlog", 2);
+    let pins = |planner: &EgressPlanner| planner.retained_state(account.id()).map(|(pins, _)| pins);
+    for index in 0..5000 {
+        drop(fresh(&planner, &account, 0, index, None));
+    }
+    assert_eq!(pins(&planner), Some(5000));
+    advance(Duration::from_secs(30 * 60)).await;
+
+    let driver = account_with_id("acct_egress_pin_backlog_driver", 2);
+    let mut request = 5000;
+    let mut sweep = |planner: &EgressPlanner| {
+        request += 1;
+        drop(fresh(planner, &driver, 0, request, None));
+    };
+    // 单轮最多回收 2048 个钉住，未扫完的账号须在下一轮短间隔内续扫
+    for _ in 0..100 {
+        advance(Duration::from_secs(1)).await;
+        sweep(&planner);
+        if pins(&planner) != Some(5000) {
+            break;
+        }
+    }
+    assert!(pins(&planner).is_some_and(|pins| pins < 5000));
+    for _ in 0..2 {
+        advance(Duration::from_millis(10)).await;
+        sweep(&planner);
+    }
+    assert_eq!(pins(&planner), None);
 }
 
 #[tokio::test]

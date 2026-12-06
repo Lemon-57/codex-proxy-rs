@@ -10,8 +10,9 @@ use std::{
 use gateway_core::{
     account::{
         AccountFeedbackStats, EgressGroup, EgressMember, OutboundProxy, ProviderAccount,
-        ProviderAccountStore as _,
+        ProviderAccountStore as _, QuotaAccessChange, QuotaEvidence, QuotaState,
     },
+    concurrency::ConcurrencyQueuePolicy,
     engine::{
         AccountAttemptContext, AttemptContext, RequestAttemptContext,
         continuation::{ContinuationBinding, NativeContinuationPin, PreviousResponseId},
@@ -420,13 +421,13 @@ async fn ungrouped_accounts_keep_legacy_selection_with_planner_state() {
     );
 }
 
-#[tokio::test(start_paused = true)]
-async fn follow_only_returns_without_queuing_when_the_bound_pool_is_cooling() {
-    let store = Arc::new(MemoryAccountStore::default());
-    let account = seed(&store, "acct_egress_follow_only", true, group()).await;
-    let leases = Arc::new(TestLeaseCoordinator::default());
-    let affinity = Arc::new(MemorySessionAffinity::default());
-    let selector = super::selector_with_affinity(&store, leases.clone(), affinity.clone());
+/// 经完整 Provider 入口执行，会话子线程只跟随父线程已绑定的账号
+fn session_provider(
+    store: &Arc<MemoryAccountStore>,
+    leases: Arc<TestLeaseCoordinator>,
+    affinity: Arc<MemorySessionAffinity>,
+) -> Arc<CodexProvider> {
+    let selector = super::selector_with_affinity(store, leases, affinity);
     let base_url = "http://127.0.0.1:9".to_owned();
     let http = reqwest::Client::builder().no_proxy().build().unwrap();
     let profile = CodexWireProfileState::new(CodexWireProfile::default());
@@ -446,7 +447,7 @@ async fn follow_only_returns_without_queuing_when_the_bound_pool_is_cooling() {
         Arc::new(MemoryCooldownPort::new()),
         runtime_policy(),
     ));
-    let provider = Arc::new(
+    Arc::new(
         CodexProvider::new(
             Arc::new(selector),
             catalog,
@@ -459,54 +460,90 @@ async fn follow_only_returns_without_queuing_when_the_bound_pool_is_cooling() {
             0,
         )
         .unwrap(),
+    )
+}
+
+fn session_request(thread: &str, accounts: &[&ProviderAccount]) -> ProviderRequest {
+    let body = json!({"model":"gpt-5.4", "input":"fixture", "client_metadata": {"session_id":"parent", "thread_id":thread}});
+    let payload =
+        ProtocolPayload::json_object("openai", body.as_object().unwrap().clone()).unwrap();
+    let operation = Operation::Generate(GenerateRequest::from_protocol_payload(payload));
+    let provider = accounts[0].provider().clone();
+    let model = ProviderModel::new(
+        provider.clone(),
+        UpstreamModelId::new("gpt-5.4").unwrap(),
+        ModelCapabilities::new(BTreeSet::from([operation.kind()]), Some(32_000))
+            .with_upstream_feature_validation(),
     );
-    let planned = |thread: &str| {
-        let body = json!({"model":"gpt-5.4", "input":"fixture", "client_metadata": {"session_id":"parent", "thread_id":thread}});
-        let payload =
-            ProtocolPayload::json_object("openai", body.as_object().unwrap().clone()).unwrap();
-        let operation = Operation::Generate(GenerateRequest::from_protocol_payload(payload));
-        let model = ProviderModel::new(
-            account.provider().clone(),
-            UpstreamModelId::new("gpt-5.4").unwrap(),
-            ModelCapabilities::new(BTreeSet::from([operation.kind()]), Some(32_000))
-                .with_upstream_feature_validation(),
-        );
-        let snapshot = RuntimeSnapshot::new(
-            ConfigRevision::new(1).unwrap(),
-            gateway_core::settings::SettingsValues::new(2, "smart", Default::default(), None, None),
-            vec![account.provider().clone()],
-            vec![model],
-            vec![],
+    let snapshot = RuntimeSnapshot::new(
+        ConfigRevision::new(1).unwrap(),
+        gateway_core::settings::SettingsValues::new(2, "smart", Default::default(), None, None),
+        vec![provider],
+        vec![model],
+        vec![],
+    )
+    .unwrap();
+    let plan = snapshot
+        .plan(
+            &PublicModelId::new("gpt-5.4").unwrap(),
+            &operation,
+            scope(accounts),
+            &RoutingContext::default(),
         )
         .unwrap();
-        let plan = snapshot
-            .plan(
-                &PublicModelId::new("gpt-5.4").unwrap(),
-                &operation,
-                scope(&[&account]),
-                &RoutingContext::default(),
-            )
-            .unwrap();
-        ProviderRequest::new(operation, plan.candidates()[0].clone())
-    };
-    let root = ordinary(request("req_egress_follow_root"), &[&account]);
+    ProviderRequest::new(operation, plan.candidates()[0].clone())
+}
+
+/// 子线程允许排队等待父线程账号，用于观察等待期间的重查范围
+fn queued(request: RequestAttemptContext, accounts: &[&ProviderAccount]) -> AttemptContext {
+    AttemptContext::new(
+        request,
+        NonZeroU32::MIN,
+        SystemTime::now() + Duration::from_secs(60),
+        account_policy().with_queue(ConcurrencyQueuePolicy {
+            max_waiting: 10,
+            timeout: Duration::from_secs(3),
+        }),
+        AccountAttemptContext::default().with_account_scope(scope(accounts)),
+        None,
+        CancellationToken::new(),
+    )
+}
+
+/// 父线程在单账号范围内建立绑定，子线程随后可在更大的范围内跟随该账号
+async fn bind_parent(provider: &Arc<CodexProvider>, account: &ProviderAccount, id: &str) {
+    let root = ordinary(request(id), &[account]);
     let stream = provider
         .clone()
-        .execute(planned("parent"), root)
+        .execute(session_request("parent", &[account]), root)
         .await
         .unwrap();
-    assert_eq!(affinity.binding_count(), 1);
     drop(stream);
-    for id in ["req_follow_cool_main", "req_follow_cool_member"] {
-        let failure = ordinary(request(id), &[&account]);
-        let assignment = plan(&account, &failure);
-        fail(&account, &failure, &assignment);
+}
+
+fn cool_both_outlets(account: &ProviderAccount, prefix: &str) {
+    for outlet in ["primary", "member"] {
+        let failure = ordinary(request(format!("{prefix}_{outlet}")), &[account]);
+        let assignment = plan(account, &failure);
+        fail(account, &failure, &assignment);
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn follow_only_returns_without_queuing_when_the_bound_pool_is_cooling() {
+    let store = Arc::new(MemoryAccountStore::default());
+    let account = seed(&store, "acct_egress_follow_only", true, group()).await;
+    let leases = Arc::new(TestLeaseCoordinator::default());
+    let affinity = Arc::new(MemorySessionAffinity::default());
+    let provider = session_provider(&store, leases.clone(), affinity.clone());
+    bind_parent(&provider, &account, "req_egress_follow_root").await;
+    assert_eq!(affinity.binding_count(), 1);
+    cool_both_outlets(&account, "req_follow_cool");
 
     let child = ordinary(request("req_egress_follow_child"), &[&account]);
     let outcome = tokio::time::timeout(
         Duration::from_secs(1),
-        provider.execute(planned("child"), child),
+        provider.execute(session_request("child", &[&account]), child),
     )
     .await
     .expect("follow-only egress rejection must not queue");
@@ -518,4 +555,88 @@ async fn follow_only_returns_without_queuing_when_the_bound_pool_is_cooling() {
     assert_eq!(error.retry_after(), Some(Duration::from_secs(30)));
     assert!(error.retry_is_prohibited());
     assert_eq!(leases.requests.lock().unwrap().len(), 1);
+}
+
+// 等待队列按真实时间重查，本用例不暂停时钟
+#[tokio::test]
+async fn a_waiting_child_reloads_the_pool_once_while_its_bound_outlets_cool() {
+    for cooling in [true, false] {
+        let store = Arc::new(MemoryAccountStore::default());
+        let bound = seed(
+            &store,
+            &format!("acct_egress_wait_bound_{cooling}"),
+            true,
+            group(),
+        )
+        .await;
+        let spare = seed(
+            &store,
+            &format!("acct_egress_wait_spare_{cooling}"),
+            true,
+            EgressGroup::default(),
+        )
+        .await;
+        let affinity = Arc::new(MemorySessionAffinity::default());
+        let provider = session_provider(
+            &store,
+            Arc::new(TestLeaseCoordinator::default()),
+            affinity.clone(),
+        );
+        bind_parent(
+            &provider,
+            &bound,
+            &format!("req_egress_wait_root_{cooling}"),
+        )
+        .await;
+        assert_eq!(affinity.binding_count(), 1);
+        let child_request = request(format!("req_egress_wait_child_{cooling}"));
+        if cooling {
+            cool_both_outlets(&bound, &format!("req_egress_wait_cool_{cooling}"));
+        } else {
+            // 本请求经主出口可能已发送后拨号失败，本 attempt 内该账号不会恢复
+            let earlier = ordinary(child_request.clone(), &[&bound]);
+            let pinned = plan(&bound, &earlier);
+            pinned.mark_possibly_sent();
+            fail(&bound, &earlier, &pinned);
+        }
+
+        let accounts = [&bound, &spare];
+        let child = queued(child_request, &accounts);
+        let (full, single) = (store.provider_list_reads(), store.account_reads());
+        let waiting = tokio::time::timeout(
+            Duration::from_millis(700),
+            provider.execute(session_request("child", &accounts), child),
+        )
+        .await;
+        assert!(waiting.is_err(), "cooling={cooling}");
+        // 首轮读取完整候选池；冷却只再展开一次，排除不展开，其余重查只读排队账号
+        assert_eq!(
+            store.provider_list_reads() - full,
+            1 + usize::from(cooling),
+            "cooling={cooling}"
+        );
+        assert!(store.account_reads() - single >= 4, "cooling={cooling}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn quota_exhaustion_is_reported_instead_of_an_egress_retry() {
+    let store = Arc::new(MemoryAccountStore::default());
+    let account = seed(&store, "acct_egress_selection_exhausted", true, group()).await;
+    cool_both_outlets(&account, "req_exhausted_cool");
+    let stored = store.account(account.id().as_str()).unwrap();
+    store
+        .apply_quota_access(QuotaAccessChange {
+            account_id: account.id().clone(),
+            expected_revision: stored.revision(),
+            state: QuotaState::exhausted(QuotaEvidence::UsageLimitReached, SystemTime::now(), None),
+        })
+        .await
+        .unwrap();
+    let selector = super::selector(&store, Arc::new(TestLeaseCoordinator::default()));
+    let next = ordinary(request("req_egress_exhausted_cooling"), &[&account]);
+    assert!(matches!(
+        select(&selector, &next).await,
+        Err(CredentialSelectionError::QuotaExhausted)
+    ));
 }

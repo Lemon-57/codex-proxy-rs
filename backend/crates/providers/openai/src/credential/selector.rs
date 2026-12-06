@@ -835,6 +835,7 @@ impl CodexCredentialSelector {
         };
         let mut refresh_candidates = false;
         let mut queued_binding = None;
+        let mut refreshed_waiting_egress = false;
         let mut snapshot_retries = 0;
         'capacity: loop {
             let binding = if let Some(key) = binding_key {
@@ -1271,14 +1272,8 @@ impl CodexCredentialSelector {
                 .as_ref()
                 .filter(|_| follow_only)
                 .map(ProviderSessionBinding::account_id);
-            let egress_retry_at = egress_excluded
-                .iter()
-                .filter(|(id, _)| {
-                    !excluded.contains(*id) && followed_account.is_none_or(|bound| bound == **id)
-                })
-                .filter_map(|(_, until)| *until)
-                .min();
-            excluded.extend(egress_excluded.keys().map(|&id| id.clone()));
+            let mut scheduling_excluded = excluded.clone();
+            scheduling_excluded.extend(egress_excluded.keys().map(|&id| id.clone()));
             let mut shortest_retry = None;
             let mut busy_accounts = std::collections::BTreeSet::new();
             let binding_wait_error = |rejection| {
@@ -1309,7 +1304,7 @@ impl CodexCredentialSelector {
                 let mut context = AccountSelectionContext {
                     policy: policy.clone(),
                     now: SystemTime::now(),
-                    excluded_accounts: excluded.clone(),
+                    excluded_accounts: scheduling_excluded.clone(),
                     busy_accounts: busy_accounts.clone(),
                     preferred_account: preferred.clone(),
                     preferred_account_overrides_weight: true,
@@ -1355,10 +1350,14 @@ impl CodexCredentialSelector {
                 };
                 let mut wait_candidates = AccountSelector.wait_candidates(&candidates, &context);
                 if let Some(queued) = queued_account.as_ref() {
-                    if (waiting.can_try(queued) && selection.is_some())
-                        || (follow_only && egress_excluded.contains_key(queued))
+                    if waiting.can_try(queued) && selection.is_some() {
+                        refresh_candidates = true;
+                    } else if follow_only
+                        && !refreshed_waiting_egress
+                        && matches!(egress_excluded.get(queued), Some(Some(_)))
                     {
-                        // 恢复完整候选，重新检查准入容量和跟随会话可用出口
+                        // 冷却期间只展开一次候选池，其余重查仍只读取排队账号
+                        refreshed_waiting_egress = true;
                         refresh_candidates = true;
                     } else if follow_only || wait_candidates.contains(queued) {
                         waiting
@@ -1396,7 +1395,7 @@ impl CodexCredentialSelector {
                     if follow_only
                         && preferred.is_some_and(|account| {
                             context.excluded_accounts.contains(account)
-                                && !excluded.contains(account)
+                                && !scheduling_excluded.contains(account)
                         })
                     {
                         return Err(CredentialSelectionError::PolicyFiltered);
@@ -1447,6 +1446,36 @@ impl CodexCredentialSelector {
                     continue 'capacity;
                 }
                 let Some(selection) = selection else {
+                    // 临时出口冷却不改变额度等账号级阻断的归类
+                    let mut egress_retry_at: Option<tokio::time::Instant> = None;
+                    let statuses = candidates.iter().filter_map(|candidate| {
+                        let id = candidate.account.id();
+                        if followed_account.is_some_and(|bound| bound != id) {
+                            return None;
+                        }
+                        let cooling = egress_excluded.get(id).copied().flatten();
+                        if context.excluded_accounts.contains(id)
+                            && (cooling.is_none() || excluded.contains(id))
+                        {
+                            return None;
+                        }
+                        let status = candidate
+                            .account
+                            .status_projection(context.now, candidate.signals.cooldown)
+                            .status;
+                        if status == AccountStatus::Normal
+                            && let Some(until) = cooling
+                        {
+                            egress_retry_at =
+                                Some(egress_retry_at.map_or(until, |previous| previous.min(until)));
+                        }
+                        Some(status)
+                    });
+                    let quota_exhausted = statuses
+                        .map(|status| status == AccountStatus::QuotaExhausted)
+                        .reduce(|all, exhausted| all && exhausted)
+                        == Some(true)
+                        && !diagnostic;
                     let egress_retry = egress_retry_at
                         .map(|until| until.saturating_duration_since(tokio::time::Instant::now()));
                     if egress_retry == Some(Duration::ZERO) {
@@ -1455,6 +1484,9 @@ impl CodexCredentialSelector {
                     if follow_only && let Some(binding) = binding.as_ref() {
                         // 整个候选池已经没有可用出口时，等待根线程迁移无法恢复本次选择
                         if !candidates.is_empty() && egress_excluded.len() == candidates.len() {
+                            if quota_exhausted {
+                                return Err(CredentialSelectionError::QuotaExhausted);
+                            }
                             return Err(egress_retry.map_or(
                                 CredentialSelectionError::NoEligibleCredential,
                                 |retry| CredentialSelectionError::CapacityUnavailable {
@@ -1492,20 +1524,6 @@ impl CodexCredentialSelector {
                     }
                     // 只判断本次账号范围；空池、认证失效和租约失败不能伪装成额度耗尽
                     // 策略排除与临时容量阻塞分开，保留繁忙账号的可恢复语义
-                    let mut statuses = candidates
-                        .iter()
-                        .filter(|candidate| {
-                            !context.excluded_accounts.contains(candidate.account.id())
-                        })
-                        .map(|candidate| {
-                            candidate
-                                .account
-                                .status_projection(context.now, candidate.signals.cooldown)
-                                .status
-                        });
-                    let quota_exhausted = !diagnostic
-                        && statuses.next() == Some(AccountStatus::QuotaExhausted)
-                        && statuses.all(|status| status == AccountStatus::QuotaExhausted);
                     let shortest_retry = minimum_duration(shortest_retry, egress_retry);
                     return if !wait_candidates.is_empty() || shortest_retry.is_some() {
                         Err(CredentialSelectionError::CapacityUnavailable {

@@ -35,6 +35,7 @@ const SHARD_COUNT: usize = 64;
 const PIN_LIMIT: usize = 1_000_000;
 const STICKY_LIMIT: usize = 4096;
 const IDLE_TTL: Duration = Duration::from_secs(30 * 60);
+// 上游 WS 的 max_age_ms 必须不超过 60 分钟，避免续接连接比粘滞绑定活得更久
 const DOWNSTREAM_STICKY_TTL: Duration = Duration::from_secs(60 * 60);
 const CLEANUP_INTERVAL: Duration = Duration::from_secs(1);
 const FULL_CLEANUP_INTERVAL: Duration = Duration::from_millis(10);
@@ -257,6 +258,7 @@ impl EgressPlanner {
             }),
             _ => false,
         };
+        let owner_state = owner.as_ref().map(|(_, state)| *state);
         let owner = owner
             .map(|(key, _)| {
                 routes
@@ -278,6 +280,7 @@ impl EgressPlanner {
             .entry(account.id().clone())
             .or_insert_with(|| AccountState::new(now));
         account_state.update_routes(&routes);
+        account_state.expire_sticky(now);
 
         let pin = account_state.pins.get(hints.request_id);
         // 满表时无组请求仍走主出口，同分片无法证明早于溢出的请求从未发送
@@ -362,9 +365,13 @@ impl EgressPlanner {
         if let Some(cursor) = cursor {
             account_state.cursor = cursor;
         }
-        if let Some(key) = sticky_key {
-            // 下游接手续接连接后，下一轮新链跟随该连接所在的出口
-            let keep_existing = forced_route.is_some() && !(owner.is_some() && key.is_downstream());
+        if let Some(key) = sticky_key
+            && !(key.is_downstream() && owner_state == Some(EgressContinuationState::Lost))
+        {
+            // 仅接手存活的续接连接时，下游后续新链跟随该连接所在的出口
+            let live_handoff =
+                key.is_downstream() && owner_state == Some(EgressContinuationState::Live);
+            let keep_existing = forced_route.is_some() && !live_handoff;
             account_state.bind_sticky(key, route.endpoint.as_ref(), keep_existing, now);
         }
         let trace = attempt.trace();
@@ -401,6 +408,7 @@ impl EgressPlanner {
     }
 
     /// 只接收代理 TCP 拨号不可达，每份分配只结算一次，发送事实按请求和账号累计
+    /// 调用前，本 attempt 的所有发送路径必须已结束，包括同一 attempt 的传输回落
     pub fn record_unreachable(
         &self,
         account: &ProviderAccount,
@@ -493,6 +501,18 @@ impl EgressPlanner {
             endpoint_state.cooldown_until = None;
         }
         account_state.last_used = Instant::now();
+    }
+
+    /// 账号在本进程保留的钉住数和粘滞条目数，账号状态已回收时为空
+    /// 只供资源回收测试观察，不参与调度
+    #[doc(hidden)]
+    #[must_use]
+    pub fn retained_state(&self, account: &ProviderAccountId) -> Option<(usize, usize)> {
+        let state = lock(self.shard(account));
+        state
+            .accounts
+            .get(account)
+            .map(|account| (account.pins.len(), account.sticky.len()))
     }
 
     /// 只读初筛按分片批量查看候选，精确续接在选定账号后核实连接归属
@@ -699,23 +719,21 @@ impl EgressPlanner {
         if now < cleanup.next {
             return;
         }
-        // 满表时加快轮询，单次清扫的账号和钉住数仍有上限
-        let interval = if self.pin_count.load(Ordering::Relaxed) == PIN_LIMIT {
-            FULL_CLEANUP_INTERVAL
-        } else {
-            CLEANUP_INTERVAL
-        };
-        cleanup.next = now + interval;
+        // 满表或本轮预算用完时加快轮询，仍从断点继续清扫
+        let was_full = self.pin_count.load(Ordering::Relaxed) == PIN_LIMIT;
         let mut shard = lock(&self.shards[cleanup.shard]);
         let wall_time = SystemTime::now();
         let mut pin_budget = CLEANUP_PIN_BATCH;
+        let mut finished_shard = false;
         for _ in 0..CLEANUP_ACCOUNT_BATCH {
             let bound = cleanup.account_after.as_ref().map_or(Unbounded, Excluded);
             let Some((id, account)) = shard.accounts.range_mut((bound, Unbounded)).next() else {
                 cleanup.account_after = None;
                 cleanup.shard = (cleanup.shard + 1) % SHARD_COUNT;
+                finished_shard = true;
                 break;
             };
+            account.expire_sticky(now);
             let visited = self.reap_pins(account, wall_time, pin_budget);
             if visited == pin_budget {
                 break;
@@ -727,6 +745,12 @@ impl EgressPlanner {
             }
             cleanup.account_after = Some(id);
         }
+        cleanup.next = now
+            + if was_full || !finished_shard {
+                FULL_CLEANUP_INTERVAL
+            } else {
+                CLEANUP_INTERVAL
+            };
     }
 
     fn reap_pins(&self, account: &mut AccountState, now: SystemTime, limit: usize) -> usize {
@@ -888,6 +912,17 @@ impl AccountState {
         });
     }
 
+    fn expire_sticky(&mut self, now: Instant) {
+        // 混合 TTL 时，仍有效的尾项可能挡住较新的过期项，读取时也要检查 TTL
+        while self
+            .sticky
+            .peek_lru()
+            .is_some_and(|(key, binding)| binding.expired(key, now))
+        {
+            self.sticky.pop_lru();
+        }
+    }
+
     fn bind_sticky(
         &mut self,
         key: StickyKey,
@@ -895,6 +930,7 @@ impl AccountState {
         keep_existing: bool,
         now: Instant,
     ) {
+        self.expire_sticky(now);
         if keep_existing
             && self
                 .sticky
@@ -926,15 +962,17 @@ impl AccountState {
         if eligible.is_empty() {
             return Err(pool_unavailable());
         }
-        let previous = sticky.and_then(|key| self.sticky.peek(key).map(|binding| (key, binding)));
-        let bound = previous
-            .filter(|(key, binding)| !binding.expired(key, now))
-            .and_then(|(_, binding)| {
-                eligible
-                    .iter()
-                    .copied()
-                    .find(|route| *route.endpoint == binding.endpoint)
-            });
+        let previous = sticky.and_then(|key| {
+            self.sticky
+                .peek(key)
+                .filter(|binding| !binding.expired(key, now))
+        });
+        let bound = previous.and_then(|binding| {
+            eligible
+                .iter()
+                .copied()
+                .find(|route| *route.endpoint == binding.endpoint)
+        });
         if preserve_sticky && let Some(route) = bound {
             return Ok(Choice::stay(route));
         }
@@ -958,9 +996,8 @@ impl AccountState {
         if let Some(route) = bound.filter(|_| inflight(target) > cap - delta) {
             return Ok(Choice::stay(route));
         }
-        let migrated = previous.is_some_and(|(_, binding)| binding.endpoint != *target.endpoint);
-        let rebound = bound.is_none()
-            && (preserve_sticky || previous.is_some_and(|(key, _)| key.is_downstream()));
+        let migrated = previous.is_some_and(|binding| binding.endpoint != *target.endpoint);
+        let rebound = bound.is_none() && preserve_sticky;
         Ok(Choice {
             route: target,
             migrated,
