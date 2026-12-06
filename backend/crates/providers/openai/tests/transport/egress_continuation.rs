@@ -457,7 +457,11 @@ fn provider_continuation(request_id: &str, response_id: &str) -> AttemptContext 
         ProviderAccountId::new(PROVIDER_ACCOUNT).unwrap(),
     );
     AttemptContext::new(
-        RequestAttemptContext::new(ModelRequestId::new(request_id).unwrap(), key),
+        RequestAttemptContext::new(ModelRequestId::new(request_id).unwrap(), key)
+            .with_lease_metadata(crate::support::request_lease_metadata(
+                request_id,
+                PROVIDER_CLIENT_KEY,
+            )),
         NonZeroU32::MIN,
         SystemTime::now() + WAIT,
         account_policy(),
@@ -603,6 +607,9 @@ async fn provider_locates_the_live_owner_before_binding_its_egress_client() {
     .await
     .unwrap();
     assert_no_dial(&member).await;
+    // 复用已定位的续接连接不构成拨号恢复证据，成员冷却保持
+    let after = initialized_attempt_context("req_fresh_after_owner_success", PROVIDER_ACCOUNT);
+    assert_eq!(reserve_egress(&account, &after).unwrap().position(), 0);
 
     set_egress_members(&store, PROVIDER_ACCOUNT, []).await;
     let mut removed = provider

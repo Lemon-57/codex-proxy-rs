@@ -3,7 +3,8 @@
 //! 通话引导（`POST /v1/live`）复用 Provider HTTP 端点通道：Core 路由按客户端
 //! Key 的账号范围选路，Provider 把固定端点 `codex/realtime/calls` 映射到
 //! Codex backend，并把成功响应 `Location` 里的 call id 登记到进程内注册表
-//! 后续 sideband / hangup 由 [`CodexLiveGateway`] 复核账号与创建通话时的主出口
+//! 后续 sideband / hangup 由 [`CodexLiveGateway`] 复核账号；创建时或当前有组的账号
+//! 还须沿用创建通话时的主出口
 //! 音频由客户端与上游直传，不经过网关
 
 use std::collections::HashMap;
@@ -187,7 +188,8 @@ impl CodexLiveRegistry {
         entries.remove(call_id);
     }
 
-    /// hangup 允许在 sideband 已连接时查询归属，随后仍须复核当前凭据和主出口
+    /// hangup 允许在 sideband 已连接时查询归属，随后仍须复核当前凭据
+    /// 创建时或当前有组的账号还须复核创建通话时的主出口
     fn peek_owner(
         &self,
         call_id: &str,

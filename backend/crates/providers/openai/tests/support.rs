@@ -1908,3 +1908,18 @@ impl ProviderCooldownPort for MemoryCooldownPort {
         })
     }
 }
+
+/// 生产请求经 coordinator 携带租约元数据，有组账号的出口钉住以它为归属
+pub(crate) fn request_lease_metadata(
+    request_id: &str,
+    client_key_id: &str,
+) -> Arc<gateway_core::provider_ports::ProviderLeaseMetadata> {
+    Arc::new(gateway_core::provider_ports::ProviderLeaseMetadata {
+        request_id: request_id.to_owned(),
+        client_key_id: ClientApiKeyId::new(client_key_id).expect("client key id"),
+        client_key_name: None,
+        model: None,
+        client_ip: None,
+        started_at: SystemTime::now(),
+    })
+}

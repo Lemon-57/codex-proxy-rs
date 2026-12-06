@@ -27,7 +27,7 @@ use tokio::time::Instant;
 
 use crate::transport::client::{CodexBackendClient, CodexClientError, account_egress_key};
 pub use crate::transport::client::{
-    EgressContinuationLocator, EgressContinuationState, dial_proxy,
+    EgressContinuationLocator, EgressContinuationState, EgressSendMarker, dial_proxy,
 };
 use crate::transport::tls::CustomCaError;
 
@@ -65,7 +65,7 @@ pub struct EgressAssignment {
     position: u16,
     endpoint: Option<ProxyEndpoint>,
     in_flight: Option<EgressInFlightGuard>,
-    possibly_sent: Arc<AtomicBool>,
+    send_marker: EgressSendMarker,
 }
 
 impl EgressAssignment {
@@ -94,7 +94,7 @@ impl EgressAssignment {
             position,
             endpoint,
             in_flight: None,
-            possibly_sent: Arc::default(),
+            send_marker: EgressSendMarker::default(),
         }
     }
 
@@ -114,12 +114,18 @@ impl EgressAssignment {
     }
 
     pub fn mark_possibly_sent(&self) {
-        self.possibly_sent.store(true, Ordering::Release);
+        self.send_marker.mark();
     }
 
     #[must_use]
     pub fn possibly_sent(&self) -> bool {
-        self.possibly_sent.load(Ordering::Acquire)
+        self.send_marker.is_marked()
+    }
+
+    /// 判断标记是否属于本份分配，借用已绑定的 client 前据此排除别处构建的 client
+    #[must_use]
+    pub fn owns_send_marker(&self, marker: &EgressSendMarker) -> bool {
+        self.send_marker.is_same(marker)
     }
 
     fn belongs_to(&self, account: &ProviderAccount) -> bool {
@@ -147,7 +153,7 @@ impl CodexBackendClient {
         self.for_account_proxy(
             account,
             assignment.proxy(),
-            Some(Arc::clone(&assignment.possibly_sent)),
+            Some(assignment.send_marker.clone()),
         )
     }
 }
@@ -704,7 +710,7 @@ impl EgressPlanner {
             pool,
             epoch: endpoint.epoch,
             reuses_owner,
-            possibly_sent: Arc::clone(&assignment.possibly_sent),
+            send_marker: assignment.send_marker.clone(),
             unreachable: AtomicBool::new(false),
         });
         Ok(assignment)
@@ -1231,7 +1237,7 @@ struct EgressInFlightGuard {
     pool: ProviderConcurrencyPool,
     epoch: u64,
     reuses_owner: bool,
-    possibly_sent: Arc<AtomicBool>,
+    send_marker: EgressSendMarker,
     unreachable: AtomicBool,
 }
 
@@ -1251,7 +1257,7 @@ impl Drop for EgressInFlightGuard {
             .get_mut(self.account_id.as_ref())
             .expect("active account");
         let pin = account.pins.get_mut(&self.request_id).expect("active pin");
-        let sent = self.possibly_sent.load(Ordering::Acquire);
+        let sent = self.send_marker.is_marked();
         if *self.unreachable.get_mut() {
             pin.sent |= sent;
         } else {

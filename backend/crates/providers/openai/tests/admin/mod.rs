@@ -147,7 +147,11 @@ pub(crate) fn initialized_attempt_context(request_id: &str, account_id: &str) ->
         RequestAttemptContext::new(
             ModelRequestId::new(request_id).expect("request id"),
             ClientApiKeyId::new("key_openai_initialized").expect("client key id"),
-        ),
+        )
+        .with_lease_metadata(crate::support::request_lease_metadata(
+            request_id,
+            "key_openai_initialized",
+        )),
         NonZeroU32::new(1).expect("attempt"),
         SystemTime::now() + Duration::from_secs(30),
         account_policy(),

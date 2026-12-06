@@ -4,7 +4,10 @@ use std::{
     collections::HashMap,
     fmt,
     pin::Pin,
-    sync::{Arc, LazyLock, Mutex, OnceLock, atomic::AtomicBool},
+    sync::{
+        Arc, LazyLock, Mutex, OnceLock,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
@@ -161,6 +164,35 @@ pub trait EgressContinuationLocator: Send + Sync {
     ) -> Option<(String, EgressContinuationState)>;
 
     fn downstream_has_continuation_state(&self, account_id: &str, downstream_id: &str) -> bool;
+}
+
+/// 一份出口分配在 attempt 内累计的发送事实
+/// 传输层只能置位，读取和归属判断留给出口规划，避免误把已发送请求改钉到其他出口
+#[derive(Clone, Default)]
+pub struct EgressSendMarker(Arc<AtomicBool>);
+
+impl EgressSendMarker {
+    /// 请求字节可能已离开本进程时置位，之后不会清零
+    pub fn mark(&self) {
+        self.0.store(true, Ordering::Release);
+    }
+
+    pub(crate) fn is_marked(&self) -> bool {
+        self.0.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn is_same(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl fmt::Debug for EgressSendMarker {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_tuple("EgressSendMarker")
+            .field(&self.is_marked())
+            .finish()
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -762,7 +794,7 @@ pub struct CodexBackendClient {
     pub(in crate::transport) websocket_origin_key: String,
     pub(in crate::transport) outbound_proxy: Option<OutboundProxy>,
     pub(in crate::transport) egress_key: String,
-    egress_send_marker: Option<Arc<AtomicBool>>,
+    egress_send_marker: Option<EgressSendMarker>,
     pub(in crate::transport) middleware_headers: Vec<MiddlewareHeader>,
     pub(in crate::transport) outbound_middleware:
         Option<gateway_core::engine::middleware::outbound::Pipeline>,
@@ -956,7 +988,7 @@ impl CodexBackendClient {
         &self,
         account: &ProviderAccount,
         proxy: Option<&OutboundProxy>,
-        egress_send_marker: Option<Arc<AtomicBool>>,
+        egress_send_marker: Option<EgressSendMarker>,
     ) -> Result<Self, CodexClientError> {
         if account.egress_blocked() || (proxy.is_none() && account.egress().declared) {
             return Err(CustomCaError::EgressPrimaryBlocked.into());
@@ -985,7 +1017,7 @@ impl CodexBackendClient {
 
     /// 在同一 attempt 内共享累计发送事实，包括 WebSocket 回落到 HTTP
     #[must_use]
-    pub const fn egress_send_marker(&self) -> Option<&Arc<AtomicBool>> {
+    pub const fn egress_send_marker(&self) -> Option<&EgressSendMarker> {
         self.egress_send_marker.as_ref()
     }
 }

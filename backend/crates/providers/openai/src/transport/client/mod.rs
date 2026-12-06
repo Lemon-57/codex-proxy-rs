@@ -12,8 +12,8 @@ pub use backend::{
     CodexBackendSseStream, CodexBackendStreamingResponse, CodexBackendTransport, CodexClientError,
     CodexClientResult, CodexClientVisibleUpstreamResponse, CodexRateLimitUpdates,
     CodexRequestContext, CodexResponseMetadataUpdates, CodexTransportDecision,
-    CodexTransportMetrics, EgressContinuationLocator, EgressContinuationState, account_egress_key,
-    build_account_http_client, build_reqwest_client, dial_proxy,
+    CodexTransportMetrics, EgressContinuationLocator, EgressContinuationState, EgressSendMarker,
+    account_egress_key, build_account_http_client, build_reqwest_client, dial_proxy,
 };
 pub(super) use backend::{
     OpenAiUpstreamProtocol, openai_subagent_from_metadata, read_capped_response_body,

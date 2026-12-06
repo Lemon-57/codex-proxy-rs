@@ -384,6 +384,61 @@ async fn live_proxy_failures_return_actionable_errors_and_release_the_call_claim
 }
 
 #[tokio::test]
+async fn live_bootstrap_skips_a_grouped_account_without_a_primary_before_dialing() {
+    let store = Arc::new(MemoryAccountStore::default());
+    create_account(&store, ACCOUNT).await;
+    let origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let primary = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let member = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    store.set_egress(ACCOUNT, Some(proxy_at(primary.local_addr().unwrap())), None);
+    set_egress_members(
+        &store,
+        ACCOUNT,
+        [EgressMember::new(1, proxy_at(member.local_addr().unwrap()))],
+    )
+    .await;
+    // 主出口被移除后有组账号进入阻断，选号阶段即排除该号，Live 引导不会改走直连或成员
+    store.set_egress(ACCOUNT, None, None);
+    let provider = crate::admin::initialized_test_provider(
+        store.clone(),
+        format!("http://{}", origin.local_addr().unwrap()),
+    )
+    .await;
+    let result = provider
+        .execute(
+            live_request(),
+            context("req_live_blocked_primary", CancellationToken::new()),
+        )
+        .await;
+    let error = match result {
+        Err(error) => error,
+        Ok(mut stream) => timeout(WAIT, async {
+            loop {
+                match stream.next().await {
+                    Some(Err(error)) => break error,
+                    Some(Ok(_)) => {}
+                    None => panic!("a blocked primary must fail the Live bootstrap"),
+                }
+            }
+        })
+        .await
+        .unwrap(),
+    };
+    assert_eq!(
+        error.kind(),
+        gateway_core::error::ProviderErrorKind::NoEligibleAccount
+    );
+    assert_eq!(
+        error.send_state(),
+        gateway_core::upstream::UpstreamSendState::NotSent
+    );
+    assert!(error.unreachable_proxy().is_none());
+    assert_no_dial(&primary).await;
+    assert_no_dial(&member).await;
+    assert_no_dial(&origin).await;
+}
+
+#[tokio::test]
 async fn live_rechecks_the_primary_egress_before_sideband_and_hangup() {
     #[derive(Clone, Copy)]
     enum Change {

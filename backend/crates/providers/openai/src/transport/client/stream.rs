@@ -5,7 +5,7 @@ use gateway_core::diagnostics::{StreamCapture, StreamFormat, TraceContext, diagn
 use std::{
     borrow::Cow,
     future::Future,
-    sync::{Arc, OnceLock, atomic::Ordering},
+    sync::{Arc, OnceLock},
     time::{Duration, Instant},
 };
 
@@ -725,7 +725,7 @@ impl CodexBackendClient {
                     request.generate(),
                     prepared,
                     context.response_control.cloned(),
-                    self.egress_send_marker().map(Arc::as_ref),
+                    self.egress_send_marker(),
                     context
                         .trace
                         .cloned()
@@ -842,7 +842,7 @@ impl CodexBackendClient {
         request: impl Future<Output = CodexClientResult<T>>,
     ) -> CodexClientResult<T> {
         if let Some(marker) = self.egress_send_marker() {
-            marker.store(true, Ordering::Release);
+            marker.mark();
         }
         request.await
     }

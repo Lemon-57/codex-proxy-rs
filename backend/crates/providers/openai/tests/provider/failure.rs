@@ -314,6 +314,10 @@ fn opening_context(
             ModelRequestId::new(request_id).unwrap(),
             ClientApiKeyId::new("key_egress_behavior").unwrap(),
         )
+        .with_lease_metadata(crate::support::request_lease_metadata(
+            request_id,
+            "key_egress_behavior",
+        ))
         .with_connection_budget(budget),
         NonZeroU32::MIN,
         SystemTime::now() + WAIT,

@@ -2,7 +2,7 @@
 
 use std::{
     num::NonZeroU32,
-    sync::{Arc, atomic::Ordering},
+    sync::Arc,
     time::{Duration, SystemTime},
 };
 
@@ -1053,11 +1053,14 @@ fn client_checks_the_assignment_account_and_shares_its_send_marker() {
         let clone = client.clone();
         let marker = client.egress_send_marker().unwrap();
         let clone_marker = clone.egress_send_marker().unwrap();
-        assert!(Arc::ptr_eq(marker, clone_marker));
+        assert!(assignment.owns_send_marker(marker) && assignment.owns_send_marker(clone_marker));
         assert!(!assignment.possibly_sent());
-        clone_marker.store(true, Ordering::Release);
+        clone_marker.mark();
         assert!(assignment.possibly_sent());
     }
+    // 别处分配构建的 client 不属于本份分配，借用前须据此重建
+    let foreign = backend.for_account_egress(&account, &member).unwrap();
+    assert!(!main.owns_send_marker(foreign.egress_send_marker().unwrap()));
 }
 
 #[test]

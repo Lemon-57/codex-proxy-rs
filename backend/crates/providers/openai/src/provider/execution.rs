@@ -623,8 +623,11 @@ pub(super) async fn create_response_attempt(
             Some(lease.account_id().as_str()),
             |locator| {
                 let assignment = if let Some(assignment) = lease.egress() {
-                    // 已分配的租约仍可能携带延迟构建的基础 client
-                    if client.egress_send_marker().is_some() {
+                    // client 正是用本份分配构建时直接借用，其他 client 都按本份分配重建
+                    if client
+                        .egress_send_marker()
+                        .is_some_and(|marker| assignment.owns_send_marker(marker))
+                    {
                         return Ok(Cow::Borrowed(client));
                     }
                     assignment
