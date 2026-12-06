@@ -12,7 +12,7 @@ use gateway_admin::{
     },
     ports::{
         proxy::{ProxyImportGuard, ProxyImportReservation, ProxyStore},
-        store::{AdminStoreError, AdminStoreResult, EGRESS_HOST, EGRESS_PORTS},
+        store::{AdminStoreError, AdminStoreResult, EGRESS_HOST, reserved_egress_port},
     },
 };
 use gateway_core::{
@@ -321,40 +321,12 @@ async fn lock_url(
     Ok(())
 }
 
-/// TCP 端点归属不受代理协议、认证或回环别名影响
-pub(super) fn normalized_proxy_endpoint(value: &str) -> Option<(String, u16)> {
-    let url = url::Url::parse(value).ok()?;
-    // SOCKS 等非特殊 scheme 的 DNS 和 IPv4 主机按普通 URL 主机规则再解析
-    let host = match url.host()? {
-        url::Host::Domain(value) => url::Host::parse(value.trim_end_matches('.')).ok()?,
-        url::Host::Ipv4(value) => url::Host::Ipv4(value),
-        url::Host::Ipv6(value) => url::Host::Ipv6(value),
-    };
-    let host = match host {
-        url::Host::Ipv4(value) if value.is_loopback() => EGRESS_HOST.to_owned(),
-        url::Host::Ipv6(value)
-            if value.is_loopback() || value.to_ipv4_mapped().is_some_and(|ip| ip.is_loopback()) =>
-        {
-            EGRESS_HOST.to_owned()
-        }
-        url::Host::Domain(value) if value.eq_ignore_ascii_case("localhost") => {
-            EGRESS_HOST.to_owned()
-        }
-        value => value.to_string(),
-    };
-    Some((host, url.port_or_known_default()?))
-}
-
 fn reject_reserved_endpoint(proxy: &OutboundProxy) -> StoreResult<()> {
-    // 成员表约束保证其历史归属也全部落在永久保留的回环端口段内
-    if let Some((host, port)) = normalized_proxy_endpoint(proxy.expose_url())
-        && host == EGRESS_HOST
-        && EGRESS_PORTS.contains(&port)
-    {
+    if let Some(port) = reserved_egress_port(proxy) {
         return Err(StoreError::Conflict {
             source: None,
             entity: ENTITY,
-            id: format!("{host}:{port}"),
+            id: format!("{EGRESS_HOST}:{port}"),
             kind: ConflictKind::EgressEndpointReserved,
         });
     }
@@ -766,6 +738,7 @@ impl ProxyStore for PgProxyRepository {
         command: NewProxy,
         context: &MutationContext,
     ) -> AdminStoreResult<ProxyMutation> {
+        reject_reserved_endpoint(&command.proxy).map_err(store_error)?;
         let mut transaction = self
             .pool
             .begin()
@@ -830,6 +803,9 @@ impl ProxyStore for PgProxyRepository {
         command: UpdateProxy,
         context: &MutationContext,
     ) -> AdminStoreResult<ProxyMutation> {
+        if let Some(proxy) = &command.proxy {
+            reject_reserved_endpoint(proxy).map_err(store_error)?;
+        }
         let mut transaction = self
             .pool
             .begin()
@@ -842,7 +818,6 @@ impl ProxyStore for PgProxyRepository {
             .await
             .map_err(store_error)?;
         if let Some(proxy) = &command.proxy {
-            reject_reserved_endpoint(proxy).map_err(store_error)?;
             lock_url(&mut transaction, proxy)
                 .await
                 .map_err(store_error)?;

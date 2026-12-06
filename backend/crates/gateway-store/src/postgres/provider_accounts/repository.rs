@@ -165,7 +165,9 @@ impl PgProviderAccountRepository {
             .fetch_all(&self.pool)
             .await
             .map_err(|source| postgres_unavailable("list provider accounts", source))?;
-        rows.into_iter().map(account_summary_from_row).collect()
+        rows.into_iter()
+            .map(ProviderAccountSummary::try_from)
+            .collect()
     }
 
     /// PostgreSQL 已提交的凭据结果不能因可丢失运行态失败而回报未提交
@@ -238,7 +240,9 @@ impl ProviderAccountRepository for PgProviderAccountRepository {
         .fetch_all(&self.pool)
         .await
         .map_err(|source| postgres_unavailable("list plugin accounts", source))?;
-        rows.into_iter().map(account_summary_from_row).collect()
+        rows.into_iter()
+            .map(ProviderAccountSummary::try_from)
+            .collect()
     }
 
     async fn list_provider_accounts(
@@ -840,6 +844,9 @@ pub(crate) async fn upsert_provider_account_in_transaction(
            last_error_reason = null,
            last_error_message = null,
            updated_at = greatest(now(), provider_accounts.updated_at, excluded.credential_observed_at)
+         where provider_accounts.authentication_kind = excluded.authentication_kind
+            or not exists (select 1 from provider_account_egress_members m
+                           where m.account_id = provider_accounts.id)
          returning id, credential_revision",
     )
     .bind(&account.id)
@@ -1330,7 +1337,9 @@ impl PgProviderAccountRepository {
         .fetch_all(&self.pool)
         .await
         .map_err(|source| postgres_unavailable("load account summaries", source))?;
-        rows.into_iter().map(account_summary_from_row).collect()
+        rows.into_iter()
+            .map(ProviderAccountSummary::try_from)
+            .collect()
     }
 }
 

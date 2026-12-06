@@ -1451,9 +1451,21 @@ impl AccountStore for UnusedStore {
 
     async fn update_account(
         &self,
-        _: UpdateAccount,
+        command: UpdateAccount,
         _: &MutationContext,
     ) -> AdminStoreResult<AccountUpdateResult> {
+        use gateway_admin::{
+            model::proxies::AccountProxySelection,
+            ports::store::{EgressRejection, reserved_egress_port},
+        };
+        if let Some(AccountProxySelection::Url(proxy)) = &command.outbound_proxy
+            && reserved_egress_port(proxy).is_some()
+        {
+            return Err(AdminStoreError::egress(
+                "provider account",
+                EgressRejection::EndpointReserved,
+            ));
+        }
         Err(unavailable("account enabled"))
     }
 

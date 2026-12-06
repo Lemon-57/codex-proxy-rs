@@ -186,10 +186,10 @@ pub(super) fn account_view_with_egress(
         outbound_egress_endpoints: account
             .egress_endpoints
             .iter()
+            // 水合保证成员使用 HTTP、IPv4 回环地址和非默认端口
             .map(|endpoint| format!("http://{}:{}/", endpoint.host(), endpoint.port()))
             .collect(),
-        egress_primary_blocked: account.egress_declared
-            && account.effective_outbound_proxy().is_none(),
+        egress_primary_blocked: account.egress_primary_blocked(),
     };
     AccountView {
         egress: Some(egress),

@@ -7,16 +7,15 @@ use gateway_admin::{
     ports::store::{
         EGRESS_HOST, EGRESS_MAX_POSITION, EgressAccount, EgressAccountMember, EgressAccountsPage,
         EgressAccountsQuery, EgressCommit, EgressMemberReceipt, EgressReceipt, EgressRejection,
-        EgressSettings, UpdateEgressSettings, parse_egress_member_url,
+        EgressSettings, UpdateEgressSettings, egress_url_sha256, normalized_proxy_endpoint,
+        parse_egress_member_url,
     },
 };
 use gateway_core::account::{EgressMember, OutboundProxy};
-use sha2::{Digest as _, Sha256};
 use sqlx::{Executor, FromRow, postgres::PgRow, types::Json};
-use tokio::time::{Instant, timeout, timeout_at};
+use tokio::time::{Instant, timeout_at};
 
 use super::*;
-use crate::postgres::proxies::normalized_proxy_endpoint;
 
 const RESOURCE: &str = "account egress";
 const RECEIPT_READ_BUDGET: Duration = Duration::from_millis(1250);
@@ -68,7 +67,7 @@ impl MemberRow {
             member: EgressMemberReceipt {
                 position: u16::try_from(self.position).map_err(|_| invalid_state())?,
                 endpoint: proxy.endpoint(),
-                url_sha256: url_hash(&proxy),
+                url_sha256: egress_url_sha256(&proxy),
             },
             created_at: self.created_at,
         })
@@ -195,8 +194,8 @@ pub(super) async fn list(
          from provider_accounts where provider_kind = 'openai' and authentication_kind = 'oauth'
            and ($1::text is null or id = $1)
            and ($2::timestamptz is null or created_at >= $2)
-           and ($3::text is null or id > $3)
-         order by id limit $4",
+           and ($3::text is null or id collate \"C\" > $3)
+         order by id collate \"C\" limit $4",
     )
     .bind(&query.account_id)
     .bind(query.created_since)
@@ -268,7 +267,7 @@ async fn account_views(
                 outbound_proxy_id: row.outbound_proxy_id,
                 outbound_proxy_endpoint: primary.as_ref().map(OutboundProxy::endpoint),
                 primary_usable: usage.primary_usable(saved, primary.as_ref()),
-                primary_url_sha256: primary.as_ref().map(url_hash),
+                primary_url_sha256: primary.as_ref().map(egress_url_sha256),
             })
         })
         .collect()
@@ -305,16 +304,19 @@ async fn load_receipt<'a>(
 async fn read_receipt(
     pool: &PgPool,
     key: &str,
+    deadline: Instant,
 ) -> AdminStoreResult<Option<(String, Json<EgressReceipt>)>> {
-    timeout(RECEIPT_READ_BUDGET, load_receipt(pool, key))
+    timeout_at(deadline, load_receipt(pool, key))
         .await
         .map_err(|_| rejected(EgressRejection::LockTimeout))?
 }
 
 pub(super) async fn receipt(pool: &PgPool, key: &str) -> AdminStoreResult<Option<EgressReceipt>> {
-    Ok(read_receipt(pool, key)
-        .await?
-        .map(|(_, Json(receipt))| receipt))
+    Ok(
+        read_receipt(pool, key, Instant::now() + RECEIPT_READ_BUDGET)
+            .await?
+            .map(|(_, Json(receipt))| receipt),
+    )
 }
 
 fn replay(
@@ -333,10 +335,16 @@ pub(super) async fn commit(
     command: EgressCommit,
     context: &MutationContext,
 ) -> AdminStoreResult<EgressReceipt> {
-    if let Some(receipt) = read_receipt(pool, &command.idempotency_key).await? {
+    let started = Instant::now();
+    let deadline = started + TRANSACTION_BUDGET;
+    let receipt_deadline = deadline.min(started + RECEIPT_READ_BUDGET);
+    if let Some(receipt) = read_receipt(pool, &command.idempotency_key, receipt_deadline).await? {
         return replay(receipt, &command);
     }
-    bounded_write(pool, async |tx| commit_locked(tx, command, context).await).await
+    bounded_write(pool, deadline, async |tx| {
+        commit_locked(tx, command, context).await
+    })
+    .await
 }
 
 async fn commit_locked(
@@ -380,7 +388,7 @@ async fn commit_locked(
         .as_deref()
         .and_then(|url| OutboundProxy::parse(url).ok());
     if account.outbound_proxy_id.as_deref() != Some(command.expected.outbound_proxy_id.as_str())
-        || primary.as_ref().map(url_hash).as_deref()
+        || primary.as_ref().map(egress_url_sha256).as_deref()
             != Some(command.expected.primary_url_sha256.as_str())
     {
         return Err(rejected(EgressRejection::PrimaryChanged));
@@ -440,7 +448,7 @@ async fn commit_locked(
         members.push(EgressMemberReceipt {
             position: addition.position,
             endpoint: addition.proxy.endpoint(),
-            url_sha256: url_hash(&addition.proxy),
+            url_sha256: egress_url_sha256(&addition.proxy),
         });
     }
     let inserted = sqlx::query(
@@ -498,7 +506,7 @@ pub(super) async fn update_settings(
     command: UpdateEgressSettings,
     context: &MutationContext,
 ) -> AdminStoreResult<(EgressSettings, AdminRevision)> {
-    bounded_write(pool, async |tx| {
+    bounded_write(pool, Instant::now() + TRANSACTION_BUDGET, async |tx| {
         let config_revision = bump_config_revision_in_transaction(tx).await.map_err(store_error)?;
         let current = settings_row(&mut **tx, true).await?.view()?;
         if current.revision.get() != command.expected_revision {
@@ -547,9 +555,9 @@ enum Write<T> {
 
 async fn bounded_write<T>(
     pool: &PgPool,
+    deadline: Instant,
     operation: impl AsyncFnOnce(&mut Transaction<'_, Postgres>) -> AdminStoreResult<Write<T>>,
 ) -> AdminStoreResult<T> {
-    let deadline = Instant::now() + TRANSACTION_BUDGET;
     let mut tx = timeout_at(deadline, pool.begin())
         .await
         .map_err(|_| rejected(EgressRejection::LockTimeout))?
@@ -593,10 +601,6 @@ async fn bounded_write<T>(
     }
 }
 
-fn url_hash(proxy: &OutboundProxy) -> String {
-    hex::encode(Sha256::digest(proxy.expose_url().as_bytes()))
-}
-
 fn revision(value: i64) -> AdminStoreResult<AdminRevision> {
     AdminRevision::new(u64::try_from(value).map_err(|_| invalid_state())?)
         .map_err(|_| invalid_state())
@@ -611,13 +615,14 @@ fn invalid_state() -> AdminStoreError {
 }
 
 fn rejected(rejection: EgressRejection) -> AdminStoreError {
-    AdminStoreError::egress(rejection)
+    AdminStoreError::egress(RESOURCE, rejection)
 }
 
 fn timed_out(error: &sqlx::Error) -> bool {
-    error
-        .as_database_error()
-        .is_some_and(|error| matches!(error.code().as_deref(), Some("55P03" | "57014" | "25P04")))
+    matches!(error, sqlx::Error::PoolTimedOut)
+        || error.as_database_error().is_some_and(|error| {
+            matches!(error.code().as_deref(), Some("55P03" | "57014" | "25P04"))
+        })
 }
 
 fn sql_error(source: sqlx::Error) -> AdminStoreError {

@@ -31,8 +31,8 @@ use crate::{
 };
 
 use super::{
-    ObservabilityQueryBudget, PgRuntimeSettingsRepository, RuntimeSettingsRepository,
-    account_summary_from_row, append_admin_audit_event_in_transaction,
+    ObservabilityQueryBudget, PgRuntimeSettingsRepository, ProviderAccountSummary,
+    RuntimeSettingsRepository, append_admin_audit_event_in_transaction,
     bump_config_revision_in_transaction,
 };
 
@@ -290,7 +290,7 @@ impl AccountGroupStore for PgAccountGroupRepository {
                     .normalized()
                     .map_err(|_| invalid("invalid default concurrency rules"))?;
                 let version = super::provider_accounts::quota_version_from_row(&row)?;
-                let account = account_summary_from_row(row)?;
+                let account = ProviderAccountSummary::try_from(row)?;
                 let default_slots = u64::from(default_concurrency_rules.resolve_u32(
                     global_default,
                     &account.provider_kind,

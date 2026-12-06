@@ -244,7 +244,7 @@ pub(crate) async fn load_admin_account_page(
         })
         .map(|row| {
             let icon = get(&row, "platform_icon")?;
-            Ok((account_summary_from_row(row)?, icon))
+            Ok((ProviderAccountSummary::try_from(row)?, icon))
         })
         .collect::<StoreResult<Vec<_>>>()
         .map_err(|error| admin_store_error(ENTITY, error))?;

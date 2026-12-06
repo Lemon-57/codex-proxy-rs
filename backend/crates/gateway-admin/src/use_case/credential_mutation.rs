@@ -12,7 +12,10 @@ use crate::{
             ProviderQuotaRequest, StartAuthorization,
         },
     },
-    ports::{provider::ProviderAdmin, store::AccountStore},
+    ports::{
+        provider::ProviderAdmin,
+        store::{AccountStore, EgressRejection, reserved_egress_port},
+    },
 };
 use gateway_core::{account::ProviderAccountId, routing::ProviderKind, runtime::SnapshotControl};
 
@@ -136,6 +139,7 @@ pub(super) async fn pending_authorization(
 ) -> Result<PendingAuthorizationMutation, AdminError> {
     let proxy;
     let mut proxy_id = None;
+    let mut proxy_enabled = true;
     let target = match &command.reauthorization {
         Some(account_id) => {
             proxy = required_credential(accounts, provider_kind, account_id, resource)
@@ -157,9 +161,7 @@ pub(super) async fn pending_authorization(
                         .await
                         .map_err(|error| map_store_error(error, "proxy"))?;
                     proxy_id = Some(record.id);
-                    if !record.enabled {
-                        return Err(AdminError::invalid("代理已禁用，请启用后再选择"));
-                    }
+                    proxy_enabled = record.enabled;
                     Some(record.proxy)
                 }
                 Some(AccountProxySelection::Direct) | None => None,
@@ -169,6 +171,14 @@ pub(super) async fn pending_authorization(
             }
         }
     };
+    if proxy.as_ref().and_then(reserved_egress_port).is_some() {
+        return Err(AdminError::conflict(
+            EgressRejection::EndpointReserved.code(),
+        ));
+    }
+    if !proxy_enabled {
+        return Err(AdminError::invalid("代理已禁用，请启用后再选择"));
+    }
     Ok(PendingAuthorizationMutation::new(
         provider_kind.clone(),
         target,

@@ -122,7 +122,8 @@ pub(crate) fn admin_store_error(resource: &'static str, error: StoreError) -> Ad
             ..
         }
     ) {
-        return AdminStoreError::egress(EgressRejection::EndpointReserved).with_source(error);
+        return AdminStoreError::egress(resource, EgressRejection::EndpointReserved)
+            .with_source(error);
     }
     AdminStoreError::new(error.admin_kind(), resource, "store operation failed").with_source(error)
 }

@@ -118,7 +118,7 @@ pub(super) struct AdminHarness {
 
 impl AdminHarness {
     pub(super) fn new() -> Self {
-        let unavailable = Arc::new(UnavailableStore);
+        let unavailable = Arc::new(UnavailableStore::default());
         Self {
             default_password: "strong-test-password".to_owned(),
             session_ttl_minutes: 60,
@@ -427,7 +427,10 @@ impl AuthStore for BootstrapAuthStore {
     }
 }
 
-struct UnavailableStore;
+#[derive(Default)]
+struct UnavailableStore {
+    egress: Option<Arc<egress::RecordingStore>>,
+}
 
 struct UnavailableClientKeyVerifier;
 
@@ -497,6 +500,34 @@ impl AccountGroupStore for UnavailableAccountGroupStore {
 
 #[async_trait]
 impl AccountStore for UnavailableStore {
+    async fn commit_egress(
+        &self,
+        command: gateway_admin::ports::store::EgressCommit,
+        _: &MutationContext,
+    ) -> AdminStoreResult<gateway_admin::ports::store::EgressReceipt> {
+        self.egress.as_ref().map_or_else(
+            || {
+                Err(AdminStoreError::egress(
+                    "account egress",
+                    gateway_admin::ports::store::EgressRejection::StoreUnavailable,
+                ))
+            },
+            |store| Ok(store.commit(command)),
+        )
+    }
+
+    async fn update_egress_settings(
+        &self,
+        _: gateway_admin::ports::store::UpdateEgressSettings,
+        _: &MutationContext,
+    ) -> AdminStoreResult<(gateway_admin::ports::store::EgressSettings, Revision)> {
+        Ok(self
+            .egress
+            .as_ref()
+            .expect("recording egress store")
+            .settings())
+    }
+
     async fn load_account_record(
         &self,
         _: &ProviderAccountId,
