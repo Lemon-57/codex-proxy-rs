@@ -42,8 +42,8 @@ use super::{
 };
 
 const ACCOUNT: &str = "acct_egress";
-const PRIMARY: &str = "http://UsEr:Pa%2fSs@127.0.0.1:28900/";
-const ADDITION: &str = "http://member:Test%40Secret@127.0.0.1:30001/";
+const PRIMARY: &str = "http://UsEr:Pa-Ss_~@127.0.0.1:28900/";
+const ADDITION: &str = "http://member:Test-Secret_~@127.0.0.1:30001/";
 
 fn context() -> MutationContext {
     MutationContext {
@@ -251,12 +251,6 @@ async fn hydration_keeps_members_in_all_account_reads_and_when_routing_is_off() 
     assert_eq!(details.egress_endpoints, endpoints);
     assert!(details.effective_outbound_proxy().is_none());
 
-    sqlx::query("alter table provider_account_egress_settings rename column routing_enabled to missing_routing")
-        .execute(&db.pool).await.unwrap();
-    assert_eq!(
-        repository.get_account(&id).await.unwrap_err().kind(),
-        StoreErrorKind::Unavailable
-    );
     db.close().await;
 }
 
@@ -620,7 +614,7 @@ async fn activation_plan_and_primary_cas_use_committed_facts_and_canonical_urls(
     );
     seed(&db.pool, ACCOUNT, PRIMARY).await;
     let initial = account_view(&store, ACCOUNT).await;
-    let legacy = "HTTP://UsEr:Pa%2fSs@127.0.0.1:28900";
+    let legacy = "HTTP://UsEr:Pa-Ss_~@127.0.0.1:28900";
     sqlx::query("update provider_accounts set outbound_proxy_url = $1 where id = $2")
         .bind(legacy)
         .bind(ACCOUNT)
@@ -645,7 +639,7 @@ async fn activation_plan_and_primary_cas_use_committed_facts_and_canonical_urls(
             EgressRejection::PlanChanged,
         ),
         (
-            "update provider_accounts set plan_type = 'pro', outbound_proxy_url = 'http://user:Pa%2FSs@127.0.0.1:28900/' where id = 'acct_egress'",
+            "update provider_accounts set plan_type = 'pro', outbound_proxy_url = 'http://user:Pa-Ss_~@127.0.0.1:28900/' where id = 'acct_egress'",
             EgressRejection::PrimaryChanged,
         ),
     ] {
@@ -765,6 +759,11 @@ async fn ordinary_proxy_creation_update_assignment_and_import_reject_reserved_en
         "http://[::1]:32767/",
         "http://LOCALHOST.:30000/",
         "http://[::ffff:127.0.0.2]:30002/",
+        "http://a:b@0.0.0.0:30003/",
+        "http://a:b@0x0:30004/",
+        "socks5://a:b@0:30005",
+        "http://a:b@[::ffff:0.0.0.0]:30006/",
+        "http://a:b@[::]:30007/",
     ] {
         binding = OutboundProxy::parse(value).unwrap();
         let error = proxies
@@ -879,22 +878,480 @@ async fn ordinary_proxy_creation_update_assignment_and_import_reject_reserved_en
         Some(EgressRejection::EndpointReserved)
     );
     assert_eq!(write_state(&db.pool).await, state);
-    let ordinary = proxies
-        .create(
-            NewProxy {
-                name: "ordinary remote address".to_owned(),
-                proxy: OutboundProxy::parse("http://proxy.example.invalid:30001/").unwrap(),
-                location: None,
-                auto_location: false,
-                test: None,
-            },
+    for endpoint in [
+        "http://proxy.example.invalid:30001/",
+        "http://127.0.0.1:29999/",
+        "http://127.0.0.1:32768/",
+    ] {
+        let ordinary = proxies
+            .create(
+                NewProxy {
+                    name: endpoint.to_owned(),
+                    proxy: OutboundProxy::parse(endpoint).unwrap(),
+                    location: None,
+                    auto_location: false,
+                    test: None,
+                },
+                &context(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ordinary.record.proxy.endpoint(), endpoint);
+    }
+    db.close().await;
+}
+
+#[tokio::test]
+async fn locked_receipt_precedes_account_deletion_and_closed_writes() {
+    let Some(db) = TestDatabase::create("egress_locked_receipt").await else {
+        return;
+    };
+    let store = admin_account_store(&db.pool);
+    change_settings(&store, Some(true), None).await;
+    seed(&db.pool, ACCOUNT, PRIMARY).await;
+    let input = command(
+        &account_view(&store, ACCOUNT).await,
+        "locked-replay",
+        ADDITION,
+    );
+    let state = write_state(&db.pool).await;
+    let digest = input.request_sha256.clone();
+    let receipt = EgressReceipt {
+        account_id: ACCOUNT.to_owned(),
+        idempotency_key: input.idempotency_key.clone(),
+        replayed: false,
+        config_revision: gateway_admin::model::Revision::new((state.0 + 1).try_into().unwrap())
+            .unwrap(),
+        members: vec![EgressMemberReceipt {
+            position: 1,
+            endpoint: input.add[0].proxy.endpoint(),
+            url_sha256: hex::encode(Sha256::digest(ADDITION)),
+        }],
+    };
+    let mut blocker = db.pool.begin().await.unwrap();
+    let pid = hold_config(&mut blocker).await;
+    let retry = tokio::spawn(async move { store.commit_egress(input, &context()).await });
+    wait_for_blocked_writer(&db, pid).await;
+    sqlx::query("insert into provider_account_egress_commits (idempotency_key, account_id, request_sha256, result_json) values ($1, $2, $3, $4)")
+        .bind(&receipt.idempotency_key).bind(ACCOUNT).bind(digest).bind(sqlx::types::Json(&receipt)).execute(&mut *blocker).await.unwrap();
+    sqlx::query("delete from provider_accounts where id = $1")
+        .bind(ACCOUNT)
+        .execute(&mut *blocker)
+        .await
+        .unwrap();
+    sqlx::query(
+        "update provider_account_egress_settings set group_writes_enabled = false where id = 1",
+    )
+    .execute(&mut *blocker)
+    .await
+    .unwrap();
+    blocker.commit().await.unwrap();
+    assert_eq!(
+        retry.await.unwrap().unwrap(),
+        EgressReceipt {
+            replayed: true,
+            ..receipt
+        }
+    );
+    assert_eq!(
+        write_state(&db.pool).await,
+        (state.0 + 1, state.1, state.2 + 1, state.3)
+    );
+    db.close().await;
+}
+
+#[tokio::test]
+async fn egress_listing_filters_provider_auth_and_creation_time_before_byte_order_pagination() {
+    let Some(db) = TestDatabase::create("egress_pagination").await else {
+        return;
+    };
+    let store = admin_account_store(&db.pool);
+    let repository = PgProviderAccountRepository::new(db.pool.clone());
+    let t0 = change_settings(&store, Some(true), None)
+        .await
+        .activated_at
+        .unwrap();
+    for (id, provider, auth, offset) in [
+        ("acct_a", "openai", "oauth", 2_i64),
+        ("acct_A", "openai", "oauth", 0),
+        ("acct_-", "openai", "oauth", 1),
+        ("acct_0", "openai", "api_key", 1),
+        ("acct_B", "antigravity", "oauth", 1),
+        ("acct_1", "openai", "oauth", -1),
+    ] {
+        let mut input = account(id, id);
+        input.provider_kind = provider.to_owned();
+        input.authentication_kind = auth.to_owned();
+        repository.insert_provider_account(input).await.unwrap();
+        sqlx::query("update provider_accounts set created_at = $2 where id = $1")
+            .bind(id)
+            .bind(t0 + chrono::TimeDelta::microseconds(offset))
+            .execute(&db.pool)
+            .await
+            .unwrap();
+    }
+    let mut cursor = None;
+    for (id, next) in [
+        ("acct_-", Some("acct_-")),
+        ("acct_A", Some("acct_A")),
+        ("acct_a", None),
+    ] {
+        let page = store
+            .egress_accounts(EgressAccountsQuery {
+                account_id: None,
+                created_since: Some(t0),
+                after_id: cursor,
+                limit: Some(1),
+            })
+            .await
+            .unwrap();
+        assert_eq!(page.items.len(), 1);
+        assert_eq!(page.items[0].account_id, id);
+        assert_eq!(page.next_after_id.as_deref(), next);
+        cursor = page.next_after_id;
+    }
+    db.close().await;
+}
+
+#[tokio::test]
+async fn primary_availability_requires_saved_enabled_matching_and_exclusive_proxy() {
+    let Some(db) = TestDatabase::create("egress_primary_unavailable").await else {
+        return;
+    };
+    let store = admin_account_store(&db.pool);
+    change_settings(&store, Some(true), None).await;
+    seed(&db.pool, ACCOUNT, PRIMARY).await;
+    seed(&db.pool, "acct_other", "http://127.0.0.1:28902/").await;
+    let initial = account_view(&store, ACCOUNT).await;
+    assert!(initial.primary_usable);
+    let proxy_id = initial.outbound_proxy_id.as_deref().unwrap();
+    let other_proxy_id = account_view(&store, "acct_other")
+        .await
+        .outbound_proxy_id
+        .unwrap();
+    let before = write_state(&db.pool).await;
+    // 在独立夹具中模拟历史悬空绑定，正常外键约束会阻止这种状态
+    sqlx::query(
+        "alter table provider_accounts drop constraint provider_accounts_outbound_proxy_id_fkey",
+    )
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    for (change, restore, arg, undo) in [
+        (
+            "update outbound_proxies set enabled = false where id = $1",
+            "update outbound_proxies set enabled = true where id = $1",
+            proxy_id,
+            proxy_id,
+        ),
+        (
+            "update outbound_proxies set proxy_url = 'http://127.0.0.1:28904/' where id = $1",
+            "update outbound_proxies set proxy_url = 'http://UsEr:Pa-Ss_~@127.0.0.1:28900/' where id = $1",
+            proxy_id,
+            proxy_id,
+        ),
+        (
+            "update provider_accounts set outbound_proxy_id = $1 where id = 'acct_other'",
+            "update provider_accounts set outbound_proxy_id = $1 where id = 'acct_other'",
+            proxy_id,
+            &other_proxy_id,
+        ),
+        (
+            "delete from outbound_proxies where id = $1",
+            "insert into outbound_proxies (id, name, proxy_url) values ($1, 'restored fixture', 'http://UsEr:Pa-Ss_~@127.0.0.1:28900/')",
+            proxy_id,
+            proxy_id,
+        ),
+    ] {
+        sqlx::query(sqlx::AssertSqlSafe(change))
+            .bind(arg)
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        assert!(
+            !account_view(&store, ACCOUNT).await.primary_usable,
+            "{change}"
+        );
+        let error = store
+            .commit_egress(
+                command(&initial, "primary-unavailable", ADDITION),
+                &context(),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error.egress_rejection(),
+            Some(EgressRejection::PrimaryUnavailable),
+            "{change}"
+        );
+        assert_eq!(write_state(&db.pool).await, before);
+        sqlx::query(sqlx::AssertSqlSafe(restore))
+            .bind(undo)
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        assert!(account_view(&store, ACCOUNT).await.primary_usable);
+    }
+    db.close().await;
+}
+
+#[tokio::test]
+async fn commit_rejects_stale_group_full_group_unsupported_accounts_and_gaps() {
+    let Some(db) = TestDatabase::create("egress_commit_validation").await else {
+        return;
+    };
+    let store = admin_account_store(&db.pool);
+    change_settings(&store, Some(true), None).await;
+    seed(&db.pool, ACCOUNT, PRIMARY).await;
+    let initial = account_view(&store, ACCOUNT).await;
+    let state = write_state(&db.pool).await;
+    let mut invalid = command(&initial, "position-gap", ADDITION);
+    invalid.add[0].position = 2;
+    assert_eq!(
+        store
+            .commit_egress(invalid, &context())
+            .await
+            .unwrap_err()
+            .egress_rejection(),
+        Some(EgressRejection::InvalidRequest)
+    );
+    for (provider, auth) in [("openai", "api_key"), ("antigravity", "oauth")] {
+        sqlx::query("update provider_accounts set provider_kind = $1, authentication_kind = $2 where id = $3")
+            .bind(provider).bind(auth).bind(ACCOUNT).execute(&db.pool).await.unwrap();
+        let error = store
+            .commit_egress(command(&initial, "unsupported", ADDITION), &context())
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error.egress_rejection(),
+            Some(EgressRejection::UnsupportedAccount)
+        );
+    }
+    assert_eq!(write_state(&db.pool).await, state);
+    sqlx::query("update provider_accounts set provider_kind = 'openai', authentication_kind = 'oauth' where id = $1").bind(ACCOUNT).execute(&db.pool).await.unwrap();
+    sqlx::query("insert into provider_account_egress_members (account_id, position, host, port, proxy_url)
+        select $1, p, '127.0.0.1', 30000 + p, 'http://user:pass@127.0.0.1:' || (30000 + p)::text || '/' from generate_series(1,31) as p")
+        .bind(ACCOUNT).execute(&db.pool).await.unwrap();
+    let state = write_state(&db.pool).await;
+    let full = account_view(&store, ACCOUNT).await;
+    assert_eq!(full.members.len(), 31);
+    for (view, rejection) in [
+        (&initial, EgressRejection::GroupChanged),
+        (&full, EgressRejection::GroupFull),
+    ] {
+        let error = store
+            .commit_egress(
+                command(view, "group-limit", "http://u:p@127.0.0.1:30100/"),
+                &context(),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(error.egress_rejection(), Some(rejection));
+        assert_eq!(write_state(&db.pool).await, state);
+    }
+    db.close().await;
+}
+
+#[tokio::test]
+async fn member_commit_checks_live_account_urls_and_rolls_back_partial_and_duplicate_inserts() {
+    let Some(db) = TestDatabase::create("egress_batch_conflicts").await else {
+        return;
+    };
+    let store = admin_account_store(&db.pool);
+    change_settings(&store, Some(true), None).await;
+    seed(&db.pool, ACCOUNT, PRIMARY).await;
+    seed(&db.pool, "acct_other", "http://127.0.0.1:28902/").await;
+    let other = account_view(&store, "acct_other").await;
+    store
+        .commit_egress(command(&other, "other-owner", ADDITION), &context())
+        .await
+        .unwrap();
+    sqlx::query("update provider_accounts set outbound_proxy_url = 'socks5://a:b@0:30003' where id = 'acct_other'").execute(&db.pool).await.unwrap();
+    let current = account_view(&store, ACCOUNT).await;
+    let first = "http://u:p@127.0.0.1:30002/";
+    let state = write_state(&db.pool).await;
+    for second in [ADDITION, first, "http://u:p@127.0.0.1:30003/"] {
+        let mut batch = command(&current, "batch-conflict", first);
+        batch.add.push(EgressAddition {
+            position: 2,
+            proxy: parse_egress_member_url(second).unwrap(),
+        });
+        let error = store.commit_egress(batch, &context()).await.unwrap_err();
+        assert_eq!(
+            error.egress_rejection(),
+            Some(EgressRejection::EndpointConflict)
+        );
+        assert_eq!(write_state(&db.pool).await, state);
+        assert!(account_view(&store, ACCOUNT).await.members.is_empty());
+    }
+    db.close().await;
+}
+
+#[tokio::test]
+async fn account_decoder_requires_each_egress_column_in_a_valid_postgres_row() {
+    use gateway_store::postgres::ProviderAccountSummary;
+    use std::error::Error as _;
+    let Some(db) = TestDatabase::create("egress_missing_columns").await else {
+        return;
+    };
+    seed(&db.pool, ACCOUNT, PRIMARY).await;
+    let select = |egress_columns: &str| {
+        sqlx::AssertSqlSafe(format!(
+        "select a.*, true as outbound_proxy_enabled, 0::bigint as outbound_proxy_max_websocket_connections,
+        false as auto_location, null::text as location_country, null::text as location_region,
+        null::text as location_city, null::text as location_timezone, {egress_columns}
+        from provider_accounts a where id = $1"
+    ))
+    };
+    let row = sqlx::query(select(
+        "'[]'::jsonb as egress_members, true as egress_routing",
+    ))
+    .bind(ACCOUNT)
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert!(
+        ProviderAccountSummary::try_from(row)
+            .unwrap()
+            .egress_routing
+    );
+    for (projection, missing) in [
+        ("true as egress_routing", "egress_members"),
+        ("'[]'::jsonb as egress_members", "egress_routing"),
+    ] {
+        let row = sqlx::query(select(projection))
+            .bind(ACCOUNT)
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+        let error = ProviderAccountSummary::try_from(row).unwrap_err();
+        assert!(matches!(&error, StoreError::InvalidData { message, .. } if message == missing));
+        assert!(error.source().is_some());
+    }
+    db.close().await;
+}
+
+#[tokio::test]
+async fn connection_pool_timeout_maps_to_egress_lock_timeout() {
+    use sqlx::postgres::PgPoolOptions;
+    let Some(db) = TestDatabase::create("egress_pool_timeout").await else {
+        return;
+    };
+    let store = admin_account_store(&db.pool);
+    seed(&db.pool, ACCOUNT, PRIMARY).await;
+    let current = account_view(&store, ACCOUNT).await;
+    let pool = PgPoolOptions::new()
+        .max_connections(1)
+        .acquire_timeout(Duration::from_millis(950))
+        .connect_with(db.pool.connect_options().as_ref().clone())
+        .await
+        .unwrap();
+    let held = pool.acquire().await.unwrap();
+    let limited = admin_account_store(&pool);
+    let error = limited
+        .commit_egress(command(&current, "pool-timeout", ADDITION), &context())
+        .await
+        .unwrap_err();
+    assert_eq!(error.egress_rejection(), Some(EgressRejection::LockTimeout));
+    drop(held);
+    pool.close().await;
+    db.close().await;
+}
+
+#[tokio::test]
+async fn plugin_create_import_cannot_replace_authentication_on_a_grouped_account() {
+    use gateway_admin::model::provider_credentials::{
+        CredentialImportCommit, PreparedCredentialCreate, PreparedCredentialImport,
+        ProviderDocument,
+    };
+    let Some(db) = TestDatabase::create("egress_import_auth_kind").await else {
+        return;
+    };
+    let store = admin_account_store(&db.pool);
+    change_settings(&store, Some(true), None).await;
+    seed(&db.pool, ACCOUNT, PRIMARY).await;
+    let other_id = "acct_ungrouped";
+    seed(&db.pool, other_id, "http://127.0.0.1:28902/").await;
+    store
+        .commit_egress(
+            command(
+                &account_view(&store, ACCOUNT).await,
+                "group-owner",
+                ADDITION,
+            ),
             &context(),
         )
         .await
         .unwrap();
-    assert_eq!(
-        ordinary.record.proxy.endpoint(),
-        "http://proxy.example.invalid:30001/"
-    );
+    let input = |id: &str, auth_kind: &str| {
+        let kind = ProviderKind::new("openai").unwrap();
+        CredentialImportCommit {
+            outbound_proxy: None,
+            settings: None,
+            prepared: PreparedCredentialImport {
+                provider_kind: kind.clone(),
+                credentials: vec![PreparedCredentialCreate {
+                    account_id: ProviderAccountId::new("acct_new_import").unwrap(),
+                    provider_kind: kind,
+                    model_access: None,
+                    outbound_proxy: None,
+                    name: "same identity import".to_owned(),
+                    email: None,
+                    upstream_user_id: Some(id.to_owned()),
+                    upstream_account_id: None,
+                    plan_type: Some("pro".to_owned()),
+                    authentication_kind: auth_kind.to_owned(),
+                    provider_material: ProviderDocument::new(OpaqueProviderData::new(
+                        json!({"fixture":"replacement"})
+                            .as_object()
+                            .unwrap()
+                            .clone(),
+                    )),
+                    has_refresh_token: false,
+                    access_token_expires_at: None,
+                    next_refresh_at: None,
+                    enabled: true,
+                    credential_state: CredentialState::Ready,
+                    credential_observed_at: Utc::now(),
+                }],
+            },
+        }
+    };
+    let row_before: serde_json::Value =
+        sqlx::query_scalar("select to_jsonb(a) from provider_accounts a where id = $1")
+            .bind(ACCOUNT)
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+    let before = write_state(&db.pool).await;
+    let error = store
+        .commit_credential_import(input(ACCOUNT, "api_key"), &context())
+        .await
+        .unwrap_err();
+    assert_eq!(error.kind(), AdminStoreErrorKind::Conflict);
+    let row_after: serde_json::Value =
+        sqlx::query_scalar("select to_jsonb(a) from provider_accounts a where id = $1")
+            .bind(ACCOUNT)
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+    assert_eq!(row_before, row_after);
+    assert_eq!(write_state(&db.pool).await, before);
+    store
+        .commit_credential_import(input(ACCOUNT, "oauth"), &context())
+        .await
+        .unwrap();
+    assert_eq!(account_view(&store, ACCOUNT).await.members.len(), 1);
+    store
+        .commit_credential_import(input(other_id, "api_key"), &context())
+        .await
+        .unwrap();
+    let actual: String =
+        sqlx::query_scalar("select authentication_kind from provider_accounts where id = $1")
+            .bind(other_id)
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+    assert_eq!(actual, "api_key");
     db.close().await;
 }

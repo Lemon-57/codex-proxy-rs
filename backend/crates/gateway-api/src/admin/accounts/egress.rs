@@ -5,7 +5,7 @@ use axum::{
     extract::{DefaultBodyLimit, rejection::JsonRejection},
 };
 use gateway_admin::{
-    model::AdminErrorKind,
+    model::{AdminErrorKind, auth::AdminPrincipal},
     ports::store::{EgressAccountsQuery, EgressCommitInput, EgressRejection, UpdateEgressSettings},
 };
 
@@ -56,6 +56,7 @@ async fn commit<S: SessionState + Send + Sync>(
     State(state): State<S>,
     input: Result<Json<EgressCommitInput>, JsonRejection>,
 ) -> Result<impl IntoResponse, AdminError> {
+    reject_plugin(&auth)?;
     let Json(input) = input.map_err(|_| invalid_request(EgressRejection::InvalidRequest))?;
     let receipt = state
         .admin_services()
@@ -108,6 +109,7 @@ async fn update_settings<S: SessionState + Send + Sync>(
     State(state): State<S>,
     input: Result<Json<UpdateEgressSettings>, JsonRejection>,
 ) -> Result<impl IntoResponse, AdminError> {
+    reject_plugin(&auth)?;
     let Json(input) = input.map_err(|_| invalid_request(EgressRejection::InvalidRequest))?;
     let settings = state
         .admin_services()
@@ -125,6 +127,13 @@ fn invalid_request(rejection: EgressRejection) -> AdminError {
     AdminError::invalid_request(StatusCode::UNPROCESSABLE_ENTITY, rejection.code())
 }
 
+fn reject_plugin(auth: &AdminAuth) -> Result<(), AdminError> {
+    if matches!(&auth.context().principal, AdminPrincipal::Plugin { .. }) {
+        return Err(AdminError::forbidden());
+    }
+    Ok(())
+}
+
 fn map_error(error: AdminServiceError) -> AdminError {
     if error.kind() == AdminErrorKind::Invalid {
         let rejection = if error.message() == EgressRejection::UrlNotCanonical.code() {
@@ -132,7 +141,7 @@ fn map_error(error: AdminServiceError) -> AdminError {
         } else {
             EgressRejection::InvalidRequest
         };
-        return invalid_request(rejection);
+        return invalid_request(rejection).with_diagnostic(error);
     }
     map_service_error(error)
 }

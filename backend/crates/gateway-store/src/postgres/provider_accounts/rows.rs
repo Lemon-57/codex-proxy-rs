@@ -413,7 +413,7 @@ pub(crate) fn account_record_from_row(
         CREDENTIALS_MAX_BYTES,
     )?;
     Ok(ProviderAccountRecord {
-        summary: account_summary_from_row(row)?,
+        summary: ProviderAccountSummary::try_from(row)?,
         provider_credentials_json: credentials,
     })
 }
@@ -496,82 +496,86 @@ pub(crate) fn quota_version_from_row(
     }))
 }
 
-pub(crate) fn account_summary_from_row(
-    row: sqlx::postgres::PgRow,
-) -> StoreResult<ProviderAccountSummary> {
-    let revision = row
-        .try_get::<i64, _>("credential_revision")
-        .map_err(|source| invalid("invalid credential revision").with_source(source))?;
-    let status = account_status_facts_from_row(&row)?;
-    let concurrency_limit = get::<Option<i64>>(&row, "concurrency_limit")?
-        .map(|value| {
-            u32::try_from(value)
-                .ok()
-                .and_then(AccountConcurrencyLimit::new)
-                .ok_or_else(|| invalid("invalid concurrency_limit"))
-        })
-        .transpose()?;
-    let weight = u16::try_from(get::<i16>(&row, "weight")?)
-        .ok()
-        .and_then(AccountWeight::new)
-        .ok_or_else(|| invalid("invalid weight"))?;
-    Ok(ProviderAccountSummary {
-        quota_paused: status.quota_paused,
-        quota_settings: get::<sqlx::types::Json<gateway_core::account::AccountQuotaSettings>>(
-            &row,
-            "quota_settings",
-        )?
-        .0,
-        auto_use_quota_credits: get(&row, "auto_use_quota_credits")?,
-        outbound_proxy_id: get(&row, "outbound_proxy_id")?,
-        outbound_proxy_enabled: get(&row, "outbound_proxy_enabled")?,
-        request_location: super::super::proxies::effective_location_from_row(&row)?,
-        outbound_proxy: get::<Option<String>>(&row, "outbound_proxy_url")?
-            .map(|url| {
-                let limit = u32::try_from(get::<i64>(
-                    &row,
-                    "outbound_proxy_max_websocket_connections",
-                )?)
-                .map_err(|source| invalid("invalid proxy websocket limit").with_source(source))?;
-                gateway_core::account::OutboundProxy::parse(&url)
-                    .map(|proxy| proxy.with_max_websocket_connections(limit))
-                    .map_err(|source| invalid("invalid outbound proxy").with_source(source))
+impl TryFrom<sqlx::postgres::PgRow> for ProviderAccountSummary {
+    type Error = StoreError;
+
+    fn try_from(row: sqlx::postgres::PgRow) -> StoreResult<Self> {
+        let revision = row
+            .try_get::<i64, _>("credential_revision")
+            .map_err(|source| invalid("invalid credential revision").with_source(source))?;
+        let status = account_status_facts_from_row(&row)?;
+        let concurrency_limit = get::<Option<i64>>(&row, "concurrency_limit")?
+            .map(|value| {
+                u32::try_from(value)
+                    .ok()
+                    .and_then(AccountConcurrencyLimit::new)
+                    .ok_or_else(|| invalid("invalid concurrency_limit"))
             })
-            .transpose()?,
-        egress_members: super::egress::hydrate_members(&row)?,
-        egress_routing: get(&row, "egress_routing")?,
-        id: get(&row, "id")?,
-        provider_kind: get(&row, "provider_kind")?,
-        name: get(&row, "name")?,
-        notes: get(&row, "notes")?,
-        supplier: get(&row, "supplier")?,
-        manual_starts_at: get(&row, "manual_starts_at")?,
-        manual_expires_at: get(&row, "manual_expires_at")?,
-        email: get(&row, "email")?,
-        upstream_user_id: get(&row, "upstream_user_id")?,
-        upstream_account_id: get(&row, "upstream_account_id")?,
-        plan_type: get(&row, "plan_type")?,
-        authentication_kind: get(&row, "authentication_kind")?,
-        credential_revision: Revision::new(to_u64(revision)?)?,
-        has_refresh_token: get(&row, "has_refresh_token")?,
-        access_token_expires_at: status.access_token_expires_at.map(Into::into),
-        next_refresh_at: get(&row, "next_refresh_at")?,
-        enabled: status.enabled,
-        concurrency_limit,
-        weight,
-        model_access: get::<sqlx::types::Json<gateway_core::account::AccountModelAccess>>(
-            &row,
-            "model_access_json",
-        )?
-        .0,
-        credential_state: status.credential_state,
-        credential_observed_at: get(&row, "credential_observed_at")?,
-        quota: status.quota,
-        last_error_reason: status.last_error_reason,
-        last_error_message: status.last_error_message,
-        created_at: get(&row, "created_at")?,
-        updated_at: get(&row, "updated_at")?,
-    })
+            .transpose()?;
+        let weight = u16::try_from(get::<i16>(&row, "weight")?)
+            .ok()
+            .and_then(AccountWeight::new)
+            .ok_or_else(|| invalid("invalid weight"))?;
+        Ok(Self {
+            quota_paused: status.quota_paused,
+            quota_settings: get::<sqlx::types::Json<gateway_core::account::AccountQuotaSettings>>(
+                &row,
+                "quota_settings",
+            )?
+            .0,
+            auto_use_quota_credits: get(&row, "auto_use_quota_credits")?,
+            outbound_proxy_id: get(&row, "outbound_proxy_id")?,
+            outbound_proxy_enabled: get(&row, "outbound_proxy_enabled")?,
+            request_location: super::super::proxies::effective_location_from_row(&row)?,
+            outbound_proxy: get::<Option<String>>(&row, "outbound_proxy_url")?
+                .map(|url| {
+                    let limit = u32::try_from(get::<i64>(
+                        &row,
+                        "outbound_proxy_max_websocket_connections",
+                    )?)
+                    .map_err(|source| {
+                        invalid("invalid proxy websocket limit").with_source(source)
+                    })?;
+                    gateway_core::account::OutboundProxy::parse(&url)
+                        .map(|proxy| proxy.with_max_websocket_connections(limit))
+                        .map_err(|source| invalid("invalid outbound proxy").with_source(source))
+                })
+                .transpose()?,
+            egress_members: super::egress::hydrate_members(&row)?,
+            egress_routing: get(&row, "egress_routing")?,
+            id: get(&row, "id")?,
+            provider_kind: get(&row, "provider_kind")?,
+            name: get(&row, "name")?,
+            notes: get(&row, "notes")?,
+            supplier: get(&row, "supplier")?,
+            manual_starts_at: get(&row, "manual_starts_at")?,
+            manual_expires_at: get(&row, "manual_expires_at")?,
+            email: get(&row, "email")?,
+            upstream_user_id: get(&row, "upstream_user_id")?,
+            upstream_account_id: get(&row, "upstream_account_id")?,
+            plan_type: get(&row, "plan_type")?,
+            authentication_kind: get(&row, "authentication_kind")?,
+            credential_revision: Revision::new(to_u64(revision)?)?,
+            has_refresh_token: get(&row, "has_refresh_token")?,
+            access_token_expires_at: status.access_token_expires_at.map(Into::into),
+            next_refresh_at: get(&row, "next_refresh_at")?,
+            enabled: status.enabled,
+            concurrency_limit,
+            weight,
+            model_access: get::<sqlx::types::Json<gateway_core::account::AccountModelAccess>>(
+                &row,
+                "model_access_json",
+            )?
+            .0,
+            credential_state: status.credential_state,
+            credential_observed_at: get(&row, "credential_observed_at")?,
+            quota: status.quota,
+            last_error_reason: status.last_error_reason,
+            last_error_message: status.last_error_message,
+            created_at: get(&row, "created_at")?,
+            updated_at: get(&row, "updated_at")?,
+        })
+    }
 }
 
 pub(crate) fn get<'r, T>(row: &'r sqlx::postgres::PgRow, column: &'static str) -> StoreResult<T>

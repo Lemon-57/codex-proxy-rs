@@ -185,6 +185,11 @@ impl AccountRecord {
             .as_ref()
             .filter(|_| self.outbound_proxy_enabled)
     }
+
+    #[must_use]
+    pub fn egress_primary_blocked(&self) -> bool {
+        self.egress_declared && self.effective_outbound_proxy().is_none()
+    }
 }
 
 pub use super::observability::{

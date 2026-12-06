@@ -8,6 +8,7 @@ use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use gateway_core::account::{OutboundProxy, ProviderAccountId};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest as _, Sha256};
 
 use super::backup::BackupStorePorts;
 use crate::model::{
@@ -86,7 +87,7 @@ impl AdminStoreError {
     }
 
     #[must_use]
-    pub fn egress(rejection: EgressRejection) -> Self {
+    pub fn egress(resource: &'static str, rejection: EgressRejection) -> Self {
         let kind = match rejection {
             EgressRejection::InvalidRequest | EgressRejection::UrlNotCanonical => {
                 AdminStoreErrorKind::Invalid
@@ -94,12 +95,25 @@ impl AdminStoreError {
             EgressRejection::AccountNotFound | EgressRejection::CommitNotFound => {
                 AdminStoreErrorKind::NotFound
             }
-            EgressRejection::LockTimeout => AdminStoreErrorKind::Unavailable,
-            _ => AdminStoreErrorKind::Conflict,
+            EgressRejection::LockTimeout | EgressRejection::StoreUnavailable => {
+                AdminStoreErrorKind::Unavailable
+            }
+            EgressRejection::IdempotencyConflict
+            | EgressRejection::WritesDisabled
+            | EgressRejection::UnsupportedAccount
+            | EgressRejection::AccountPredatesActivation
+            | EgressRejection::PrimaryChanged
+            | EgressRejection::PrimaryUnavailable
+            | EgressRejection::GroupChanged
+            | EgressRejection::PlanChanged
+            | EgressRejection::EndpointConflict
+            | EgressRejection::EndpointReserved
+            | EgressRejection::GroupFull
+            | EgressRejection::SettingsRevisionConflict => AdminStoreErrorKind::Conflict,
         };
         Self {
             egress_rejection: Some(rejection),
-            ..Self::new(kind, "account egress", rejection.code())
+            ..Self::new(kind, resource, rejection.code())
         }
     }
 
@@ -158,6 +172,7 @@ pub enum EgressRejection {
     InvalidRequest,
     UrlNotCanonical,
     LockTimeout,
+    StoreUnavailable,
 }
 
 impl EgressRejection {
@@ -181,6 +196,7 @@ impl EgressRejection {
             Self::InvalidRequest => "egress_invalid_request",
             Self::UrlNotCanonical => "egress_url_not_canonical",
             Self::LockTimeout => "egress_lock_timeout",
+            Self::StoreUnavailable => "egress_store_unavailable",
         }
     }
 }
@@ -188,6 +204,51 @@ impl EgressRejection {
 pub const EGRESS_MAX_POSITION: u16 = 31;
 pub const EGRESS_HOST: &str = "127.0.0.1";
 pub const EGRESS_PORTS: std::ops::RangeInclusive<u16> = 30000..=32767;
+
+/// TCP 端点归属不受代理协议、认证或回环别名影响
+#[must_use]
+pub fn normalized_proxy_endpoint(value: &str) -> Option<(String, u16)> {
+    let url = url::Url::parse(value).ok()?;
+    // SOCKS 等非特殊 scheme 的 DNS 和 IPv4 主机按普通 URL 主机规则再解析
+    let host = match url.host()? {
+        url::Host::Domain(value) => url::Host::parse(value.trim_end_matches('.')).ok()?,
+        url::Host::Ipv4(value) => url::Host::Ipv4(value),
+        url::Host::Ipv6(value) => url::Host::Ipv6(value),
+    };
+    let host = match host {
+        url::Host::Ipv4(value) if value.is_loopback() || value.is_unspecified() => {
+            EGRESS_HOST.to_owned()
+        }
+        url::Host::Ipv6(value)
+            if value.is_loopback()
+                || value.is_unspecified()
+                || value
+                    .to_ipv4_mapped()
+                    .is_some_and(|ip| ip.is_loopback() || ip.is_unspecified()) =>
+        {
+            EGRESS_HOST.to_owned()
+        }
+        url::Host::Domain(value) if value.eq_ignore_ascii_case("localhost") => {
+            EGRESS_HOST.to_owned()
+        }
+        value => value.to_string(),
+    };
+    Some((host, url.port_or_known_default()?))
+}
+
+/// 成员表约束保证历史归属也位于永久保留的回环端口段内
+#[must_use]
+pub fn reserved_egress_port(proxy: &OutboundProxy) -> Option<u16> {
+    let (host, port) = normalized_proxy_endpoint(proxy.expose_url())?;
+    (host == EGRESS_HOST && EGRESS_PORTS.contains(&port)).then_some(port)
+}
+
+fn is_nonempty_unreserved(value: &str) -> bool {
+    !value.is_empty()
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'~' | b'-'))
+}
 
 /// 成员 URL 必须保留认证字节并使用规范的 HTTP 回环端点
 #[must_use]
@@ -201,9 +262,15 @@ pub fn parse_egress_member_url(value: &str) -> Option<OutboundProxy> {
     (proxy.expose_url() == value
         && endpoint.host() == EGRESS_HOST
         && EGRESS_PORTS.contains(&endpoint.port())
-        && !url.username().is_empty()
-        && url.password().is_some_and(|password| !password.is_empty()))
+        && is_nonempty_unreserved(url.username())
+        && url.password().is_some_and(is_nonempty_unreserved))
     .then_some(proxy)
+}
+
+/// 主出口和附加成员均按代理解析后的完整 URL 计算摘要
+#[must_use]
+pub fn egress_url_sha256(proxy: &OutboundProxy) -> String {
+    hex::encode(Sha256::digest(proxy.expose_url().as_bytes()))
 }
 
 #[derive(Clone, Deserialize, Serialize, PartialEq, Eq)]
@@ -586,11 +653,7 @@ pub trait AccountStore:
 }
 
 fn egress_store_unavailable() -> AdminStoreError {
-    AdminStoreError::new(
-        AdminStoreErrorKind::Unavailable,
-        "account egress",
-        "store operation unavailable",
-    )
+    AdminStoreError::egress("account egress", EgressRejection::StoreUnavailable)
 }
 
 /// 可丢失账号运行态的管理读端口；跨存储编排由 Admin application service 拥有

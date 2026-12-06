@@ -1545,8 +1545,8 @@ Search 的选号限制不约束插件在选号后主动改写正文。
 
 ### OpenAI OAuth 附加出口
 
-接口使用本章的管理员鉴权，响应数据位于管理信封的 `data`。POST 接受不超过 64 KiB 的 JSON 正文。
-正文超限、JSON 格式错误或含未知字段时返回 `422` 和 `egress_invalid_request`
+接口使用本章的管理员鉴权，响应数据位于管理信封的 `data`。POST 拒绝插件身份，接受不超过 64 KiB 的 JSON 正文。
+正文超限、JSON 格式错误、缺少 JSON Content-Type 或含未知字段时返回 `422` 和 `egress_invalid_request`
 
 | 方法 | 路径 | 请求 | 结果 |
 | --- | --- | --- | --- |
@@ -1556,7 +1556,7 @@ Search 的选号限制不约束插件在选号后主动改写正文。
 | `GET` | `/api/admin/accounts/egress/settings` | 无 | `{ groupWritesEnabled, routingEnabled, activatedAt, revision }` |
 | `POST` | `/api/admin/accounts/egress/settings` | `{ expectedRevision, groupWritesEnabled?, routingEnabled? }` | 提交后的设置，至少提供一个开关 |
 
-账号查询只包含存活的 OpenAI OAuth 账号。`createdSince` 为含边界的 RFC 3339 时间，`afterId` 为不含边界的账号 ID。
+账号查询只包含存活的 OpenAI OAuth 账号，按 ID 字节序排列。`createdSince` 为含边界的 RFC 3339 时间，`afterId` 为不含边界的账号 ID。
 `limit` 取 1–200，默认 200。继续翻页时传上一页的 `nextAfterId`，末页为 `null`。
 账号项包含 `accountId`、`planType`、`createdAt`、`enabled`、`credentialRevision`、`outboundProxyId`、
 `outboundProxyEndpoint`、`primaryUsable`、`primaryUrlSha256` 和按 `position` 排序的 `members`。
@@ -1567,7 +1567,7 @@ Search 的选号限制不约束插件在选号后主动改写正文。
 提交时，`expected` 提供本次扫描基线的 `{ outboundProxyId, primaryUrlSha256, planType, members: [{ position, endpoint }] }`。
 `planType` 使用首次在 `activatedAt` 之后观测到的 `pro` 或 `prolite`，保存时复核当前套餐。
 `add` 提供 1–30 项 `{ position, proxyUrl }`，位置从持久成员最大位置的下一位连续递增，累计最多 31 项。
-成员 URL 使用 `http://<user>:<pass>@127.0.0.1:<port>/`，端口取 30000–32767，认证按规范 URL 编码并保留大小写及尾部 `/`。
+成员 URL 使用 `http://<user>:<pass>@127.0.0.1:<port>/`，端口取 30000–32767。用户名和密码均非空，仅使用 `[A-Za-z0-9._~-]`，保留大小写及尾部 `/`。
 请求中的 URL 含凭据，按代理凭据保护。成功后可通过回执核对每项端点及摘要
 
 `idempotencyKey` 长 8–160 个字符。同一键与同一请求重试返回原配置版本和成员，`replayed` 为 `true`，账号删除后仍可查询回执。
@@ -1586,6 +1586,7 @@ Search 的选号限制不约束插件在选号后主动改写正文。
 | `409` | `egress_idempotency_conflict`、`egress_writes_disabled`、`egress_unsupported_account`、`egress_account_predates_activation`、`egress_primary_changed`、`egress_primary_unavailable`、`egress_group_changed`、`egress_plan_changed`、`egress_endpoint_conflict`、`egress_group_full`、`egress_settings_revision_conflict` |
 | `422` | `egress_invalid_request`、`egress_url_not_canonical` |
 | `503` | `egress_lock_timeout`。提交超时回滚后使用原请求和原幂等键重试 |
+| `503` | `egress_store_unavailable`。存储实现未提供附加出口操作 |
 
 ### 独立代理管理 / Managed Proxies
 
@@ -1622,8 +1623,8 @@ Search 的选号限制不约束插件在选号后主动改写正文。
 记录版本过期、重复 URL 或代理正在用于账号导入时对应 409，并发测试满载对应 429；
 添加和测试在各项的 `httpStatus` 返回这些状态，其他单项接口使用 HTTP 状态码
 
-普通代理创建、修改 URL、指派与账号导入使用同一端点保留约束。
-`127.0.0.0/8`、`::1`、`localhost` 的 30000–32767 端口保留给附加出口，使用时返回 `409` 和 `egress_endpoint_reserved`。
+普通代理创建、修改 URL、指派、账号导入与 OAuth 授权启动使用同一端点保留约束。
+`127.0.0.0/8`、`::1`、`localhost`、`0.0.0.0`、`::`，以及 IPv4 回环或未指定地址的 IPv6 映射形式，均保留 30000–32767 端口给附加出口。使用时返回 `409` 和 `egress_endpoint_reserved`。
 批量创建通过对应项的 `httpStatus` 和 `message` 返回此错误
 
 代理列表只返回关联账号数量。关联账号按需查询，每项包含 `id`、`name`、`email`、`provider`、`enabled`、
