@@ -82,7 +82,7 @@ impl CodexProvider {
                 session_affinity_hash.as_deref(),
             ),
             None,
-            self.client.egress_locator(),
+            self.client.downstream_state_locator(),
         )
         .map_err(|error| *error)?;
         self.messages_stream(

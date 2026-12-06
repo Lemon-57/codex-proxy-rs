@@ -1,9 +1,10 @@
-//! Codex Live 语音会话：SDP 引导 attempt、call 会话注册表与账号级 sideband 网关。
+//! Codex Live 的 SDP 引导、通话注册和账号级 sideband 网关
 //!
 //! 通话引导（`POST /v1/live`）复用 Provider HTTP 端点通道：Core 路由按客户端
 //! Key 的账号范围选路，Provider 把固定端点 `codex/realtime/calls` 映射到
-//! Codex backend，并把成功响应 `Location` 里的 call id 登记到进程内注册表。
+//! Codex backend，并把成功响应 `Location` 里的 call id 登记到进程内注册表
 //! 后续 sideband / hangup 由 [`CodexLiveGateway`] 复核账号与创建通话时的主出口
+//! 音频由客户端与上游直传，不经过网关
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -115,6 +116,7 @@ impl CodexLiveRegistry {
         client_api_key_id: ClientApiKeyId,
         upstream_model: UpstreamModelId,
         profile: CodexWireProfile,
+        egress_key: &str,
     ) {
         if !is_valid_call_id(call_id) {
             return;
@@ -127,7 +129,7 @@ impl CodexLiveRegistry {
                 owner: LiveCallOwner {
                     account_id: account.id().clone(),
                     profile,
-                    egress_key: account_egress_key(account, dial_proxy(account)),
+                    egress_key: egress_key.to_owned(),
                     egress_declared: account.egress().declared,
                 },
                 upstream_model,
@@ -185,8 +187,7 @@ impl CodexLiveRegistry {
         entries.remove(call_id);
     }
 
-    /// hangup 前的身份复验；不认领，也不因 sideband 已连接而拒绝——
-    /// 挂断必须随时可用，否则通话中无法主动结束。
+    /// hangup 允许在 sideband 已连接时查询归属，随后仍须复核当前凭据和主出口
     fn peek_owner(
         &self,
         call_id: &str,
@@ -538,6 +539,7 @@ fn cold_live_call_stream(request: ColdLiveCall) -> EventStream {
                 request.context.client_api_key_ref().clone(),
                 request.upstream_model.clone(),
                 profile,
+                client.egress_key(),
             );
         } else {
             tracing::warn!(
@@ -603,7 +605,7 @@ impl CodexLiveGateway {
             ));
         }
         let proxy = dial_proxy(&account);
-        // 通话建立时已入组或随后入组，都沿用建立时的主出口身份
+        // 通话建立时已入组或随后入组，都沿用建立时的主出口和 OAuth workspace
         if (owner.egress_declared || account.egress().declared)
             && (proxy.is_some_and(OutboundProxy::is_blocked)
                 || account_egress_key(&account, proxy) != owner.egress_key)

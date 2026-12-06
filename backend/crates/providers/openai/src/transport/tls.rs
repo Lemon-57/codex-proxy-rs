@@ -38,6 +38,8 @@ pub const SSL_CERT_FILE_ENV: &str = "SSL_CERT_FILE";
 pub enum CustomCaError {
     #[error("invalid account proxy configuration")]
     ProxyConfiguration,
+    #[error("account primary egress is blocked")]
+    EgressPrimaryBlocked,
     /// 读取 CA 证书文件失败
     #[error(
         "Failed to read CA certificate file {} selected by {}: {source}. {hint}",

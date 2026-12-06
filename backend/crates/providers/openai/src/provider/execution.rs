@@ -379,7 +379,7 @@ impl CodexProvider {
                 affinity_hash,
             ),
             None,
-            client.egress_locator(),
+            client.downstream_state_locator(),
         )
         .map_err(|error| *error)?;
         let events = cold_json_response_stream(ColdJsonResponse {
@@ -621,18 +621,24 @@ pub(super) async fn create_response_attempt(
             request,
             request_context,
             Some(lease.account_id().as_str()),
-            lease.account().egress().declared,
             |locator| {
-                if lease.egress().is_some() {
-                    return Ok(Cow::Borrowed(client));
-                }
-                let assignment = select_attempt_egress(
-                    lease,
-                    context,
-                    egress_sticky_key(request.downstream_websocket_connection_id.as_deref(), exact_egress_affinity_hash),
-                    request.previous_response_id(),
-                    locator.or_else(|| client.egress_locator()),
-                ).map_err(CodexClientError::Outbound)?;
+                let assignment = if let Some(assignment) = lease.egress() {
+                    // 已分配的租约仍可能携带延迟构建的基础 client
+                    if client.egress_send_marker().is_some() {
+                        return Ok(Cow::Borrowed(client));
+                    }
+                    assignment
+                } else {
+                    select_attempt_egress(
+                        lease,
+                        context,
+                        egress_sticky_key(request.downstream_websocket_connection_id.as_deref(), exact_egress_affinity_hash),
+                        request.previous_response_id().filter(|_| {
+                            transport_requirement(request) == TransportRequirement::ExactWebSocketContinuation
+                        }),
+                        locator.or_else(|| client.downstream_state_locator()),
+                    ).map_err(CodexClientError::Outbound)?
+                };
                 lease.authentication().model_client_for_egress(client, lease.account(), assignment)
                     .map(Cow::Owned)
             },
@@ -690,7 +696,7 @@ pub(super) async fn create_json_attempt(
         biased;
         _ = request.context.cancellation().cancelled() => Err(CodexHandshakeAttemptError::Cancelled),
         _ = request.context.deadline().wait() => Err(CodexHandshakeAttemptError::Timeout),
-        response = request.client.send_with_untracked_http_body(request.client.post_raw_json(
+        response = request.client.send_fixed_http_body(request.client.post_raw_json(
             request.endpoint_path,
             request.body.clone(),
             &request.passthrough_headers,

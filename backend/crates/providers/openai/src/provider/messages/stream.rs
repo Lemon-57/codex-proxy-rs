@@ -50,7 +50,7 @@ pub(super) fn cold_messages_stream(mut request: ColdMessages) -> EventStream {
             biased;
             _ = request.context.cancellation().cancelled() => Err(provider_error(ProviderErrorKind::Cancelled, UpstreamSendState::NotSent)),
             _ = request.context.deadline().wait() => Err(provider_error(ProviderErrorKind::Timeout, UpstreamSendState::NotSent)),
-            response = request.client.send_with_untracked_http_body(request.client.post_messages(endpoint, std::mem::take(&mut request.body), &request.passthrough_headers, upstream_context)) => {
+            response = request.client.send_fixed_http_body(request.client.post_messages(endpoint, std::mem::take(&mut request.body), &request.passthrough_headers, upstream_context)) => {
                 match response {
                     Ok(response) => Ok(response),
                     Err(error) => {
