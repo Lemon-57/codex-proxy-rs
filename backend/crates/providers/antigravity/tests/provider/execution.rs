@@ -2209,7 +2209,7 @@ async fn oauth_generation_health_errors_are_persisted_and_retryable() {
             assert_eq!(mapped.kind(), GatewayErrorKind::UpstreamUnavailable);
             assert_eq!(
                 mapped.safe_message(),
-                "The upstream account does not have permission for this request."
+                "The upstream account cannot access the service."
             );
             if attempt < attempts {
                 assert_eq!(fixture.store.primary().account().last_error_reason(), None);

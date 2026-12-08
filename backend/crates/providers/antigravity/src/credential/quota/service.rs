@@ -504,8 +504,13 @@ impl QuotaService {
                 (AccountErrorReason::AccountBanned, "Google 已停用账号")
             }
             None => {
-                super::super::record_account_failure(self.accounts.as_ref(), account, failure)
-                    .await;
+                super::super::record_account_failure(
+                    self.accounts.as_ref(),
+                    &self.health_mark_gate,
+                    account,
+                    failure,
+                )
+                .await;
                 return;
             }
         };

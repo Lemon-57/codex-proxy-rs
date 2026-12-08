@@ -173,8 +173,13 @@ impl AntigravityProvider {
             return error;
         }
         if error.kind() == Kind::Unauthorized {
-            crate::credential::record_account_failure(self.accounts.as_ref(), account, &error)
-                .await;
+            crate::credential::record_account_failure(
+                self.accounts.as_ref(),
+                self.quota.health_mark_gate(),
+                account,
+                &error,
+            )
+            .await;
         }
         if !matches!(
             error.kind(),

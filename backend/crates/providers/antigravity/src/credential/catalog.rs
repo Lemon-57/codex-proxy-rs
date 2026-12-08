@@ -42,6 +42,7 @@ pub(crate) struct CatalogService {
     observed:
         Mutex<BTreeMap<ProviderAccountId, (gateway_core::account::CredentialRevision, SystemTime)>>,
     refresh_cursor: AtomicUsize,
+    health_mark_gate: crate::transport::health::HealthMarkGate,
 }
 
 impl CatalogService {
@@ -61,7 +62,16 @@ impl CatalogService {
             generation: AtomicU64::new(0),
             observed: Mutex::default(),
             refresh_cursor: AtomicUsize::new(0),
+            health_mark_gate: Default::default(),
         }
+    }
+
+    pub(crate) fn with_health_mark_gate(
+        mut self,
+        gate: crate::transport::health::HealthMarkGate,
+    ) -> Self {
+        self.health_mark_gate = gate;
+        self
     }
 
     pub(crate) fn invalidate(&self) {
@@ -307,8 +317,13 @@ impl CatalogService {
             let observed_at = SystemTime::now();
             let result = client.catalog(&material.api_key).await;
             if let Err(failure) = &result {
-                super::record_account_failure(self.accounts.as_ref(), &current.account, failure)
-                    .await;
+                super::record_account_failure(
+                    self.accounts.as_ref(),
+                    &self.health_mark_gate,
+                    &current.account,
+                    failure,
+                )
+                .await;
             }
             let catalog = result.map_err(|e| {
                 error(AdminKind::Unavailable)
@@ -329,7 +344,13 @@ impl CatalogService {
         let observed_at = SystemTime::now();
         let result = client.catalog(&material.access_token).await;
         if let Err(error) = &result {
-            super::record_account_failure(self.accounts.as_ref(), &current.account, error).await;
+            super::record_account_failure(
+                self.accounts.as_ref(),
+                &self.health_mark_gate,
+                &current.account,
+                error,
+            )
+            .await;
         }
         let catalog = result.map_err(|e| match e.kind() {
             Kind::Unauthorized => error(AdminKind::CredentialRefreshRequired).with_source(e),

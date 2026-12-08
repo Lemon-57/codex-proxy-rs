@@ -15,9 +15,9 @@ alter table runtime_settings
     default '{"enabled":true,"offShiftSession":"keep","earlyFinish":false,"limitPercent":80}'::jsonb,
   add column antigravity_background_refresh boolean not null default true;
 
-alter table provider_accounts add column quota_exhaustion_deadline timestamptz
-  check (quota_exhaustion_deadline is null or quota_access_state = 'exhausted'
-    or quota_evidence is not distinct from 'credits_available');
+-- 截止时间只在额度耗尽或点数放行时有效，由代码与访问状态一同写入
+-- 合并前版本在蓝绿重叠期仍会改写额度状态而不认识此列，CHECK 待旧版本退役后另行追加
+alter table provider_accounts add column quota_exhaustion_deadline timestamptz;
 
 -- 已有 Antigravity 快照也应在首个模型可重试时释放整号，点数策略切换沿用同一截止时间
 update provider_accounts

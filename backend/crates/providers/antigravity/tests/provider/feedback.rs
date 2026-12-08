@@ -12,8 +12,7 @@ use gateway_core::{
 use serde_json::json;
 use wiremock::{Mock, MockServer, ResponseTemplate, matchers::path};
 
-const ACCOUNT_ACCESS_MESSAGE: &str =
-    "The upstream account does not have permission for this request.";
+const ACCOUNT_ACCESS_MESSAGE: &str = "The upstream account cannot access the service.";
 
 fn fixture_with_enabled_health_marks(origin: &str) -> (Fixture, tempfile::TempDir) {
     let dir = tempfile::tempdir().unwrap();

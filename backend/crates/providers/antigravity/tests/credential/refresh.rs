@@ -67,7 +67,8 @@ async fn token_refresh_preserves_a_denial_recorded_while_refresh_was_in_flight()
     .with_upstream_code(gateway_core::error::OpaqueUpstreamValue::new(
         "TOS_VIOLATION",
     ));
-    super::record_account_failure(store.as_ref(), &loaded.account, &stale).await;
+    super::record_account_failure(store.as_ref(), &Default::default(), &loaded.account, &stale)
+        .await;
     let current = store.primary().loaded.lock().unwrap();
     assert_eq!(current.account.revision(), revision);
     assert_eq!(current.account.credential_state(), CredentialState::Invalid);

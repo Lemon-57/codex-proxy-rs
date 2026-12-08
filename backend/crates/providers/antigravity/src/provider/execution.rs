@@ -407,7 +407,11 @@ impl AntigravityProvider {
                                 && feedback.record_generation_health(&selected.account, &model, eligibility, &error, send, &secrets)
                         });
                         let recorded = if health_failure {
-                            let error = error.with_kind(Kind::PermissionDenied).with_same_account_retry_blocked();
+                            // 健康契约规定账号访问失败的客户端文案，与 Core 通用权限提示区分
+                            let error = error
+                                .with_kind(Kind::PermissionDenied)
+                                .with_account_access_message("The upstream account cannot access the service.")
+                                .with_same_account_retry_blocked();
                             if client_output_started {
                                 error.with_retry_prohibited()
                             } else {

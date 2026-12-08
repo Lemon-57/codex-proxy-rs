@@ -541,7 +541,7 @@ pub(crate) fn client_error(
     };
     let gateway = GatewayError::from_provider(&error);
     let detail = error.client_visible_upstream_error().or(details.as_ref());
-    // 账号访问失败沿用 Core 的静态文案，与换号耗尽后的兜底响应一致
+    // 账号访问失败使用 Core 解析出的静态文案，与换号耗尽后的兜底响应一致
     let message = if account_access_failure {
         gateway.safe_message()
     } else {

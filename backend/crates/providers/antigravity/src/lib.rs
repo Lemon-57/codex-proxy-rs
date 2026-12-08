@@ -33,13 +33,18 @@ pub async fn initialize(
         oauth.clone(),
         release.clone(),
     ));
-    let catalog = Arc::new(credential::catalog::CatalogService::new(
-        kind.clone(),
-        ports.accounts(),
-        credentials.clone(),
-        oauth.registration(),
-        origin.clone(),
-    ));
+    // 目录、额度与生成路径的健康标记共用同一开关
+    let health_mark_gate = transport::health::HealthMarkGate::from_env();
+    let catalog = Arc::new(
+        credential::catalog::CatalogService::new(
+            kind.clone(),
+            ports.accounts(),
+            credentials.clone(),
+            oauth.registration(),
+            origin.clone(),
+        )
+        .with_health_mark_gate(health_mark_gate.clone()),
+    );
     let quota = Arc::new(
         credential::quota::QuotaService::new(
             kind.clone(),
@@ -48,7 +53,7 @@ pub async fn initialize(
             catalog.clone(),
             origin.clone(),
         )
-        .with_health_mark_gate(transport::health::HealthMarkGate::from_env()),
+        .with_health_mark_gate(health_mark_gate),
     );
     let core = Arc::new(
         provider::AntigravityProvider::new(

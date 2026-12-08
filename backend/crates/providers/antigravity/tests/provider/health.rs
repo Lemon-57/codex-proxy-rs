@@ -247,7 +247,7 @@ async fn real_provider_rotates_each_health_class_and_preserves_h3_on_exhaustion(
             assert_eq!(response.kind(), GatewayErrorKind::UpstreamUnavailable);
             assert_eq!(
                 response.safe_message(),
-                "The upstream account does not have permission for this request."
+                "The upstream account cannot access the service."
             );
         }
         let requests = server.received_requests().await.unwrap();

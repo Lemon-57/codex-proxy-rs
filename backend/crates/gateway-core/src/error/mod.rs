@@ -574,6 +574,8 @@ struct ProviderErrorUpstreamValues {
 #[derive(Clone, Default)]
 struct ProviderErrorFailureObservation {
     invalid_request_message: Option<&'static str>,
+    /// Provider 为已确认的账号访问失败指定的静态文案，缺省使用通用权限提示
+    account_access_message: Option<&'static str>,
     /// 网关签发的权威拒绝来源，放在装箱观测中以免增大每个错误值
     refusal_origin: Option<&'static str>,
     invalid_request_details: Option<RequestErrorDetails>,
@@ -633,6 +635,13 @@ impl ProviderError {
         );
         error.failure_observation_mut().invalid_request_message = Some(message);
         error
+    }
+
+    /// 账号访问失败对客户端使用 Provider 指定的静态文案，内部原因仍独立保存
+    #[must_use]
+    pub fn with_account_access_message(mut self, message: &'static str) -> Self {
+        self.failure_observation_mut().account_access_message = Some(message);
+        self
     }
 
     /// 附加本地请求校验的安全机器码与协议字段路径，禁止传入字段值
@@ -1580,7 +1589,11 @@ impl GatewayError {
             ),
             ProviderErrorKind::PermissionDenied => Self::new(
                 GatewayErrorKind::UpstreamUnavailable,
-                "The upstream account does not have permission for this request.",
+                error
+                    .failure_observation
+                    .as_ref()
+                    .and_then(|details| details.account_access_message)
+                    .unwrap_or("The upstream account does not have permission for this request."),
             ),
             ProviderErrorKind::RequestPolicyDenied => error.denied_group_feature.map_or_else(
                 || Self::new(GatewayErrorKind::PolicyDenied, "Request blocked by policy."),

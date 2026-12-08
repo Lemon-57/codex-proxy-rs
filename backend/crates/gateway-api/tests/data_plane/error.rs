@@ -1037,6 +1037,7 @@ async fn exhausted_account_rotation_after_google_entity_404_returns_static_bad_g
     let error = EngineError::Provider(
         ProviderError::new(ProviderErrorKind::PermissionDenied, UpstreamSendState::Sent)
             .with_status(404)
+            .with_account_access_message("The upstream account cannot access the service.")
             .with_replay_safe()
             .with_pre_delivery_retry()
             .with_raw_upstream_error(RawUpstreamError::new(
@@ -1049,6 +1050,6 @@ async fn exhausted_account_rotation_after_google_entity_404_returns_static_bad_g
     let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(
         body["error"]["message"],
-        "The upstream account does not have permission for this request."
+        "The upstream account cannot access the service."
     );
 }
