@@ -57,6 +57,7 @@ pub struct ProviderAccountSummary {
     pub supplier: Option<String>,
     pub manual_starts_at: Option<DateTime<Utc>>,
     pub manual_expires_at: Option<DateTime<Utc>>,
+    pub scheduling_ends_at: Option<DateTime<Utc>>,
     pub outbound_proxy_id: Option<String>,
     pub outbound_proxy_enabled: bool,
     pub request_location: Option<gateway_core::account::RequestLocation>,
@@ -267,6 +268,8 @@ pub struct BatchUpdateProviderAccountsAdmin {
     pub supplier: Option<String>,
     pub manual_starts_at: Option<Option<DateTime<Utc>>>,
     pub manual_expires_at: Option<Option<DateTime<Utc>>>,
+    pub scheduling_ends_at: Option<Option<DateTime<Utc>>>,
+    pub expected_scheduling_ends_at: Option<Option<DateTime<Utc>>>,
     pub outbound_proxy: Option<gateway_admin::model::proxies::AccountProxySelection>,
     pub account_ids: Vec<String>,
     pub name: Option<String>,
@@ -355,7 +358,7 @@ macro_rules! egress_columns {
 }
 pub(crate) use egress_columns;
 
-pub(crate) const ACCOUNT_SELECT: &str = concat!("select coalesce(proxy_enabled, true) as outbound_proxy_enabled, coalesce(max_websocket_connections, 0) as outbound_proxy_max_websocket_connections, auto_location, detected_location_json, location_country, location_region, location_city, location_timezone, outbound_proxy_id, outbound_proxy_url, id, provider_kind, name, notes, supplier, manual_starts_at, manual_expires_at, email, upstream_user_id,
+pub(crate) const ACCOUNT_SELECT: &str = concat!("select coalesce(proxy_enabled, true) as outbound_proxy_enabled, coalesce(max_websocket_connections, 0) as outbound_proxy_max_websocket_connections, auto_location, detected_location_json, location_country, location_region, location_city, location_timezone, outbound_proxy_id, outbound_proxy_url, id, provider_kind, name, notes, supplier, manual_starts_at, manual_expires_at, scheduling_ends_at, email, upstream_user_id,
             upstream_account_id, plan_type, authentication_kind, provider_credentials_json, credential_revision,
             has_refresh_token, access_token_expires_at, next_refresh_at, enabled, quota_settings, quota_paused, auto_use_quota_credits, concurrency_limit, weight, model_access_json, credential_state,
             quota_access_state, quota_evidence, quota_access_observed_at, quota_reset_at, quota_exhaustion_deadline, quota_limit_window_minutes,
@@ -367,7 +370,7 @@ pub(crate) const ACCOUNT_SELECT: &str = concat!("select coalesce(proxy_enabled, 
        on outbound_proxy_id = location_proxy_id
      where id = $1");
 
-pub(crate) const ACCOUNT_SELECT_BY_IDS: &str = concat!("select coalesce(proxy_enabled, true) as outbound_proxy_enabled, coalesce(max_websocket_connections, 0) as outbound_proxy_max_websocket_connections, auto_location, detected_location_json, location_country, location_region, location_city, location_timezone, outbound_proxy_id, outbound_proxy_url, id, provider_kind, name, notes, supplier, manual_starts_at, manual_expires_at, email, upstream_user_id,
+pub(crate) const ACCOUNT_SELECT_BY_IDS: &str = concat!("select coalesce(proxy_enabled, true) as outbound_proxy_enabled, coalesce(max_websocket_connections, 0) as outbound_proxy_max_websocket_connections, auto_location, detected_location_json, location_country, location_region, location_city, location_timezone, outbound_proxy_id, outbound_proxy_url, id, provider_kind, name, notes, supplier, manual_starts_at, manual_expires_at, scheduling_ends_at, email, upstream_user_id,
             upstream_account_id, plan_type, authentication_kind, provider_credentials_json, credential_revision,
             has_refresh_token, access_token_expires_at, next_refresh_at, enabled, quota_settings, quota_paused, auto_use_quota_credits, concurrency_limit, weight, model_access_json, credential_state,
             quota_access_state, quota_evidence, quota_access_observed_at, quota_reset_at, quota_exhaustion_deadline, quota_limit_window_minutes,
@@ -382,7 +385,7 @@ pub(crate) const ACCOUNT_SELECT_BY_IDS: &str = concat!("select coalesce(proxy_en
      where provider_kind = $2
      order by selected.position");
 
-pub(crate) const REFRESH_CANDIDATES_SELECT: &str = concat!("select coalesce(proxy_enabled, true) as outbound_proxy_enabled, coalesce(max_websocket_connections, 0) as outbound_proxy_max_websocket_connections, auto_location, detected_location_json, location_country, location_region, location_city, location_timezone, outbound_proxy_id, outbound_proxy_url, id, provider_kind, name, notes, supplier, manual_starts_at, manual_expires_at, email, upstream_user_id,
+pub(crate) const REFRESH_CANDIDATES_SELECT: &str = concat!("select coalesce(proxy_enabled, true) as outbound_proxy_enabled, coalesce(max_websocket_connections, 0) as outbound_proxy_max_websocket_connections, auto_location, detected_location_json, location_country, location_region, location_city, location_timezone, outbound_proxy_id, outbound_proxy_url, id, provider_kind, name, notes, supplier, manual_starts_at, manual_expires_at, scheduling_ends_at, email, upstream_user_id,
             upstream_account_id, plan_type, authentication_kind, provider_credentials_json, credential_revision,
             has_refresh_token, access_token_expires_at, next_refresh_at, enabled, quota_settings, quota_paused, auto_use_quota_credits, concurrency_limit, weight, model_access_json, credential_state,
             quota_access_state, quota_evidence, quota_access_observed_at, quota_reset_at, quota_exhaustion_deadline, quota_limit_window_minutes,
@@ -457,6 +460,7 @@ pub(crate) fn core_account_from_summary(
         summary.last_error_message,
     )
     .with_scheduling(summary.concurrency_limit, summary.weight)
+    .with_scheduling_ends_at(summary.scheduling_ends_at.map(Into::into))
     .with_model_access(summary.model_access)
     .with_quota_settings(summary.quota_settings, summary.quota_paused)
     .with_auto_use_quota_credits(summary.auto_use_quota_credits)
@@ -557,6 +561,7 @@ impl TryFrom<sqlx::postgres::PgRow> for ProviderAccountSummary {
             supplier: get(&row, "supplier")?,
             manual_starts_at: get(&row, "manual_starts_at")?,
             manual_expires_at: get(&row, "manual_expires_at")?,
+            scheduling_ends_at: get(&row, "scheduling_ends_at")?,
             email: get(&row, "email")?,
             upstream_user_id: get(&row, "upstream_user_id")?,
             upstream_account_id: get(&row, "upstream_account_id")?,

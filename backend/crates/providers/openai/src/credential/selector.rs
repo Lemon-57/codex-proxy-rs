@@ -1636,6 +1636,15 @@ impl CodexCredentialSelector {
                     refresh_candidates = true;
                     continue 'capacity;
                 }
+                // 凭据重读可能跨过调度截止；取租约前按实时时钟复查，避免 T 前选号、T 后才取得租约
+                if !diagnostic
+                    && account
+                        .scheduling_ends_at()
+                        .is_some_and(|ends_at| ends_at <= SystemTime::now())
+                {
+                    refresh_candidates = true;
+                    continue 'capacity;
+                }
                 // 凭据重读和插件选号都可能挂起，取得租约前再次让位于新队首
                 if !waiting.can_try(account.id()) {
                     busy_accounts.insert(account.id().clone());
@@ -1677,6 +1686,16 @@ impl CodexCredentialSelector {
                     }
                     ProviderLeaseAcquisition::Acquired(guard) => guard,
                 };
+                // 取租约本身可能异步跨过截止；此时立即释放租约并重新选择，不能把已到期账号带入绑定或发送
+                if !diagnostic
+                    && account
+                        .scheduling_ends_at()
+                        .is_some_and(|ends_at| ends_at <= SystemTime::now())
+                {
+                    drop(guard);
+                    refresh_candidates = true;
+                    continue 'capacity;
+                }
                 let mut binding_account = image_primary_to_keep.unwrap_or(account.id());
                 let binding_recovery = binding.as_ref().is_some_and(|primary| {
                     request.attempt.session_binding_recovery_from() == Some(primary.account_id())

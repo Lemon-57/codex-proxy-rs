@@ -522,6 +522,10 @@ fn only_quota_observation_advanced(selected: &ProviderAccount, current: &Provide
     if selected == current {
         return true;
     }
+    // 调度截止属于资格事实，和额度观测无关；变化必须按冲突重选
+    if selected.scheduling_ends_at() != current.scheduling_ends_at() {
+        return false;
+    }
     let (before, after) = (selected.quota(), current.quota());
     // 耗尽状态的复核时间依赖观测时刻，必须按冲突处理
     if before.is_exhausted()

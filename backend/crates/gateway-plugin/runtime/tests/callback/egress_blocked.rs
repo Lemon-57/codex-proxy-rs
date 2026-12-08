@@ -76,6 +76,7 @@ impl PluginAccountAccess for Accounts {
             supplier: None,
             manual_starts_at: None,
             manual_expires_at: None,
+            scheduling_ends_at: None,
             outbound_proxy_id: None,
             notes: None,
             email: None,

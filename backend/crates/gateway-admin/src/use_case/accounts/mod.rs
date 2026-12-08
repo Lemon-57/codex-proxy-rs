@@ -957,6 +957,8 @@ impl AccountsService for DefaultAccountsService {
                     BatchUpdateAccounts {
                         quota_settings: None,
                         auto_use_quota_credits: None,
+                        scheduling_ends_at: None,
+                        expected_scheduling_ends_at: None,
                         account_ids: vec![account_id.to_string()],
                         enabled: Some(true),
                         concurrency_limit: None,

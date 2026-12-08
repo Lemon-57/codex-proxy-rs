@@ -387,6 +387,8 @@ async fn disabled_proxy_projects_direct_while_preserving_bindings_and_credential
                     BatchUpdateAccounts {
                         quota_settings: None,
                         auto_use_quota_credits: None,
+                        scheduling_ends_at: None,
+                        expected_scheduling_ends_at: None,
                         account_ids: vec![
                             "acct_enabled_openai".to_owned(),
                             "acct_enabled_xai".to_owned(),
@@ -1255,6 +1257,8 @@ async fn imported_urls_share_one_proxy_and_invalid_batch_preserves_the_binding()
                 BatchUpdateAccounts {
                     quota_settings: None,
                     auto_use_quota_credits: None,
+                    scheduling_ends_at: None,
+                    expected_scheduling_ends_at: None,
                     model_access: Default::default(),
                     account_ids: vec!["acct_one".to_owned(), "acct_missing".to_owned()],
                     enabled: Some(false),

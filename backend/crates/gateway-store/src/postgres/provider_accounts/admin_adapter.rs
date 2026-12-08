@@ -883,6 +883,8 @@ impl AccountStore for PgAdminAccountStore {
                 supplier: command.supplier,
                 manual_starts_at: command.manual_starts_at,
                 manual_expires_at: command.manual_expires_at,
+                scheduling_ends_at: None,
+                expected_scheduling_ends_at: None,
                 enabled: Some(command.enabled),
                 concurrency_limit: Some(command.concurrency_limit),
                 weight: Some(command.weight),
@@ -985,12 +987,17 @@ impl AccountStore for PgAdminAccountStore {
         if command.outbound_proxy.is_some() {
             changed_fields.push("outbound_proxy".to_owned());
         }
+        if command.scheduling_ends_at.is_some() {
+            changed_fields.push("scheduling_ends_at".to_owned());
+        }
         let config_revision = self
             .accounts
             .batch_update_provider_accounts_admin(BatchUpdateProviderAccountsAdmin {
                 supplier: None,
                 manual_starts_at: None,
                 manual_expires_at: None,
+                scheduling_ends_at: command.scheduling_ends_at,
+                expected_scheduling_ends_at: command.expected_scheduling_ends_at,
                 account_ids: command.account_ids,
                 pauses,
                 quota_settings: command.quota_settings,

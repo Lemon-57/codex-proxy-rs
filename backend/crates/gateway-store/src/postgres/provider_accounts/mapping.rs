@@ -36,6 +36,7 @@ pub(crate) fn admin_account_record(
         supplier: summary.supplier,
         manual_starts_at: summary.manual_starts_at,
         manual_expires_at: summary.manual_expires_at,
+        scheduling_ends_at: summary.scheduling_ends_at,
         email: summary.email,
         upstream_user_id: summary.upstream_user_id,
         upstream_account_id: summary.upstream_account_id,

@@ -414,6 +414,28 @@ mod batch_update {
     }
 
     #[test]
+    fn batch_update_scheduling_deadline_should_distinguish_omitted_null_and_time() {
+        let omitted: BatchUpdateAccountsRequest =
+            serde_json::from_value(json!({"accountIds":["acct_test"], "weight": 1}))
+                .expect("omitted deadline");
+        assert!(omitted.scheduling_ends_at.is_none());
+        let cleared: BatchUpdateAccountsRequest = serde_json::from_value(json!({
+            "accountIds":["acct_test"], "schedulingEndsAt": null
+        }))
+        .expect("clear deadline");
+        assert_eq!(cleared.scheduling_ends_at, Some(None));
+        let set: BatchUpdateAccountsRequest = serde_json::from_value(json!({
+            "accountIds":["acct_test"],
+            "schedulingEndsAt": "2026-12-31T23:59:00+08:00",
+            "expectedSchedulingEndsAt": null
+        }))
+        .expect("set deadline");
+        assert!(set.scheduling_ends_at.is_some_and(|value| value.is_some()));
+        assert_eq!(set.expected_scheduling_ends_at, Some(None));
+        set.validate().expect("valid deadline update");
+    }
+
+    #[test]
     fn single_update_should_require_the_same_complete_scheduling_contract() {
         let request: UpdateAccountRequest = serde_json::from_value(json!({
             "accountId": "acct_test",

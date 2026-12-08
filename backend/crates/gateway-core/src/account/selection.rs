@@ -1133,6 +1133,13 @@ impl AccountSelector {
             if status != AccountStatus::Normal || !context.allows_shift(candidate) {
                 return Some(AccountSchedulingBlocker::LocalAvailability);
             }
+            if candidate
+                .account
+                .scheduling_ends_at()
+                .is_some_and(|ends_at| ends_at <= context.now)
+            {
+                return Some(AccountSchedulingBlocker::LocalAvailability);
+            }
         }
         if context.excluded_accounts.contains(candidate.account.id()) {
             return Some(AccountSchedulingBlocker::Excluded);

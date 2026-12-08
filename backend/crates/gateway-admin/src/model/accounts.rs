@@ -147,6 +147,8 @@ pub struct AccountRecord {
     pub supplier: Option<String>,
     pub manual_starts_at: Option<DateTime<Utc>>,
     pub manual_expires_at: Option<DateTime<Utc>>,
+    /// 账号级调度截止；到点后 RS 不再为该账号新取租约
+    pub scheduling_ends_at: Option<DateTime<Utc>>,
     pub id: String,
     pub provider_kind: ProviderKind,
     pub groups: Vec<AccountGroupRef>,
@@ -314,6 +316,10 @@ pub struct AccountUpdateResult {
 pub struct BatchUpdateAccounts {
     pub quota_settings: Option<gateway_core::account::AccountQuotaSettings>,
     pub auto_use_quota_credits: Option<bool>,
+    /// 缺省保留，`Some(None)` 清空，`Some(Some(..))` 设置
+    pub scheduling_ends_at: Option<Option<DateTime<Utc>>>,
+    /// 缺省不校验，`Some(None)` 要求当前为空，`Some(Some(..))` 以旧截止做 CAS
+    pub expected_scheduling_ends_at: Option<Option<DateTime<Utc>>>,
     pub account_ids: Vec<String>,
     pub enabled: Option<bool>,
     pub concurrency_limit: Option<Option<AccountConcurrencyLimit>>,

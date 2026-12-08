@@ -10,6 +10,35 @@ use gateway_core::routing::ProviderKind;
 
 use super::{candidate, candidate_with_concurrency, context};
 
+#[test]
+fn scheduling_deadline_should_block_normal_and_preferred_selection_at_or_after_cutoff() {
+    let mut deadline_candidate = candidate("acct_deadline", 0, None);
+    let deadline = context(RotationStrategy::Smart).now + Duration::from_secs(1);
+    deadline_candidate.account = deadline_candidate.account.with_scheduling_ends_at(Some(deadline));
+    let mut before = context(RotationStrategy::Smart);
+    before.now = deadline - Duration::from_secs(1);
+    assert!(
+        AccountSelector
+            .select(&[deadline_candidate.clone()], &before)
+            .is_some()
+    );
+    let mut at = context(RotationStrategy::Smart);
+    at.now = deadline;
+    assert!(AccountSelector.select(&[deadline_candidate.clone()], &at).is_none());
+    at.preferred_account = Some(deadline_candidate.account.id().clone());
+    assert!(AccountSelector.select(&[deadline_candidate], &at).is_none());
+}
+
+#[test]
+fn scheduled_deadline_should_not_change_normal_account_eligibility() {
+    let mut future = candidate("acct_future", 0, None);
+    future.account = future.account.with_scheduling_ends_at(Some(
+        context(RotationStrategy::Smart).now + Duration::from_secs(3600),
+    ));
+    let context = context(RotationStrategy::Smart);
+    assert!(AccountSelector.select(&[future], &context).is_some());
+}
+
 const FAILURE_RATE_HALF_LIFE: Duration = Duration::from_secs(15 * 60);
 
 #[test]

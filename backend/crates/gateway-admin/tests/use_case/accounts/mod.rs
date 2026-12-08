@@ -2158,6 +2158,8 @@ async fn accounts_batch_update_should_commit_once_and_notify_each_provider() {
             BatchUpdateAccounts {
                 quota_settings: None,
                 auto_use_quota_credits: None,
+                scheduling_ends_at: None,
+                expected_scheduling_ends_at: None,
                 model_access: Default::default(),
                 outbound_proxy: None,
                 account_ids: vec!["acct_openai".to_owned(), "acct_xai".to_owned()],
@@ -3868,6 +3870,7 @@ pub(super) fn account_record(kind: &str) -> AccountRecord {
         supplier: None,
         manual_starts_at: None,
         manual_expires_at: None,
+        scheduling_ends_at: None,
         outbound_proxy_id: None,
         outbound_proxy_enabled: true,
         egress_declared: false,

@@ -1997,6 +1997,8 @@ async fn account_notes_round_trip_and_survive_import_and_scheduling_updates() {
             BatchUpdateAccounts {
                 quota_settings: None,
                 auto_use_quota_credits: None,
+                scheduling_ends_at: None,
+                expected_scheduling_ends_at: None,
                 account_ids: vec!["acct_notes".to_owned()],
                 enabled: Some(false),
                 concurrency_limit: Some(None),
@@ -2262,6 +2264,8 @@ async fn account_enable_preserves_facts_and_explicit_recovery_clears_them() {
             BatchUpdateAccounts {
                 quota_settings: None,
                 auto_use_quota_credits: None,
+                scheduling_ends_at: None,
+                expected_scheduling_ends_at: None,
                 account_ids: vec!["acct_recovery".to_owned()],
                 enabled: Some(true),
                 concurrency_limit: None,
@@ -2389,6 +2393,8 @@ async fn terminal_batch_update_replaces_state_and_groups_once_or_rolls_back_ever
             BatchUpdateAccounts {
                 quota_settings: None,
                 auto_use_quota_credits: None,
+                scheduling_ends_at: None,
+                expected_scheduling_ends_at: None,
                 model_access: Default::default(),
                 outbound_proxy: None,
                 account_ids: account_ids.clone(),
@@ -2429,6 +2435,8 @@ async fn terminal_batch_update_replaces_state_and_groups_once_or_rolls_back_ever
             BatchUpdateAccounts {
                 quota_settings: None,
                 auto_use_quota_credits: None,
+                scheduling_ends_at: None,
+                expected_scheduling_ends_at: None,
                 model_access: Default::default(),
                 outbound_proxy: None,
                 account_ids: account_ids.clone(),
@@ -2470,6 +2478,90 @@ async fn terminal_batch_update_replaces_state_and_groups_once_or_rolls_back_ever
         );
     }
 
+    database.close().await;
+}
+
+#[tokio::test]
+async fn scheduling_deadline_cas_rejects_expired_extension_but_allows_clear_and_initial_set() {
+    let Some(database) = TestDatabase::create("scheduling_deadline_cas").await else {
+        return;
+    };
+    let repository = PgProviderAccountRepository::new(database.pool.clone());
+    repository
+        .insert_provider_account(account("acct_deadline", "deadline-user"))
+        .await
+        .unwrap();
+    let store = admin_account_store(&database.pool);
+    let context = MutationContext {
+        actor: MutationActor::System,
+        request_id: "request_deadline".to_owned(),
+    };
+    let update = |value, expected| BatchUpdateAccounts {
+        quota_settings: None,
+        auto_use_quota_credits: None,
+        scheduling_ends_at: value,
+        expected_scheduling_ends_at: expected,
+        account_ids: vec!["acct_deadline".to_owned()],
+        enabled: None,
+        concurrency_limit: None,
+        weight: None,
+        model_access: None,
+        group_ids: None,
+        outbound_proxy: None,
+    };
+    let whole_second = |value: chrono::DateTime<Utc>| {
+        chrono::DateTime::from_timestamp(value.timestamp(), 0).expect("whole second")
+    };
+    let past = whole_second(Utc::now() - TimeDelta::hours(1));
+    store
+        .batch_update_accounts(update(Some(Some(past)), Some(None)), Default::default(), &context)
+        .await
+        .expect("initial past deadline");
+    let stored = repository
+        .load_provider_account("acct_deadline")
+        .await
+        .unwrap()
+        .unwrap()
+        .summary
+        .scheduling_ends_at
+        .expect("deadline");
+    assert_eq!(stored.timestamp(), past.timestamp());
+    // 实际截止已是过去，旧值 CAS 匹配也必须拒绝延长，而不是因 CAS 不匹配偶然失败
+    let extension = past + TimeDelta::hours(2);
+    let error = store
+        .batch_update_accounts(update(Some(Some(extension)), Some(Some(past))), Default::default(), &context)
+        .await
+        .expect_err("expired deadline cannot be extended");
+    assert_eq!(
+        error.kind(),
+        gateway_admin::ports::store::AdminStoreErrorKind::StaleRevision
+    );
+    // 独立场景：实际截止匹配旧值时 CAS 不匹配同样拒绝
+    let mismatch = store
+        .batch_update_accounts(
+            update(Some(Some(extension)), Some(Some(past + TimeDelta::seconds(1)))),
+            Default::default(),
+            &context,
+        )
+        .await
+        .expect_err("mismatched expected deadline");
+    assert_eq!(
+        mismatch.kind(),
+        gateway_admin::ports::store::AdminStoreErrorKind::StaleRevision
+    );
+    // 清空只要求 CAS 匹配，不受过期延长保护影响
+    store
+        .batch_update_accounts(update(Some(None), Some(Some(past))), Default::default(), &context)
+        .await
+        .expect("clear deadline");
+    assert!(repository
+        .load_provider_account("acct_deadline")
+        .await
+        .unwrap()
+        .unwrap()
+        .summary
+        .scheduling_ends_at
+        .is_none());
     database.close().await;
 }
 
@@ -3181,6 +3273,8 @@ async fn provider_account_admin_mutations_are_scoped_audited_and_atomic() {
             supplier: None,
             manual_starts_at: None,
             manual_expires_at: None,
+            scheduling_ends_at: None,
+            expected_scheduling_ends_at: None,
             name: None,
             notes: None,
             model_access: Default::default(),
@@ -4254,6 +4348,8 @@ async fn model_access_only_batch_update_preserves_other_settings_and_survives_re
     let command = BatchUpdateAccounts {
         quota_settings: None,
         auto_use_quota_credits: None,
+        scheduling_ends_at: None,
+        expected_scheduling_ends_at: None,
         account_ids: vec![input.id.clone()],
         enabled: None,
         concurrency_limit: None,
@@ -4402,6 +4498,8 @@ async fn disabling_quota_credits_revokes_credit_only_access_even_with_a_late_obs
             account_ids: vec![input.id.clone()],
             quota_settings: None,
             auto_use_quota_credits: Some(enabled),
+            scheduling_ends_at: None,
+            expected_scheduling_ends_at: None,
             enabled: None,
             concurrency_limit: None,
             weight: None,

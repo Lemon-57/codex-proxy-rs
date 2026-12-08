@@ -918,6 +918,7 @@ pub struct ProviderAccount {
     weight: AccountWeight,
     quota_settings: super::AccountQuotaSettings,
     quota_paused: bool,
+    scheduling_ends_at: Option<SystemTime>,
     auto_use_quota_credits: bool,
     model_access: super::AccountModelAccess,
     credential_state: CredentialState,
@@ -960,6 +961,7 @@ impl ProviderAccount {
             weight: AccountWeight::DEFAULT,
             quota_settings: super::AccountQuotaSettings::disabled(),
             quota_paused: false,
+            scheduling_ends_at: None,
             auto_use_quota_credits: false,
             model_access: super::AccountModelAccess::all(),
             credential_state: CredentialState::Unknown,
@@ -995,6 +997,18 @@ impl ProviderAccount {
     #[must_use]
     pub const fn quota_paused(&self) -> bool {
         self.quota_paused
+    }
+
+    /// 账号级调度截止；到点后不再为该账号取得新租约，已经取得的请求不中断
+    #[must_use]
+    pub const fn scheduling_ends_at(&self) -> Option<SystemTime> {
+        self.scheduling_ends_at
+    }
+
+    #[must_use]
+    pub const fn with_scheduling_ends_at(mut self, ends_at: Option<SystemTime>) -> Self {
+        self.scheduling_ends_at = ends_at;
+        self
     }
 
     #[must_use]

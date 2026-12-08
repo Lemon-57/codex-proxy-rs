@@ -66,6 +66,10 @@ pub struct ListQuery {
 pub struct BatchUpdateAccountsRequest {
     pub quota_settings: Option<gateway_core::account::AccountQuotaSettings>,
     pub auto_use_quota_credits: Option<bool>,
+    #[serde(default, deserialize_with = "deserialize_optional_nullable_time")]
+    pub scheduling_ends_at: Option<Option<DateTime<Utc>>>,
+    #[serde(default, deserialize_with = "deserialize_optional_nullable_time")]
+    pub expected_scheduling_ends_at: Option<Option<DateTime<Utc>>>,
     pub outbound_proxy_id: Option<String>,
     pub outbound_proxy_url: Option<AccountProxyUpdate>,
     pub account_ids: Vec<String>,
@@ -152,6 +156,12 @@ fn deserialize_optional_nullable_limit<'de, D: serde::Deserializer<'de>>(
     Option::<u64>::deserialize(deserializer).map(Some)
 }
 
+fn deserialize_optional_nullable_time<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<Option<DateTime<Utc>>>, D::Error> {
+    Option::<DateTime<Utc>>::deserialize(deserializer).map(Some)
+}
+
 impl BatchUpdateAccountsRequest {
     pub fn validate(&self) -> Result<(), WireValidationError> {
         if self.account_ids.is_empty()
@@ -173,6 +183,8 @@ impl BatchUpdateAccountsRequest {
         self.weight.map(parse_account_weight).transpose()?;
         if self.quota_settings.is_none()
             && self.auto_use_quota_credits.is_none()
+            && self.scheduling_ends_at.is_none()
+            && self.expected_scheduling_ends_at.is_none()
             && self.enabled.is_none()
             && self.concurrency_limit.is_none()
             && self.weight.is_none()
@@ -191,6 +203,8 @@ impl BatchUpdateAccountsRequest {
         Ok(BatchUpdateAccounts {
             quota_settings: self.quota_settings,
             auto_use_quota_credits: self.auto_use_quota_credits,
+            scheduling_ends_at: self.scheduling_ends_at,
+            expected_scheduling_ends_at: self.expected_scheduling_ends_at,
             outbound_proxy: proxy_selection(self.outbound_proxy_id, self.outbound_proxy_url)?,
             account_ids: self.account_ids,
             enabled: self.enabled,
@@ -357,6 +371,7 @@ pub struct AccountView {
     pub supplier: Option<String>,
     pub manual_starts_at: Option<String>,
     pub manual_expires_at: Option<String>,
+    pub scheduling_ends_at: Option<String>,
     pub manual_starts_at_display: Option<String>,
     pub manual_expires_at_display: Option<String>,
     pub upstream: Option<super::AccountUpstreamInfoView>,

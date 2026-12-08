@@ -173,6 +173,7 @@ fn account_record(account: &ProviderAccount) -> AccountRecord {
         supplier: None,
         manual_starts_at: None,
         manual_expires_at: None,
+        scheduling_ends_at: None,
         outbound_proxy_id: None,
         outbound_proxy_enabled: true,
         egress_declared: false,

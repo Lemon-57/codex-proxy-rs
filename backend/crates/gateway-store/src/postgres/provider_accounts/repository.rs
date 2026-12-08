@@ -134,7 +134,7 @@ impl PgProviderAccountRepository {
         omissions: Option<&gateway_core::account::AccountCatalogOmissions>,
     ) -> StoreResult<Vec<ProviderAccountSummary>> {
         let mut query = sqlx::QueryBuilder::<Postgres>::new(concat!(
-            "select coalesce(proxy_enabled, true) as outbound_proxy_enabled, coalesce(max_websocket_connections, 0) as outbound_proxy_max_websocket_connections, auto_location, detected_location_json, location_country, location_region, location_city, location_timezone, outbound_proxy_id, outbound_proxy_url, id, provider_kind, name, notes, supplier, manual_starts_at, manual_expires_at, email, upstream_user_id,
+            "select coalesce(proxy_enabled, true) as outbound_proxy_enabled, coalesce(max_websocket_connections, 0) as outbound_proxy_max_websocket_connections, auto_location, detected_location_json, location_country, location_region, location_city, location_timezone, outbound_proxy_id, outbound_proxy_url, id, provider_kind, name, notes, supplier, manual_starts_at, manual_expires_at, scheduling_ends_at, email, upstream_user_id,
                     upstream_account_id, plan_type, authentication_kind, credential_revision, has_refresh_token,
                     access_token_expires_at, next_refresh_at, enabled, quota_settings, quota_paused, auto_use_quota_credits, concurrency_limit, weight, model_access_json, credential_state,
                     credential_observed_at, quota_access_state, quota_evidence,
@@ -235,7 +235,7 @@ impl ProviderAccountRepository for PgProviderAccountRepository {
             return Err(invalid("plugin account page limit must be positive"));
         }
         let rows = sqlx::query(concat!(
-            "select coalesce(proxy_enabled, true) as outbound_proxy_enabled, coalesce(max_websocket_connections, 0) as outbound_proxy_max_websocket_connections, auto_location, detected_location_json, location_country, location_region, location_city, location_timezone, outbound_proxy_id, outbound_proxy_url, id, provider_kind, name, notes, supplier, manual_starts_at, manual_expires_at, email, upstream_user_id,
+            "select coalesce(proxy_enabled, true) as outbound_proxy_enabled, coalesce(max_websocket_connections, 0) as outbound_proxy_max_websocket_connections, auto_location, detected_location_json, location_country, location_region, location_city, location_timezone, outbound_proxy_id, outbound_proxy_url, id, provider_kind, name, notes, supplier, manual_starts_at, manual_expires_at, scheduling_ends_at, email, upstream_user_id,
                     upstream_account_id, plan_type, authentication_kind, credential_revision, has_refresh_token,
                     access_token_expires_at, next_refresh_at, enabled, quota_settings, quota_paused, auto_use_quota_credits, concurrency_limit, weight, model_access_json, credential_state,
                     credential_observed_at, quota_access_state, quota_evidence,
@@ -561,6 +561,13 @@ impl ProviderAccountAdminRepository for PgProviderAccountRepository {
                 command.weight,
                 command.model_access.as_ref(),
                 command.outbound_proxy.as_ref(),
+            )
+            .await?;
+            update_provider_account_scheduling_ends_in_transaction(
+                &mut transaction,
+                &command.account_ids,
+                command.scheduling_ends_at,
+                command.expected_scheduling_ends_at,
             )
             .await?;
             if let Some(enabled) = command.auto_use_quota_credits {
@@ -1096,6 +1103,68 @@ pub(crate) async fn update_provider_accounts_scheduling_in_transaction(
     }
 }
 
+async fn update_provider_account_scheduling_ends_in_transaction(
+    transaction: &mut Transaction<'_, Postgres>,
+    account_ids: &[String],
+    scheduling_ends_at: Option<Option<DateTime<Utc>>>,
+    expected_scheduling_ends_at: Option<Option<DateTime<Utc>>>,
+) -> StoreResult<()> {
+    if scheduling_ends_at.is_none() && expected_scheduling_ends_at.is_none() {
+        return Ok(());
+    }
+    // 截止与条件只对单号合同开放，避免一次 batch 写入多个不同预期
+    let [account_id] = account_ids else {
+        return Err(invalid(
+            "scheduling deadline updates require exactly one account ID",
+        ));
+    };
+    let extension_guard = scheduling_ends_at.is_some() && expected_scheduling_ends_at.is_some();
+    let updated = sqlx::query(
+        "update provider_accounts set
+           scheduling_ends_at = case when $2 then $3::timestamptz else scheduling_ends_at end,
+           updated_at = greatest(now(), updated_at)
+         where id = $1
+           and (not $4 or scheduling_ends_at is not distinct from $5::timestamptz)
+           and not ($6 and $2 and scheduling_ends_at is not null
+                    and scheduling_ends_at <= clock_timestamp()
+                    and $3::timestamptz is not null
+                    and $3::timestamptz > scheduling_ends_at)",
+    )
+    .bind(account_id)
+    .bind(scheduling_ends_at.is_some())
+    .bind(scheduling_ends_at.flatten())
+    .bind(expected_scheduling_ends_at.is_some())
+    .bind(expected_scheduling_ends_at.flatten())
+    .bind(extension_guard)
+    .execute(&mut **transaction)
+    .await
+    .map_err(|source| postgres_unavailable("set provider account scheduling deadline", source))?;
+    if updated.rows_affected() == 1 {
+        return Ok(());
+    }
+    let exists = sqlx::query_scalar::<_, bool>(
+        "select exists(select 1 from provider_accounts where id = $1)",
+    )
+    .bind(account_id)
+    .fetch_one(&mut **transaction)
+    .await
+    .map_err(|source| postgres_unavailable("check provider account after deadline write", source))?;
+    if exists {
+        Err(StoreError::Conflict {
+            source: None,
+            entity: ENTITY,
+            id: account_id.clone(),
+            kind: ConflictKind::StaleRevision,
+        })
+    } else {
+        Err(StoreError::NotFound {
+            source: None,
+            entity: ENTITY,
+            id: account_id.clone(),
+        })
+    }
+}
+
 pub(crate) async fn delete_provider_accounts_in_transaction(
     transaction: &mut Transaction<'_, Postgres>,
     scope: &ProviderAccountAdminScope,
@@ -1368,7 +1437,7 @@ impl PgProviderAccountRepository {
             .map(AccountGroupId::as_str)
             .collect::<Vec<_>>();
         let rows = sqlx::query(concat!(
-            "select coalesce(proxy_enabled, true) as outbound_proxy_enabled, coalesce(max_websocket_connections, 0) as outbound_proxy_max_websocket_connections, auto_location, detected_location_json, location_country, location_region, location_city, location_timezone, outbound_proxy_id, outbound_proxy_url, id, provider_kind, name, notes, supplier, manual_starts_at, manual_expires_at, email, upstream_user_id,
+            "select coalesce(proxy_enabled, true) as outbound_proxy_enabled, coalesce(max_websocket_connections, 0) as outbound_proxy_max_websocket_connections, auto_location, detected_location_json, location_country, location_region, location_city, location_timezone, outbound_proxy_id, outbound_proxy_url, id, provider_kind, name, notes, supplier, manual_starts_at, manual_expires_at, scheduling_ends_at, email, upstream_user_id,
                     upstream_account_id, plan_type, authentication_kind, credential_revision, has_refresh_token,
                     access_token_expires_at, next_refresh_at, enabled, quota_settings, quota_paused, auto_use_quota_credits, concurrency_limit, weight, model_access_json, credential_state,
                     credential_observed_at, quota_access_state, quota_evidence,

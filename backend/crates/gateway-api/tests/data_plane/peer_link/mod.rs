@@ -106,6 +106,7 @@ async fn fixture(sharing: ClientPeerSharing, plaintext: &str) -> (AdminTestFixtu
             supplier: None,
             manual_starts_at: None,
             manual_expires_at: None,
+            scheduling_ends_at: None,
             id: "acct_private_sentinel".into(),
             provider_kind: provider,
             groups: vec![group.clone()],

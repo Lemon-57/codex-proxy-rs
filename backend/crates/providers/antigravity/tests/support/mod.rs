@@ -553,6 +553,7 @@ pub(crate) fn account_record() -> gateway_admin::model::accounts::AccountRecord 
         supplier: None,
         manual_starts_at: None,
         manual_expires_at: None,
+        scheduling_ends_at: None,
         id: "acct_fixture".into(),
         provider_kind: ProviderKind::new("antigravity").unwrap(),
         groups: vec![],
