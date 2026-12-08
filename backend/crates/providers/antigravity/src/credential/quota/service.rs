@@ -514,6 +514,10 @@ impl QuotaService {
                 return;
             }
         };
+        // 手动刷新的通用拒绝不覆盖已在位的同类标记，显式验证仍按新链接写入
+        if crate::transport::health::has_health_mark(account, reason) {
+            return;
+        }
         mark_health(
             self.accounts.as_ref(),
             &self.health_mark_gate,

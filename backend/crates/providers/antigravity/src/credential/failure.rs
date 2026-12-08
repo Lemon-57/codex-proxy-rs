@@ -3,7 +3,7 @@
 
 use crate::transport::{
     AccountRejection, account_rejection,
-    health::{AccountHealthFailure, HealthMarkGate, mark_health},
+    health::{AccountHealthFailure, HealthMarkGate, has_health_mark, mark_health},
 };
 use gateway_core::{
     account::{
@@ -36,9 +36,7 @@ pub(crate) async fn record_account_failure(
             AccountRejection::Banned => (AccountErrorReason::AccountBanned, "Google 已停用账号"),
         };
         // 同类标记已在位时保留原文案、验证链接和标记时间，复检退避按原标记计算
-        if account.last_error_reason() == Some(reason)
-            && reason.antigravity_health_state() == Some(account.credential_state())
-        {
+        if has_health_mark(account, reason) {
             return;
         }
         let health = AccountHealthFailure {

@@ -195,6 +195,12 @@ fn format_message(
     message
 }
 
+/// 账号已带同类健康标记时，通用拒绝不能覆盖其中的验证链接、申诉链接与标记时间
+pub(crate) fn has_health_mark(account: &ProviderAccount, reason: Reason) -> bool {
+    account.last_error_reason() == Some(reason)
+        && reason.antigravity_health_state() == Some(account.credential_state())
+}
+
 pub(crate) async fn mark_health(
     store: &dyn ProviderAccountStore,
     gate: &HealthMarkGate,
