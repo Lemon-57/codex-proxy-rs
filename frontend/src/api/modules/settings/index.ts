@@ -82,6 +82,7 @@ export function previewPromptRewrite(rule: PromptRewriteRule, text: string, opti
 }
 
 export interface RuntimeSettings {
+  providerSettings: Record<string, Record<string, unknown>>
   openaiWebsocketPool: OpenAiWebSocketPoolSettings
   configRevision: number
   smartScheduling: SmartSchedulingConfig

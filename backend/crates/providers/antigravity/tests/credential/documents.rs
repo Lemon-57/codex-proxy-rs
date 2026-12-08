@@ -46,7 +46,11 @@ pub(super) async fn fixture() -> (MockServer, CredentialService, Arc<MemoryPorts
         runtime_policy: store.clone(),
         credential_state: store.clone(),
         release: Arc::new(
-            crate::profile::ReleaseService::new(crate::support::profile::cache()).unwrap(),
+            crate::profile::ReleaseService::new(
+                crate::support::profile::cache(),
+                std::env::temp_dir(),
+            )
+            .unwrap(),
         ),
         oauth: Arc::new(GoogleOAuth::with_endpoints(
             config,
@@ -145,6 +149,10 @@ async fn expired_access_exports_as_refreshable_file_and_reimports_with_local_nam
         .await
         .unwrap();
     let loaded = &result.credentials[0];
+    assert_eq!(
+        loaded.preserve_catalog_etag,
+        Some(credentials.oauth.registration())
+    );
     assert_eq!(loaded.name, "Local name");
     assert_eq!(loaded.email.as_deref(), Some("verified@example.org"));
     assert_eq!(loaded.upstream_user_id.as_deref(), Some("fixture-subject"));
@@ -279,7 +287,7 @@ async fn imported_grants_cannot_inherit_missing_or_reduced_scopes() {
 async fn import_resolves_scopes_and_freezes_global_profile_until_the_next_refresh() {
     let (server, credentials, store) = fixture().await;
     *store.request_profile.lock().unwrap() = Some(crate::profile::object(json!({
-        "client":"cli", "platform":"windows", "versionMode":"fixed", "clientVersion":"1.5.15",
+        "client":"cli", "platform":"windows", "versionMode":"fixed", "clientVersion":"1.5.23",
     })));
     let mut response = token_response();
     response.as_object_mut().unwrap().remove("scope");
@@ -325,7 +333,7 @@ async fn import_resolves_scopes_and_freezes_global_profile_until_the_next_refres
     for request in requests {
         assert_eq!(
             request.headers["user-agent"],
-            "antigravity/cli/1.5.15 (aidev_client; os_type=windows; arch=amd64; cl=1027820220; auth_method=consumer)"
+            "antigravity/cli/1.5.23 (aidev_client; os_type=windows; arch=amd64; auth_method=consumer)"
         );
     }
     server.verify().await;
@@ -469,6 +477,10 @@ async fn rotation_keeps_subject_and_holds_leases_until_commit() {
     let prepared = credentials.prepare_rotation(request()).await.unwrap();
     assert_eq!(store.active_leases(), 2);
     assert_eq!(prepared.facts().name, "Fixture");
+    assert_eq!(
+        prepared.facts().preserve_catalog_etag,
+        Some(credentials.oauth.registration())
+    );
     let (_, guard) = prepared.into_parts();
     guard.finish();
     assert_eq!(store.active_leases(), 0);

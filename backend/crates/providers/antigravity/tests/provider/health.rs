@@ -140,7 +140,7 @@ async fn rollout_gate_blocks_single_observation_marks_when_closed_and_allows_whe
                 request(false),
                 context(
                     crate::profile::Selection::default()
-                        .resolve("2.34.0")
+                        .resolve("2.34.0", None)
                         .frozen(),
                     CancellationToken::new(),
                 ),
@@ -247,7 +247,7 @@ async fn real_provider_rotates_each_health_class_and_preserves_h3_on_exhaustion(
             assert_eq!(response.kind(), GatewayErrorKind::UpstreamUnavailable);
             assert_eq!(
                 response.safe_message(),
-                "The upstream account cannot access the service."
+                "The upstream account does not have permission for this request."
             );
         }
         let requests = server.received_requests().await.unwrap();

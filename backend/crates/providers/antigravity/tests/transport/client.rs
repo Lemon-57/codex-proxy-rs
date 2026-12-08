@@ -43,7 +43,7 @@ async fn forced_unary_sse_aggregates_once_after_a_valid_finish() {
     let client = CloudCodeClient::new(
         &server.uri().parse().unwrap(),
         None,
-        &profile::Selection::default().resolve("2.34.0"),
+        &profile::Selection::default().resolve("2.34.0", None),
     )
     .unwrap();
     let frames = [
@@ -231,7 +231,7 @@ async fn normalized_signature_retry_keeps_cascade_and_changes_attempt_id() {
     let client = CloudCodeClient::new(
         &server.uri().parse().unwrap(),
         None,
-        &profile::Selection::default().resolve("2.34.0"),
+        &profile::Selection::default().resolve("2.34.0", None),
     )
     .unwrap();
     client.generate_with_options(
@@ -269,11 +269,10 @@ async fn normalized_signature_retry_keeps_cascade_and_changes_attempt_id() {
 async fn oauth_refresh_and_native_generate_preserve_grant_profile_and_wire_payload() {
     let server = MockServer::start().await;
     let (origin, access_token) = refreshed_credential(&server).await;
-    let profile =
-        profile::default_profile(&ReleaseService::new(crate::support::profile::cache()).unwrap());
-    // 官方 macOS arm64 Desktop 2.34.0 在默认参数下实际发送的已认证请求头
-    let user_agent =
-        "antigravity/hub/2.34.0 (aidev_client; os_type=darwin; arch=arm64; cl=1026637980)";
+    let profile = profile::default_profile(
+        &ReleaseService::new(crate::support::profile::cache(), std::env::temp_dir()).unwrap(),
+    );
+    let user_agent = "antigravity/hub/2.37.0 (aidev_client; os_type=darwin; arch=arm64)";
     let client = CloudCodeClient::new(&origin, None, &profile).unwrap();
     let post = |p| {
         Mock::given(method("POST"))
@@ -436,8 +435,9 @@ async fn oauth_refresh_and_native_generate_preserve_grant_profile_and_wire_paylo
 #[tokio::test]
 async fn streamed_text_is_projected_once_across_native_frames() {
     let server = MockServer::start().await;
-    let profile =
-        profile::default_profile(&ReleaseService::new(crate::support::profile::cache()).unwrap());
+    let profile = profile::default_profile(
+        &ReleaseService::new(crate::support::profile::cache(), std::env::temp_dir()).unwrap(),
+    );
     let client = CloudCodeClient::new(&server.uri().parse().unwrap(), None, &profile).unwrap();
     let frames = [
         json!({"candidates":[{"content":{"parts":[{"text":""}]}}]}),
@@ -514,8 +514,9 @@ async fn streamed_text_is_projected_once_across_native_frames() {
 #[tokio::test]
 async fn incomplete_native_stream_and_redirect_are_rejected() {
     let server = MockServer::start().await;
-    let profile =
-        profile::default_profile(&ReleaseService::new(crate::support::profile::cache()).unwrap());
+    let profile = profile::default_profile(
+        &ReleaseService::new(crate::support::profile::cache(), std::env::temp_dir()).unwrap(),
+    );
     let client = CloudCodeClient::new(&server.uri().parse().unwrap(), None, &profile).unwrap();
     Mock::given(path("/v1internal:streamGenerateContent")).respond_with(ResponseTemplate::new(200).set_body_raw("data: {\"response\":{\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"partial\"}]}}]}}\n\n","text/event-stream")).mount(&server).await;
     let res = client
@@ -615,8 +616,9 @@ async fn compressed_response(status: u16, body: &[u8], media: &str) -> ResponseT
 async fn compressed_control_responses_keep_errors_and_decoded_size_limits() {
     use gateway_core::error::ProviderErrorKind;
     let server = MockServer::start().await;
-    let profile =
-        profile::default_profile(&ReleaseService::new(crate::support::profile::cache()).unwrap());
+    let profile = profile::default_profile(
+        &ReleaseService::new(crate::support::profile::cache(), std::env::temp_dir()).unwrap(),
+    );
     let client = CloudCodeClient::new(&server.uri().parse().unwrap(), None, &profile).unwrap();
     Mock::given(path("/v1internal:loadCodeAssist"))
         .respond_with(
@@ -657,8 +659,9 @@ async fn compressed_control_responses_keep_errors_and_decoded_size_limits() {
 #[tokio::test]
 async fn tool_schema_bad_request_exposes_only_the_fixed_hint() {
     let server = MockServer::start().await;
-    let profile =
-        profile::default_profile(&ReleaseService::new(crate::support::profile::cache()).unwrap());
+    let profile = profile::default_profile(
+        &ReleaseService::new(crate::support::profile::cache(), std::env::temp_dir()).unwrap(),
+    );
     let client = CloudCodeClient::new(&server.uri().parse().unwrap(), None, &profile).unwrap();
     let schema_path =
         "request.tools[0].function_declarations[1].parameters.properties[6].value.any_of[1]";
@@ -719,12 +722,12 @@ async fn bare_generic_429_classification_enforces_complete_body_and_header_guard
     use tokio::io::AsyncWriteExt;
     use tokio::net::TcpListener;
 
-    const BARE_BODY: &str =
-        r#"{"error":{"code":429,"message":"Resource has been exhausted (e.g. check quota).","status":"RESOURCE_EXHAUSTED"}}"#;
+    const BARE_BODY: &str = r#"{"error":{"code":429,"message":"Resource has been exhausted (e.g. check quota).","status":"RESOURCE_EXHAUSTED"}}"#;
 
     let server = MockServer::start().await;
-    let profile =
-        profile::default_profile(&ReleaseService::new(crate::support::profile::cache()).unwrap());
+    let profile = profile::default_profile(
+        &ReleaseService::new(crate::support::profile::cache(), std::env::temp_dir()).unwrap(),
+    );
     let client = CloudCodeClient::new(&server.uri().parse().unwrap(), None, &profile).unwrap();
 
     // 1. Exact bare 429 HTTP response -> retry prohibited
@@ -812,7 +815,10 @@ async fn bare_generic_429_classification_enforces_complete_body_and_header_guard
     .find_map(Result::err)
     .unwrap();
     assert_eq!(stream_err.kind(), ProviderErrorKind::RateLimited);
-    assert_eq!(stream_err.retry_after(), Some(std::time::Duration::from_secs(10)));
+    assert_eq!(
+        stream_err.retry_after(),
+        Some(std::time::Duration::from_secs(10))
+    );
     assert!(!stream_err.retry_is_prohibited());
 
     // 4. HTTP 200 stream with invalid Retry-After header + in-stream exact bare 429 -> unclassified
@@ -895,12 +901,12 @@ async fn bare_generic_429_rejects_extra_envelope_fields_and_non_200_streams() {
     use crate::transport::GenerateMode;
     use gateway_core::error::ProviderErrorKind;
 
-    const BARE_BODY: &str =
-        r#"{"error":{"code":429,"message":"Resource has been exhausted (e.g. check quota).","status":"RESOURCE_EXHAUSTED"}}"#;
+    const BARE_BODY: &str = r#"{"error":{"code":429,"message":"Resource has been exhausted (e.g. check quota).","status":"RESOURCE_EXHAUSTED"}}"#;
 
     let server = MockServer::start().await;
-    let profile =
-        profile::default_profile(&ReleaseService::new(crate::support::profile::cache()).unwrap());
+    let profile = profile::default_profile(
+        &ReleaseService::new(crate::support::profile::cache(), std::env::temp_dir()).unwrap(),
+    );
     let client = CloudCodeClient::new(&server.uri().parse().unwrap(), None, &profile).unwrap();
 
     // 1. 顶层额外字段（含 null）的 429 -> 非纯 429 信封，retry 不被禁止
@@ -1103,11 +1109,15 @@ async fn stream_prelude_buffers_pure_placeholders_and_classifies_placeholder_onl
         .collect::<Vec<_>>();
     assert_eq!(wires.len(), 3);
     assert_eq!(
-        wires[1].pointer("/candidates/0/content/parts/0/thoughtSignature").and_then(|v| v.as_str()),
+        wires[1]
+            .pointer("/candidates/0/content/parts/0/thoughtSignature")
+            .and_then(|v| v.as_str()),
         Some("sig-order-1")
     );
     assert_eq!(
-        wires[2].pointer("/candidates/0/content/parts/0/text").and_then(|v| v.as_str()),
+        wires[2]
+            .pointer("/candidates/0/content/parts/0/text")
+            .and_then(|v| v.as_str()),
         Some("hello world")
     );
 
@@ -1216,10 +1226,10 @@ async fn stream_prelude_buffers_pure_placeholders_and_classifies_placeholder_onl
     server.reset().await;
     let grounding_only = json!({"response":{"candidates":[{"index":0,"groundingMetadata":{"webSearchQueries":["rust"]}}]}});
     Mock::given(method("GET"))
-        .respond_with(ResponseTemplate::new(200).set_body_raw(
-            format!("data: {grounding_only}\n\n"),
-            "text/event-stream",
-        ))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_raw(format!("data: {grounding_only}\n\n"), "text/event-stream"),
+        )
         .mount(&server)
         .await;
     let resp = reqwest::get(server.uri()).await.unwrap();
@@ -1247,7 +1257,9 @@ async fn stream_prelude_buffers_pure_placeholders_and_classifies_placeholder_onl
     let grounding_err = grounding_items.into_iter().find_map(Result::err).unwrap();
     assert_eq!(grounding_err.kind(), ProviderErrorKind::Protocol);
     assert_eq!(
-        grounding_err.diagnostic().and_then(ProviderDiagnostic::code),
+        grounding_err
+            .diagnostic()
+            .and_then(ProviderDiagnostic::code),
         None
     );
 
@@ -1295,7 +1307,10 @@ async fn stream_prelude_buffers_pure_placeholders_and_classifies_placeholder_onl
     .unwrap();
     server_task.await.unwrap();
     assert_eq!(
-        slow_events.iter().filter(|e| e.wire_event().is_some()).count(),
+        slow_events
+            .iter()
+            .filter(|e| e.wire_event().is_some())
+            .count(),
         2
     );
 }

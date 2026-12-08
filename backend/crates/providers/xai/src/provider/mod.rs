@@ -481,9 +481,11 @@ fn native_request_requirements(request: &GenerateRequest) -> CapabilityRequireme
 }
 
 fn account_switched(context: &AttemptContext, selected: &SelectedGrokSession) -> bool {
-    context.account_state_owner().is_some_and(|owner| {
-        owner.provider().as_str() != XAI_PROVIDER_NAME || owner.account() != selected.account_id()
-    })
+    selected.affinity_account_switched
+        || context.account_state_owner().is_some_and(|owner| {
+            owner.provider().as_str() != XAI_PROVIDER_NAME
+                || owner.account() != selected.account_id()
+        })
 }
 
 struct GrokSelectionFacts {
@@ -542,7 +544,10 @@ async fn select_grok_session(
     affinity: Option<GrokSessionAffinityKey>,
     adapter_required: bool,
 ) -> Result<SelectedGrokSession, ProviderError> {
-    let required_account = context.required_account().cloned().or(operation_account);
+    let required_account = context
+        .required_account()
+        .cloned()
+        .or_else(|| operation_account.clone());
     let mut selection = GrokSessionSelection::new(
         wire_upstream_model.clone(),
         context.excluded_accounts().clone(),
@@ -561,6 +566,7 @@ async fn select_grok_session(
     )
     .with_eligibility_policy(context.account_eligibility())
     .with_affinity(affinity);
+    selection.continuation_owner = operation_account;
     selection.upstream_context = Some(context.clone());
     selection.adapter_required = adapter_required;
     if context.deadline().is_elapsed() {

@@ -2,11 +2,13 @@
 
 mod audit;
 mod breaker;
+mod continuation;
 mod control;
 mod coordinator;
 mod error;
 mod exchange;
 mod handshake;
+mod history;
 mod live;
 mod model;
 mod pool;

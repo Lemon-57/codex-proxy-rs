@@ -152,7 +152,7 @@ impl RuntimeSettingsRepository for PgRuntimeSettingsRepository {
 
 pub(crate) async fn load_runtime_settings_from_pool(pool: &PgPool) -> StoreResult<RuntimeSettings> {
     let row = sqlx::query_as::<_, RuntimeSettingsRow>(
-            "select provider_request_profiles_json, config_revision, admin_api_key, refresh_margin_seconds, request_location_json, request_location_enabled, codex_privacy_policy_json,
+            "select provider_settings_json, provider_request_profiles_json, config_revision, admin_api_key, refresh_margin_seconds, request_location_json, request_location_enabled, codex_privacy_policy_json,
                     refresh_concurrency, max_concurrent_per_account, default_concurrency_rules_json,
                     rotation_strategy, smart_scheduling_json, quota_reset_window_weights_json, model_mappings_json, usage_retention_days, ops_event_retention_days,
                     audit_retention_days, min_codex_desktop_version,
@@ -173,6 +173,28 @@ pub(crate) async fn load_runtime_settings_from_pool(pool: &PgPool) -> StoreResul
 }
 
 impl ProviderRuntimePolicyPort for PgRuntimeSettingsRepository {
+    fn load_provider_settings<'a>(
+        &'a self,
+        provider: &'a gateway_core::routing::ProviderKind,
+    ) -> futures::future::BoxFuture<
+        'a,
+        Result<Option<gateway_core::account::OpaqueProviderData>, ProviderStoreError>,
+    > {
+        Box::pin(async move {
+            let settings = sqlx::query_scalar::<
+                _,
+                Option<sqlx::types::Json<gateway_core::account::OpaqueProviderData>>,
+            >(
+                "select provider_settings_json -> $1::text from runtime_settings where id = 1",
+            )
+            .bind(provider.as_str())
+            .fetch_one(&self.pool)
+            .await
+            .map_err(|source| crate::provider_unavailable("load provider settings", source))?;
+            Ok(settings.map(|value| value.0))
+        })
+    }
+
     fn load_openai_request_settings(
         &self,
     ) -> futures::future::BoxFuture<
@@ -355,7 +377,7 @@ pub(crate) async fn load_runtime_settings_in_transaction(
     transaction: &mut Transaction<'_, Postgres>,
 ) -> StoreResult<RuntimeSettings> {
     let row = sqlx::query_as::<_, RuntimeSettingsRow>(
-        "select provider_request_profiles_json, config_revision, admin_api_key, refresh_margin_seconds, request_location_json, request_location_enabled, codex_privacy_policy_json,
+        "select provider_settings_json, provider_request_profiles_json, config_revision, admin_api_key, refresh_margin_seconds, request_location_json, request_location_enabled, codex_privacy_policy_json,
                 refresh_concurrency, max_concurrent_per_account, default_concurrency_rules_json,
                 rotation_strategy, smart_scheduling_json, quota_reset_window_weights_json, model_mappings_json, usage_retention_days, ops_event_retention_days,
                 audit_retention_days, min_codex_desktop_version,
@@ -455,6 +477,7 @@ pub(crate) async fn update_runtime_settings_in_transaction(
                      openai_websocket_pool_json = $38,
                      default_concurrency_rules_json = $39,
                      prompt_rewrite_rules_json = $40,
+                     provider_settings_json = provider_settings_json || $41::jsonb,
 	                 updated_at = now()
 	             where id = 1
 	             returning config_revision",
@@ -507,6 +530,7 @@ pub(crate) async fn update_runtime_settings_in_transaction(
     .bind(sqlx::types::Json(&update.values.openai_websocket_pool))
     .bind(sqlx::types::Json(default_concurrency_rules))
     .bind(sqlx::types::Json(&update.values.prompt_rewrite_rules))
+    .bind(sqlx::types::Json(&update.values.provider_settings))
     .fetch_optional(&mut **transaction)
     .await
     .map_err(|source| postgres_unavailable("update runtime settings in transaction", source))?
@@ -573,6 +597,7 @@ pub(crate) async fn update_admin_api_key_in_transaction(
 
 #[derive(sqlx::FromRow)]
 struct RuntimeSettingsRow {
+    provider_settings_json: sqlx::types::Json<gateway_admin::model::settings::ProviderSettings>,
     provider_request_profiles_json: sqlx::types::Json<
         std::collections::BTreeMap<String, serde_json::Map<String, serde_json::Value>>,
     >,
@@ -649,6 +674,7 @@ fn runtime_settings_from_row(row: RuntimeSettingsRow) -> StoreResult<RuntimeSett
         model_mappings: row.model_mappings_json.0,
         updated_at: row.updated_at,
         values: gateway_admin::model::settings::RuntimeSettingsValues {
+            provider_settings: row.provider_settings_json.0,
             openai_websocket_pool: row.openai_websocket_pool_json.0,
             openai_request_settings: row.openai_request_settings_json.0,
             refresh_margin_seconds: to_u64(row.refresh_margin_seconds)?,

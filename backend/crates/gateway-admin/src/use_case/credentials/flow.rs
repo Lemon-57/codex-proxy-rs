@@ -10,13 +10,17 @@ use crate::{
         provider_credentials::{
             AuthorizationCommitResult, AuthorizationCompletionResult, AuthorizationReceiptKey,
             AuthorizationStarted, AuthorizationVerification, AuthorizationVerificationOutcome,
-            AuthorizationVerificationResult, CompleteAuthorization, CredentialDeletion,
-            CredentialDeletionResult, CredentialImportCommit, CredentialImportResult,
-            CredentialMutationResult, ImportCredentials, PrepareCredentialImport,
-            PrepareCredentialRotation, RotateCredential, StartAuthorization,
+            AuthorizationVerificationResult, CompleteAuthorization, CredentialChange,
+            CredentialDeletion, CredentialDeletionResult, CredentialImportCommit,
+            CredentialImportResult, CredentialMutationResult, ImportCredentials,
+            PrepareCredentialImport, PrepareCredentialRotation, RotateCredential,
+            StartAuthorization,
         },
     },
-    ports::{provider::ProviderAdmin, store::AccountStore},
+    ports::{
+        provider::{AccountFactsChange, ProviderAdmin},
+        store::AccountStore,
+    },
 };
 
 use super::super::{
@@ -98,7 +102,10 @@ impl ProviderCredentials {
             &self.accounts,
             self.snapshot.as_ref(),
             result.config_revision,
-            &result.credential_ids,
+            AccountFactsChange {
+                ids: &result.credential_ids,
+                created_ids: &result.created_ids,
+            },
             &context.request_id,
         )
         .await?;
@@ -176,7 +183,7 @@ impl ProviderCredentials {
         super::super::notify_account_facts_changed(
             self.upstream_info.as_deref(),
             self.provider.as_ref(),
-            std::slice::from_ref(&result.account_id),
+            AccountFactsChange::updated(std::slice::from_ref(&result.account_id)),
         )
         .await;
         publish_committed(self.snapshot.as_ref(), result.config_revision).await?;
@@ -222,7 +229,7 @@ impl super::CredentialsService {
                     provider,
                     &result.account_id,
                     &context.request_id,
-                    false,
+                    None,
                 )
                 .await;
             return Ok(AuthorizationCompletionResult {
@@ -277,7 +284,7 @@ impl super::CredentialsService {
                 notify_account_facts_changed(
                     self.upstream_info.as_deref(),
                     scope.provider.as_ref(),
-                    std::slice::from_ref(account_id),
+                    AccountFactsChange::updated(std::slice::from_ref(account_id)),
                 )
                 .await;
                 Ok(AuthorizationVerificationResult {
@@ -303,35 +310,29 @@ impl super::CredentialsService {
         request_id: &str,
     ) -> Result<AuthorizationCompletionResult, AdminError> {
         let result = outcome.result;
-        if outcome.newly_committed {
-            notify_account_facts_changed(
-                self.upstream_info.as_deref(),
-                provider.as_ref(),
-                std::slice::from_ref(&result.account_id),
-            )
-            .await;
-            publish_committed(self.snapshot.as_ref(), result.config_revision).await?;
-            let verification = self
-                .check_authorization_verification(provider, &result.account_id, request_id, true)
+        let ids = std::slice::from_ref(&result.account_id);
+        let created_ids = (outcome.change == Some(CredentialChange::Created))
+            .then(|| result.account_id.clone())
+            .into_iter()
+            .collect();
+        let change = outcome.change.map(|_| AccountFactsChange {
+            ids,
+            created_ids: &created_ids,
+        });
+        if let Some(change) = change {
+            notify_account_facts_changed(self.upstream_info.as_deref(), provider.as_ref(), change)
                 .await;
-            Ok(AuthorizationCompletionResult {
-                config_revision: result.config_revision,
-                account_id: result.account_id,
-                credential_revision: result.credential_revision,
-                verification,
-            })
-        } else {
-            publish_committed(self.snapshot.as_ref(), result.config_revision).await?;
-            let verification = self
-                .check_authorization_verification(provider, &result.account_id, request_id, false)
-                .await;
-            Ok(AuthorizationCompletionResult {
-                config_revision: result.config_revision,
-                account_id: result.account_id,
-                credential_revision: result.credential_revision,
-                verification,
-            })
         }
+        publish_committed(self.snapshot.as_ref(), result.config_revision).await?;
+        let verification = self
+            .check_authorization_verification(provider, &result.account_id, request_id, change)
+            .await;
+        Ok(AuthorizationCompletionResult {
+            config_revision: result.config_revision,
+            account_id: result.account_id,
+            credential_revision: result.credential_revision,
+            verification,
+        })
     }
 
     async fn check_authorization_verification(
@@ -339,18 +340,28 @@ impl super::CredentialsService {
         provider: &Arc<dyn ProviderAdmin>,
         account_id: &gateway_core::account::ProviderAccountId,
         request_id: &str,
-        observe_on_skip: bool,
+        change: Option<AccountFactsChange<'_>>,
     ) -> Option<AuthorizationVerification> {
+        // 授权完成后的探测遵循服务商策略，显式验证由管理员单独触发
+        let facts =
+            change.unwrap_or_else(|| AccountFactsChange::updated(std::slice::from_ref(account_id)));
+        if !provider
+            .quota_observation_targets(facts)
+            .await
+            .contains(account_id)
+        {
+            return None;
+        }
         match provider.verify_authorization(account_id).await {
             Ok(AuthorizationVerificationOutcome::Verified) => None,
             Ok(AuthorizationVerificationOutcome::Required(verification)) => Some(verification),
             Ok(AuthorizationVerificationOutcome::Skipped) => {
-                if observe_on_skip {
+                if let Some(change) = change {
                     observe_account_quotas(
                         self.upstream_info.as_ref(),
                         provider,
                         &self.accounts,
-                        std::slice::from_ref(account_id),
+                        change,
                         request_id,
                     );
                 }

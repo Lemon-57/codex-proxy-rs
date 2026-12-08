@@ -99,6 +99,7 @@ async fn initialize_inner(
         store.settings(),
         timezone,
         providers.clone(),
+        published_snapshot.clone(),
         snapshot.clone(),
         probe.clone(),
         upstream_info.clone(),
@@ -194,6 +195,12 @@ async fn initialize_inner(
         )),
         auth,
         accounts: accounts.clone(),
+        account_schedules: Arc::new(crate::AccountScheduleService {
+            timezone,
+            store: store.account_schedules(),
+            providers: providers.clone(),
+            snapshot: snapshot.clone(),
+        }),
         account_groups: Arc::new(DefaultAccountGroupService::new(
             upstream_info.clone(),
             store.account_groups(),
@@ -238,6 +245,7 @@ async fn initialize_inner(
         crate::antigravity_health_recheck::AntigravityHealthRecheckTask::new(
             accounts.clone(),
             store.accounts(),
+            store.settings(),
         )
         .into_worker()?,
         reset_credit_worker::ResetCreditAutomationTask {
@@ -309,6 +317,7 @@ pub fn initialize_accounts(
     settings: Arc<dyn ports::store::SettingsStore>,
     timezone: gateway_core::time::DeploymentTimeZone,
     providers: ProviderAdminRegistry,
+    published: gateway_core::runtime::RuntimeSnapshotHandle,
     snapshot: Arc<dyn SnapshotControl>,
     probe: Arc<dyn AccountProbe>,
     upstream_info: Option<Arc<dyn ports::peer::PeerUpstreamService>>,
@@ -319,6 +328,7 @@ pub fn initialize_accounts(
         settings,
         timezone,
         providers,
+        published,
         snapshot,
         probe,
         upstream_info,

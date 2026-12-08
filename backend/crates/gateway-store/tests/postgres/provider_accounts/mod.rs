@@ -208,6 +208,7 @@ async fn core_quota_batch_reads_only_observed_accounts_in_one_contract_call() {
         let observed_at = SystemTime::now();
         let outcome = repository
             .compare_and_swap_quota(QuotaObservation {
+                merge_base: None,
                 quota_pause: None,
                 expected_connection: None,
                 plan_type: None,
@@ -286,6 +287,7 @@ async fn quota_observation_touch_preserves_quota_state_and_advances_account_upda
     assert_eq!(
         repository
             .compare_and_swap_quota(QuotaObservation {
+                merge_base: None,
                 quota_pause: None,
                 expected_connection: None,
                 plan_type: None,
@@ -387,6 +389,7 @@ async fn delayed_provider_observations_cannot_overwrite_newer_state_or_quota() {
         .expect("older observation time");
 
     let quota = |marker: &str, observed_at| QuotaObservation {
+        merge_base: None,
         quota_pause: None,
         expected_connection: None,
         plan_type: Some(if marker == "newer" { "pro" } else { "plus" }.to_owned()),
@@ -468,6 +471,7 @@ async fn profile_changes_survive_inflight_background_and_manual_token_refresh() 
     let repository = PgProviderAccountRepository::new(database.pool.clone());
     let id = ProviderAccountId::new("acct_plan_refresh").unwrap();
     let mut seed = account(id.as_str(), "user-plan-refresh");
+    seed.provider_kind = "antigravity".into();
     seed.plan_type = Some("plus".to_owned());
     repository.insert_provider_account(seed).await.unwrap();
     let original = repository.get_account(&id).await.unwrap().unwrap();
@@ -498,6 +502,7 @@ async fn profile_changes_survive_inflight_background_and_manual_token_refresh() 
     let config_revision = current_revision(&database.pool).await;
     let observed_at = SystemTime::now();
     let observation = QuotaObservation {
+        merge_base: None,
         quota_pause: None,
         expected_connection: None,
         account_id: id.clone(),
@@ -523,6 +528,22 @@ async fn profile_changes_survive_inflight_background_and_manual_token_refresh() 
         .await
         .unwrap();
 
+    let catalog = gateway_core::account::AccountCatalogObservation {
+        account_id: id.clone(),
+        revision: original.revision(),
+        plan: Some("pro".into()),
+        etag: Some("registration".into()),
+        observed_at: SystemTime::UNIX_EPOCH + Duration::from_secs(100),
+    };
+    // 首次目录写持有账号共享锁，续期不能漏掉等待 CAS 期间刚提交的正文
+    let mut publishing = database.pool.begin().await.unwrap();
+    let publisher: i32 =
+        sqlx::query_scalar("select pg_backend_pid() from provider_accounts where id=$1 for share")
+            .bind(id.as_str())
+            .fetch_one(&mut *publishing)
+            .await
+            .unwrap();
+
     // 刷新已准备好旧资料，CAS 提交仍须保留数据库中的新名称和套餐
     let refresh = CredentialCasUpdate::new(
         id.clone(),
@@ -544,12 +565,31 @@ async fn profile_changes_survive_inflight_background_and_manual_token_refresh() 
         None,
     )
     .unwrap()
-    .preserving_profile();
-    assert!(matches!(
-        repository
+    .preserving_profile()
+    .with_preserved_catalog_etag(Some("registration".into()));
+    let pool = database.pool.clone();
+    let renewing = tokio::spawn(async move {
+        PgProviderAccountRepository::new(pool)
             .compare_and_swap_credential(refresh)
             .await
-            .unwrap(),
+            .unwrap()
+    });
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let waiting: bool = sqlx::query_scalar("select exists(select 1 from pg_stat_activity where $1 = any(pg_blocking_pids(pid)))")
+                .bind(publisher).fetch_one(&database.admin).await.unwrap();
+            if waiting { break; }
+            tokio::task::yield_now().await;
+        }
+    }).await.unwrap();
+    sqlx::query("insert into provider_account_model_catalogs (account_id, credential_revision, plan_type, etag, observed_at, document)
+                 values ($1, $2, $3, $4, $5, $6)")
+        .bind(id.as_str()).bind(i64::try_from(catalog.revision.get()).unwrap())
+        .bind(&catalog.plan).bind(&catalog.etag).bind(chrono::DateTime::<Utc>::from(catalog.observed_at))
+        .bind(b"catalog".as_slice()).execute(&mut *publishing).await.unwrap();
+    publishing.commit().await.unwrap();
+    assert!(matches!(
+        renewing.await.unwrap(),
         CredentialCasOutcome::Updated(_)
     ));
     let current = repository.get_account(&id).await.unwrap().unwrap();
@@ -564,6 +604,7 @@ async fn profile_changes_survive_inflight_background_and_manual_token_refresh() 
         saved_quota
     );
     let stale = QuotaObservation {
+        merge_base: None,
         quota_pause: None,
         expected_connection: None,
         plan_type: Some("free".to_owned()),
@@ -577,11 +618,12 @@ async fn profile_changes_survive_inflight_background_and_manual_token_refresh() 
     let mut credential =
         credential_update(id.as_str(), current.revision().get(), "manual-refreshed");
     credential.preserve_profile = true;
+    credential.preserve_catalog_etag = catalog.etag.clone();
     repository
         .rotate_provider_account(RotateProviderAccount {
             settings: None,
             scope: ProviderAccountAdminScope {
-                provider_kind: "openai".to_owned(),
+                provider_kind: "antigravity".to_owned(),
             },
             profile: profile(id.as_str(), "stale profile"),
             replacement_identity: None,
@@ -594,6 +636,20 @@ async fn profile_changes_survive_inflight_background_and_manual_token_refresh() 
     assert_eq!(refreshed.plan_type(), Some("pro"));
     assert_eq!(refreshed.name(), "renamed team");
     assert_eq!(refreshed.email(), original.email());
+    let catalogs = repository
+        .load_account_catalogs(original.provider())
+        .await
+        .unwrap();
+    assert_eq!(catalogs.len(), 1);
+    assert_eq!(catalogs[0].accounts[0].revision, refreshed.revision());
+    assert_eq!(catalogs[0].accounts[0].observed_at, catalog.observed_at);
+    assert_eq!(catalogs[0].document.as_ref(), b"catalog");
+    assert!(
+        !repository
+            .save_account_catalog(&catalog, b"late")
+            .await
+            .unwrap()
+    );
     saved_quota[0].expected_revision = refreshed.revision();
     assert_eq!(
         repository
@@ -605,6 +661,7 @@ async fn profile_changes_survive_inflight_background_and_manual_token_refresh() 
     let observed_at = SystemTime::now();
     repository
         .compare_and_swap_quota(QuotaObservation {
+            merge_base: None,
             quota_pause: None,
             expected_connection: None,
             account_id: id.clone(),
@@ -630,6 +687,146 @@ async fn profile_changes_survive_inflight_background_and_manual_token_refresh() 
             .plan_type(),
         Some("pro")
     );
+    database.close().await;
+}
+
+#[tokio::test]
+async fn reimport_reuses_only_observations_matching_the_verified_catalog() {
+    let Some(database) = TestDatabase::create("reimport_catalog").await else {
+        return;
+    };
+    let repo = PgProviderAccountRepository::new(database.pool.clone());
+    let provider = ProviderKind::new("antigravity").unwrap();
+    let id = ProviderAccountId::new("acct_import_catalog").unwrap();
+    let seed = || {
+        let mut row = account(id.as_str(), "verified-subject");
+        row.provider_kind = provider.to_string();
+        row
+    };
+    repo.insert_provider_account(seed()).await.unwrap();
+    let observed_at = SystemTime::UNIX_EPOCH + Duration::from_secs(1234);
+    let catalog = gateway_core::account::AccountCatalogObservation {
+        account_id: id.clone(),
+        revision: CredentialRevision::new(1).unwrap(),
+        plan: Some("pro".into()),
+        etag: Some("verified-registration".into()),
+        observed_at,
+    };
+    assert!(
+        repo.save_account_catalog(&catalog, b"models")
+            .await
+            .unwrap()
+    );
+    let quota = QuotaObservation {
+        account_id: id.clone(),
+        expected_revision: catalog.revision,
+        quota: OpaqueProviderData::new(json!({"remaining":0}).as_object().unwrap().clone()),
+        observed_at,
+        state: QuotaState::allowed(observed_at),
+        expected_connection: None,
+        merge_base: None,
+        quota_pause: None,
+        plan_type: None,
+    };
+    repo.compare_and_swap_quota(quota.clone()).await.unwrap();
+    for (etag, expected_revision) in [("verified-registration", 2), ("different-registration", 3)] {
+        let mut reimport = seed();
+        reimport.id = "acct_import_candidate".into();
+        reimport.plan_type = None;
+        reimport.preserve_catalog_etag = Some(etag.into());
+        let result = repo
+            .import_provider_accounts(ImportProviderAccounts {
+                settings: None,
+                outbound_proxy: None,
+                scope: ProviderAccountAdminScope {
+                    provider_kind: provider.to_string(),
+                },
+                accounts: vec![reimport],
+                audit: audit(etag, "import", id.as_str()),
+            })
+            .await
+            .unwrap();
+        assert!(result.created_ids.is_empty());
+        let current = repo.get_account(&id).await.unwrap().unwrap();
+        assert_eq!(current.revision().get(), expected_revision);
+        let catalogs = repo.load_account_catalogs(&provider).await.unwrap();
+        let snapshots = repo.get_quotas(std::slice::from_ref(&id)).await.unwrap();
+        if etag == "verified-registration" {
+            assert_eq!(current.plan_type(), Some("pro"));
+            assert_eq!(catalogs[0].document.as_ref(), b"models");
+            assert_eq!(catalogs[0].accounts[0].revision, current.revision());
+            assert_eq!(catalogs[0].accounts[0].observed_at, observed_at);
+            assert_eq!(snapshots[0].quota, quota.quota);
+            assert_eq!(snapshots[0].expected_revision, current.revision());
+        } else {
+            assert!(catalogs.is_empty() && snapshots.is_empty());
+            assert_eq!(current.plan_type(), None);
+        }
+    }
+    database.close().await;
+}
+
+#[tokio::test]
+async fn catalog_carry_rejects_a_different_revision_plan_registration_or_identity() {
+    let Some(database) = TestDatabase::create("catalog_carry_fences").await else {
+        return;
+    };
+    let repository = PgProviderAccountRepository::new(database.pool.clone());
+    let provider = ProviderKind::new("antigravity").unwrap();
+    for case in ["revision", "plan", "registration", "identity", "explicit"] {
+        let id = ProviderAccountId::new(format!("acct_{case}")).unwrap();
+        let mut seed = account(id.as_str(), case);
+        seed.provider_kind = provider.as_str().into();
+        repository.insert_provider_account(seed).await.unwrap();
+        let original = repository.get_account(&id).await.unwrap().unwrap();
+        let observation = gateway_core::account::AccountCatalogObservation {
+            account_id: id.clone(),
+            revision: original.revision(),
+            plan: original.plan_type().map(str::to_owned),
+            etag: Some("registration".into()),
+            observed_at: SystemTime::now(),
+        };
+        assert!(
+            repository
+                .save_account_catalog(&observation, b"previous")
+                .await
+                .unwrap()
+        );
+        if case == "revision" {
+            sqlx::query("update provider_accounts set credential_revision=credential_revision+1 where id=$1")
+                .bind(id.as_str()).execute(&database.pool).await.unwrap();
+        }
+        let current = repository.get_account(&id).await.unwrap().unwrap();
+        let mut credential = credential_update(id.as_str(), current.revision().get(), "renewed");
+        credential.preserve_profile = case != "plan";
+        credential.preserve_catalog_etag = match case {
+            "registration" => Some("new-registration".into()),
+            "explicit" => None,
+            _ => observation.etag,
+        };
+        repository
+            .rotate_provider_account(RotateProviderAccount {
+                settings: None,
+                scope: ProviderAccountAdminScope {
+                    provider_kind: provider.as_str().into(),
+                },
+                profile: profile(id.as_str(), "updated"),
+                replacement_identity: (case == "identity")
+                    .then(|| ProviderAccountIdentity::new("replacement".into(), None)),
+                credential,
+                audit: audit(&format!("audit_{case}"), "refresh", id.as_str()),
+            })
+            .await
+            .unwrap();
+        assert!(
+            repository
+                .load_account_catalogs(&provider)
+                .await
+                .unwrap()
+                .is_empty(),
+            "{case}"
+        );
+    }
     database.close().await;
 }
 
@@ -1039,6 +1236,7 @@ async fn terminal_admin_list_filters_and_sorts_before_pagination_with_retained_u
                 sort: None,
             },
             AccountRuntimeSnapshot {
+                model_cooldowns: BTreeMap::new(),
                 protection_rules: std::collections::BTreeMap::new(),
                 cooldown: BTreeMap::from([(
                     "acct_alpha".to_owned(),
@@ -1075,26 +1273,55 @@ async fn terminal_admin_list_filters_and_sorts_before_pagination_with_retained_u
     assert_eq!(email_domain_page.items.len(), 2);
     assert_eq!(email_domain_page.summary, usage_page.summary);
 
+    let error_filter = AccountListQuery {
+        plan_type: None,
+        supplier: None,
+        page: 1,
+        page_size: PageSize::new(10).expect("page size"),
+        provider_kind: None,
+        group_filter: None,
+        search: None,
+        status: Some(AccountStatus::Error),
+        sort: None,
+    };
     let error_accounts = store
-        .list_accounts(
-            AccountListQuery {
-                plan_type: None,
-                supplier: None,
-                page: 1,
-                page_size: PageSize::new(10).expect("page size"),
-                provider_kind: None,
-                group_filter: None,
-                search: None,
-                status: Some(AccountStatus::Error),
-                sort: None,
-            },
-            Default::default(),
-        )
+        .list_accounts(error_filter.clone(), Default::default())
         .await
         .expect("filter error accounts");
     assert_eq!(error_accounts.items.len(), 2);
     assert_eq!(error_accounts.items[0].account.id, "acct_beta");
     assert_eq!(error_accounts.items[1].account.id, "acct_invalid");
+
+    // 候选账号的导入贡献参与排序，筛选范围外的超额负修正不能干扰本页
+    sqlx::query(
+        "insert into request_analytics_1h
+         (bucket_start,collection,dimensions,outcome,schema_version,histogram_version,counts,costs,distributions)
+         select date_trunc('hour',$1::timestamptz),'usage_contribution',
+                array['openai','',id,'','','','import'],'',0,0,jsonb_build_object('total_tokens',tokens),'{}','{}'
+         from (values ('acct_invalid',80),('acct_disabled',-1)) imported(id,tokens)",
+    )
+    .bind(now - TimeDelta::hours(1))
+    .execute(&database.pool)
+    .await
+    .unwrap();
+    let ranked_errors = store
+        .list_accounts(
+            AccountListQuery {
+                page_size: PageSize::new(1).expect("page size"),
+                sort: Some(AccountSort {
+                    field: AccountSortField::Usage,
+                    direction: SortDirection::Desc,
+                }),
+                ..error_filter
+            },
+            Default::default(),
+        )
+        .await
+        .expect("rank filtered accounts with aggregate contributions");
+    assert_eq!(ranked_errors.total, 2);
+    assert_eq!(ranked_errors.summary, usage_page.summary);
+    assert_eq!(ranked_errors.items.len(), 1);
+    assert_eq!(ranked_errors.items[0].account.id, "acct_invalid");
     // 上游耗尽优先展示，不重复计入本地额度暂停
     sqlx::query("update provider_accounts set quota_paused = true where id in ('acct_alpha', 'acct_charlie')")
         .execute(&database.pool).await.unwrap();
@@ -1963,6 +2190,7 @@ async fn account_enable_preserves_facts_and_explicit_recovery_clears_them() {
     let observed_at = SystemTime::now();
     repository
         .compare_and_swap_quota(QuotaObservation {
+            merge_base: None,
             quota_pause: None,
             expected_connection: None,
             plan_type: None,
@@ -2306,6 +2534,7 @@ async fn admin_import_updates_the_same_verified_identity_without_rebinding_it() 
         .await
         .expect("create imported account");
     assert_eq!(imported.account_ids, ["acct_admin_upsert"]);
+    assert!(imported.created_ids.contains("acct_admin_upsert"));
     sqlx::query(
         "update provider_accounts
          set provider_quota_json = '{}'::jsonb, quota_observed_at = now(),
@@ -2331,6 +2560,7 @@ async fn admin_import_updates_the_same_verified_identity_without_rebinding_it() 
         .await
         .expect("update the same imported identity");
     assert_eq!(imported.account_ids, ["acct_admin_upsert"]);
+    assert!(imported.created_ids.is_empty());
     let revision = imported.config_revision;
     assert_eq!(revision.get(), 3);
     let row: (
@@ -2423,6 +2653,7 @@ async fn authorization_create_returns_existing_account_id_when_identity_is_upser
                 ),
                 credential: AuthorizationCredentialCommit::Create(Box::new(
                     PreparedCredentialCreate {
+                        preserve_catalog_etag: None,
                         model_access: Default::default(),
                         outbound_proxy: None,
                         account_id: ProviderAccountId::new("acct_authorization_candidate")
@@ -2600,6 +2831,7 @@ async fn core_refresh_cas_updates_profile_and_credential_under_one_revision() {
     let repository = PgProviderAccountRepository::new(database.pool.clone());
     repository
         .insert_provider_account(NewProviderAccount {
+            preserve_catalog_etag: None,
             model_access: Default::default(),
             outbound_proxy: None,
             id: "acct_core_refresh".to_owned(),
@@ -3306,7 +3538,8 @@ async fn quota_exhaustion_survives_rotation_only_for_the_same_upstream_identity(
             account_id: ProviderAccountId::new("acct_rotation_quota").expect("account ID"),
             expected_revision: CredentialRevision::new(1).expect("credential revision"),
             state: QuotaState::exhausted(QuotaEvidence::UsageLimitReached, observed_at, None)
-                .with_limit_window_minutes(Some(10080)),
+                .with_limit_window_minutes(Some(10080))
+                .with_exhaustion_deadline(Some(observed_at + Duration::from_secs(60))),
         })
         .await
         .expect("persist quota exhaustion");
@@ -3334,6 +3567,7 @@ async fn quota_exhaustion_survives_rotation_only_for_the_same_upstream_identity(
         .unwrap();
     assert!(current.quota().is_exhausted());
     assert_eq!(current.quota().limit_window_minutes(), Some(10080));
+    assert!(current.quota().exhaustion_deadline().is_some());
 
     repository
         .rotate_provider_account(RotateProviderAccount {
@@ -3602,6 +3836,7 @@ async fn disabled_account_updates_credentials_without_enabling_scheduling() {
 
 pub(super) fn account(id: &str, upstream_user_id: &str) -> NewProviderAccount {
     NewProviderAccount {
+        preserve_catalog_etag: None,
         model_access: Default::default(),
         outbound_proxy: None,
         id: id.to_owned(),
@@ -3627,6 +3862,7 @@ pub(super) fn account(id: &str, upstream_user_id: &str) -> NewProviderAccount {
 fn credential_update(account_id: &str, revision: u64, marker: &str) -> ProviderCredentialUpdate {
     ProviderCredentialUpdate {
         preserve_profile: false,
+        preserve_catalog_etag: None,
         preserve_credential_state: false,
         preserve_access_token_expiry: false,
         native_refresh_plan: None,
@@ -4180,6 +4416,7 @@ async fn disabling_quota_credits_revokes_credit_only_access_even_with_a_late_obs
     };
     let observe = async |state: QuotaState| {
         let observation = QuotaObservation {
+            merge_base: None,
             quota_pause: None,
             expected_connection: None,
             plan_type: None,
@@ -4257,13 +4494,23 @@ async fn antigravity_health_guarded_clear_preserves_class_revision_and_newer_err
         assert_eq!(admin.antigravity_health_recheck_candidates().await.unwrap().len(), 1);
         repository.set_enabled(&id, false).await.unwrap();
         assert!(admin.antigravity_health_recheck_candidates().await.unwrap().is_empty());
-        let page = admin.list_accounts(AccountListQuery {
-            provider_kind: Some(ProviderKind::new("antigravity").unwrap()),
-            status: Some(AccountStatus::Error),
-            page: 1,
-            page_size: PageSize::new(10).unwrap(),
-            plan_type: None, supplier: None, group_filter: None, search: None, sort: None,
-        }, Default::default()).await.unwrap();
+        let page = admin
+            .list_accounts(
+                AccountListQuery {
+                    provider_kind: Some(ProviderKind::new("antigravity").unwrap()),
+                    status: Some(AccountStatus::Error),
+                    page: 1,
+                    page_size: PageSize::new(10).unwrap(),
+                    plan_type: None,
+                    supplier: None,
+                    group_filter: None,
+                    search: None,
+                    sort: None,
+                },
+                Default::default(),
+            )
+            .await
+            .unwrap();
         assert_eq!(page.total, 1);
         assert_eq!(page.summary.error, 1);
         assert_eq!(page.items[0].projection.error_reason, Some(reason));
@@ -4455,7 +4702,7 @@ async fn antigravity_health_v11_rank_transitions_and_ready_refresh() {
             .fetch_all(&database.pool)
             .await
             .unwrap();
-    assert_eq!(migrations, (1..=68).collect::<Vec<_>>());
+    assert_eq!(migrations, (1..=70).collect::<Vec<_>>());
     let repository = PgProviderAccountRepository::new(database.pool.clone());
     let revision = CredentialRevision::new(1).unwrap();
     let insert = async |suffix| {

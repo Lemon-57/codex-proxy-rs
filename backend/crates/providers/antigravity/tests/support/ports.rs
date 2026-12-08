@@ -36,6 +36,7 @@ impl ProviderLeasePort for MemoryPorts {
                                 recent_requests: 0,
                                 last_started_at: None,
                                 quota_reset_at: None,
+                                daily_used_percent: None,
                                 quota_reset_windows: None,
                                 quota_remaining_rank: None,
                                 cooldown: None,
@@ -97,23 +98,6 @@ impl ProviderCatalogCachePort for MemoryPorts {
     }
 }
 
-impl ProviderArtifactProfileCachePort for MemoryPorts {
-    fn replace_if_newer(
-        &self,
-        _profile: ProviderArtifactProfile,
-        _ttl: Duration,
-    ) -> BoxFuture<'_, Result<bool, ProviderStoreError>> {
-        unreachable!("unused fixture port: ProviderArtifactProfileCachePort::replace_if_newer")
-    }
-    fn read<'a>(
-        &'a self,
-        _provider_kind: &'a ProviderKind,
-        _artifact_key: &'a str,
-    ) -> BoxFuture<'a, Result<Option<ProviderArtifactProfile>, ProviderStoreError>> {
-        unreachable!("unused fixture port: ProviderArtifactProfileCachePort::read")
-    }
-}
-
 impl ProviderCredentialStatePort for MemoryPorts {
     fn replace(
         &self,
@@ -149,6 +133,21 @@ impl ProviderCredentialStatePort for MemoryPorts {
 }
 
 impl ProviderRuntimePolicyPort for MemoryPorts {
+    fn load_provider_settings<'a>(
+        &'a self,
+        _: &'a gateway_core::routing::ProviderKind,
+    ) -> BoxFuture<'a, Result<Option<gateway_core::account::OpaqueProviderData>, ProviderStoreError>>
+    {
+        Box::pin(async {
+            Ok(Some(
+                serde_json::from_value(serde_json::json!({
+                    "backgroundRefresh": self.background_refresh.load(Ordering::SeqCst)
+                }))
+                .unwrap(),
+            ))
+        })
+    }
+
     fn load_request_profile<'a>(
         &'a self,
         provider: &'a ProviderKind,
@@ -520,9 +519,11 @@ impl ProviderAccountStore for MemoryPorts {
     }
     async fn list_refresh_candidates(
         &self,
-        _query: ProviderRefreshQuery,
+        query: ProviderRefreshQuery,
     ) -> Result<Vec<LoadedCredential>, StoreError> {
-        unreachable!("unused fixture port: ProviderAccountStore::list_refresh_candidates")
+        let loaded = self.primary().loaded.lock().unwrap();
+        assert_eq!(query.provider(), loaded.account.provider());
+        Ok(vec![loaded.clone()])
     }
     async fn load_credential(
         &self,
@@ -554,51 +555,63 @@ impl ProviderAccountStore for MemoryPorts {
         if loaded.account.revision() != parts.expected_revision {
             return Ok(CredentialCasOutcome::Conflict);
         }
-        let next_revision = CredentialRevision::new(parts.expected_revision.get() + 1).unwrap();
+        let previous = &loaded.account;
+        let revision = CredentialRevision::new(parts.expected_revision.get() + 1).unwrap();
         let keep_existing_error = preserve_errors
             && (matches!(
-                loaded.account.credential_state(),
+                previous.credential_state(),
                 CredentialState::Expired | CredentialState::Invalid | CredentialState::Banned
-            ) || loaded.account.last_error_reason() == Some(AccountErrorReason::AccountBanned));
-        let (credential_state, last_error_reason, last_error_message) = match parts.account_state {
+            ) || previous.last_error_reason() == Some(AccountErrorReason::AccountBanned));
+        let (state, reason, message) = match parts.account_state {
             Some(state) if !keep_existing_error => {
                 (state.credential_state, state.error_reason, state.message)
             }
             _ => (
-                loaded.account.credential_state(),
-                loaded.account.last_error_reason(),
-                loaded.account.last_error_message().map(str::to_owned),
+                previous.credential_state(),
+                previous.last_error_reason(),
+                previous.last_error_message().map(str::to_owned),
             ),
         };
-        let next_account = ProviderAccount::new(
-            loaded.account.id().clone(),
-            loaded.account.provider().clone(),
-            loaded.account.name().to_owned(),
-            loaded.account.upstream_user_id().map(str::to_owned),
-            loaded.account.authentication_kind().to_owned(),
-            next_revision,
+        let profile = if parts.preserve_profile {
+            ProviderAccountUpdate {
+                account_id: previous.id().clone(),
+                name: previous.name().into(),
+                email: previous.email().map(str::to_owned),
+                plan_type: previous.plan_type().map(str::to_owned),
+            }
+        } else {
+            parts.profile
+        };
+        if let Some(etag) = parts.preserve_catalog_etag.as_deref()
+            && let Some((observation, _)) = entry.catalog.lock().unwrap().as_mut()
+            && observation.revision == previous.revision()
+            && observation.etag.as_deref() == Some(etag)
+            && observation.plan == profile.plan_type
+        {
+            observation.revision = revision;
+        }
+        loaded.account = ProviderAccount::new(
+            previous.id().clone(),
+            previous.provider().clone(),
+            profile.name,
+            previous.upstream_user_id().map(str::to_owned),
+            previous.authentication_kind().into(),
+            revision,
             if parts.preserve_access_token_expiry {
-                loaded.account.access_token_expires_at()
+                previous.access_token_expires_at()
             } else {
                 parts.access_token_expires_at
             },
         )
         .with_profile(
-            loaded.account.email().map(str::to_owned),
-            loaded.account.upstream_account_id().map(str::to_owned),
-            loaded.account.plan_type().map(str::to_owned),
+            profile.email,
+            previous.upstream_account_id().map(str::to_owned),
+            profile.plan_type,
         )
-        .with_account_facts(
-            loaded.account.enabled(),
-            credential_state,
-            loaded.account.quota(),
-            last_error_reason,
-            last_error_message,
-        )
+        .with_account_facts(previous.enabled(), state, previous.quota(), reason, message)
         .with_refresh_schedule(parts.has_refresh_token, parts.next_refresh_at);
-        loaded.account = next_account;
         loaded.credential = parts.credential;
-        Ok(CredentialCasOutcome::Updated(next_revision))
+        Ok(CredentialCasOutcome::Updated(revision))
     }
     async fn get_quotas(
         &self,
@@ -619,6 +632,10 @@ impl ProviderAccountStore for MemoryPorts {
         let mut current = account.loaded.lock().unwrap();
         let mut quota = account.quota.lock().unwrap();
         if current.account.revision() != observation.expected_revision
+            || observation.merge_base.is_some_and(|base| {
+                base.observed_at != quota.as_ref().map(|q| q.observed_at)
+                    || base.observed_at == Some(observation.observed_at)
+            })
             || quota
                 .as_ref()
                 .is_some_and(|q| q.observed_at > observation.observed_at)
@@ -639,7 +656,10 @@ impl ProviderAccountStore for MemoryPorts {
             .with_profile(
                 current.account.email().map(str::to_owned),
                 current.account.upstream_account_id().map(str::to_owned),
-                observation.plan_type.clone(),
+                observation
+                    .plan_type
+                    .clone()
+                    .or_else(|| current.account.plan_type().map(str::to_owned)),
             )
             .with_account_facts(
                 current.account.enabled(),
@@ -744,8 +764,8 @@ impl ProviderAccountStore for MemoryPorts {
             enabled,
             account.credential_state(),
             account.quota(),
-            None,
-            None,
+            account.last_error_reason(),
+            account.last_error_message().map(str::to_owned),
         );
         Ok(())
     }

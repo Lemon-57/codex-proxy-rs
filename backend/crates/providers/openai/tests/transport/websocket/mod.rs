@@ -8,8 +8,10 @@ use provider_openai::transport::{
 
 mod breaker;
 mod cleanup;
+mod continuation;
 mod diagnostics;
 mod fingerprint;
+mod history;
 mod metadata;
 mod pool;
 

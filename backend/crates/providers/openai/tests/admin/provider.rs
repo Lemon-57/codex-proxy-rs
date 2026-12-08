@@ -603,7 +603,7 @@ async fn openai_admin_provider_exposes_live_wire_profile_and_validated_billing()
 }
 
 #[tokio::test]
-async fn openai_legacy_billing_should_not_infer_long_context_flag() {
+async fn openai_billing_reconstruction_does_not_infer_long_context_flag() {
     let config = valid_config();
     let bundle = provider_openai::initialize(
         config.config.clone(),
@@ -626,7 +626,7 @@ async fn openai_legacy_billing_should_not_infer_long_context_flag() {
                 amount: "1.5".parse().expect("stored total"),
             },
         })
-        .expect("legacy billing")
+        .expect("reconstructed billing")
         .expect("matching billing breakdown");
 
     assert_eq!(billing.total_amount.amount.as_str(), "1.5");
@@ -1066,6 +1066,7 @@ async fn openai_admin_batch_quota_isolates_stale_and_invalid_observations() {
             };
             store
                 .compare_and_swap_quota(QuotaObservation {
+                    merge_base: None,
                     quota_pause: None,
                     expected_connection: None,
                     account_id: account.id().clone(),
@@ -1417,6 +1418,7 @@ async fn openai_admin_projects_free_plan_from_cached_quota_when_account_claims_o
     let observed_at = SystemTime::now();
     store
         .compare_and_swap_quota(QuotaObservation {
+            merge_base: None,
             quota_pause: None,
             expected_connection: None,
             plan_type: None,
@@ -1536,6 +1538,7 @@ async fn openai_admin_provider_projects_official_codex_quota_and_independent_buc
     let observed_at = SystemTime::now();
     store
         .compare_and_swap_quota(QuotaObservation {
+            merge_base: None,
             quota_pause: None,
             expected_connection: None,
             plan_type: None,
@@ -1640,6 +1643,7 @@ async fn openai_admin_keeps_confirmed_exhaustion_separate_from_raw_usage_display
     let observed_at = SystemTime::now();
     store
         .compare_and_swap_quota(QuotaObservation {
+            merge_base: None,
             quota_pause: None,
             expected_connection: None,
             plan_type: None,
@@ -1753,6 +1757,7 @@ async fn openai_admin_preserves_expired_window_usage_and_exhaustion_attribution(
         };
         store
             .compare_and_swap_quota(QuotaObservation {
+                merge_base: None,
                 quota_pause: None,
                 expected_connection: None,
                 plan_type: None,

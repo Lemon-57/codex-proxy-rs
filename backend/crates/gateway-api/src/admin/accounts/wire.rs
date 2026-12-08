@@ -349,6 +349,8 @@ pub struct AccountSummaryView {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AccountView {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub schedule_duty: Option<gateway_core::account::duty::ScheduleDuty>,
     pub platform_icon: Option<String>,
     pub quota_settings: gateway_core::account::AccountQuotaSettings,
     pub auto_use_quota_credits: bool,
@@ -498,6 +500,7 @@ pub use crate::admin::account_groups::AccountGroupRefView;
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AccountQuotaView {
+    pub model_rate_limits: Vec<AccountModelRateLimitView>,
     pub paused_windows: Vec<String>,
     pub refreshed_at: Option<String>,
     pub refreshed_at_relative: Option<crate::time::RelativeTimeView>,
@@ -511,6 +514,14 @@ pub struct AccountQuotaView {
     pub protection_rules: Vec<gateway_core::account::AccountProtectionMatch>,
     pub windows: Vec<AccountQuotaWindowView>,
     pub credits: Option<AccountQuotaCreditsView>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AccountModelRateLimitView {
+    pub model: String,
+    pub until: String,
+    pub until_display: String,
 }
 
 /// 上游点数安全视图，不透出额度响应中的其他 Provider 字段
@@ -545,6 +556,7 @@ pub struct AccountQuotaWindowView {
     pub limit_reached: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub local_usage: Option<serde_json::Value>,
+    pub reset_at: Option<String>,
     pub reset_at_display: String,
 }
 

@@ -150,7 +150,7 @@ fn aggregate_upstream_sse(
                 let value: Value = serde_json::from_slice(&inner).map_err(|e| sent(Kind::Protocol).with_source(e))?;
                 if value.get("error").is_some_and(Value::is_object) {
                     yield ProviderEvent::observation(observation.clone().with_timings(timings));
-                    Err(super::failure::body_error(
+                    Err(super::failure::stream_body_error(
                         embedded_error_status(&value),
                         &frame.data,
                         &token,
@@ -542,7 +542,7 @@ fn response_events(
                         buffered_events.clear();
                         yield ProviderEvent::observation(observation.clone().with_timings(timings));
                     }
-                    Err(super::failure::body_error(
+                    Err(super::failure::stream_body_error(
                         embedded_error_status(&value),
                         &frame.data,
                         &token,

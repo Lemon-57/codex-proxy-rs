@@ -11,7 +11,7 @@ use gateway_core::{
 };
 use std::time::{Duration, Instant, SystemTime};
 
-const BARE_429_COOLDOWN: Duration = Duration::from_secs(5);
+const RATE_LIMIT_COOLDOWN: Duration = Duration::from_secs(5);
 
 impl AntigravityProvider {
     pub(super) fn record_generation_health(
@@ -19,19 +19,31 @@ impl AntigravityProvider {
         account: &ProviderAccount,
         model: &UpstreamModelId,
         eligibility: AccountEligibilityPolicy,
-        error: ProviderError,
-        observed_at: SystemTime,
-        send_seq: u64,
-        tokens: [&str; 2],
-    ) -> ProviderError {
+        error: &ProviderError,
+        send: (SystemTime, u64),
+        secrets: &[&str],
+    ) -> bool {
+        let (observed_at, send_seq) = send;
         let Some(failure) = health::classify_generation(
             account.authentication_kind(),
-            &error,
+            error,
             model.as_str(),
-            &tokens,
+            secrets,
         ) else {
-            return error;
+            return false;
         };
+        // 独立的账号停用原因优先于同时附带的验证提示
+        if failure.reason == AccountErrorReason::AccountUnverified
+            && matches!(
+                crate::transport::account_rejection(error),
+                Some(crate::transport::AccountRejection::Banned)
+            )
+            && error
+                .upstream_code()
+                .is_some_and(|code| code.as_str() != "TOS_VIOLATION")
+        {
+            return false;
+        }
         let confirmed = failure.reason != AccountErrorReason::UpstreamNotFound || {
             let mut evidence = self
                 .health_evidence
@@ -39,13 +51,23 @@ impl AntigravityProvider {
                 .unwrap_or_else(|err| err.into_inner());
             evidence.strike(model.as_str(), account.id(), send_seq, Instant::now())
         };
+        if confirmed {
+            self.queue_health_mark(account, eligibility, failure, observed_at);
+        }
+        true
+    }
+
+    fn queue_health_mark(
+        &self,
+        account: &ProviderAccount,
+        eligibility: AccountEligibilityPolicy,
+        failure: health::AccountHealthFailure,
+        observed_at: SystemTime,
+    ) {
         let repeats_recheck_class = eligibility
             == AccountEligibilityPolicy::AntigravityHealthRecheck
             && account.last_error_reason() == Some(failure.reason);
-        if eligibility.allows_account_state_mutation(account.enabled())
-            && confirmed
-            && !repeats_recheck_class
-        {
+        if eligibility.allows_account_state_mutation(account.enabled()) && !repeats_recheck_class {
             let store = self.accounts.clone();
             let gate = self.quota.health_mark_gate().clone();
             let account = account.clone();
@@ -53,10 +75,6 @@ impl AntigravityProvider {
                 health::mark_health(store.as_ref(), &gate, &account, failure, observed_at).await;
             });
         }
-        error
-            .with_kind(Kind::PermissionDenied)
-            .with_replay_safe()
-            .with_pre_delivery_retry()
     }
 
     pub(super) fn record_generation_success(
@@ -89,72 +107,118 @@ impl AntigravityProvider {
         &self,
         account: &ProviderAccount,
         model: &UpstreamModelId,
-        records_account_feedback: bool,
+        eligibility: AccountEligibilityPolicy,
         error: ProviderError,
+        observed_at: SystemTime,
+        secrets: &[&str],
     ) -> ProviderError {
-        let is_retryable_503 =
-            error.kind() == Kind::Unavailable && error.upstream_status() == Some(503);
-        if crate::transport::is_bare_generic_429(&error) {
-            return error;
-        }
         if error.send_state() != UpstreamSendState::Sent
-            || !(matches!(error.kind(), Kind::Unauthorized | Kind::RateLimited) || is_retryable_503)
+            || crate::transport::is_bare_generic_429(&error)
         {
             return error;
         }
-        // 明确拒绝没有生成结果；换号仍受 Core 的交付屏障、范围与预算约束
-        let error = error.with_replay_safe().with_pre_delivery_retry();
-        if !records_account_feedback {
+        // 数据面只标记已确认的 OAuth 账号拒绝，TOS 仍须通过生成健康分类
+        if let Some(rejection) = crate::transport::account_rejection(&error) {
+            if account.authentication_kind() == "oauth"
+                && error
+                    .upstream_code()
+                    .is_some_and(|code| code.as_str() != "TOS_VIOLATION")
+                && error.raw_upstream_error().is_some_and(|raw| {
+                    !secrets
+                        .iter()
+                        .any(|secret| !secret.is_empty() && raw.as_str().contains(secret))
+                })
+            {
+                let failure = match rejection {
+                    crate::transport::AccountRejection::VerificationRequired => {
+                        let challenge =
+                            crate::transport::account::validation_challenge_from_error(&error);
+                        health::AccountHealthFailure::validation(
+                            challenge
+                                .as_ref()
+                                .and_then(|value| value.message.as_deref()),
+                            challenge.as_ref().map(|value| value.url.as_str()),
+                            secrets,
+                        )
+                    }
+                    crate::transport::AccountRejection::Banned => health::AccountHealthFailure {
+                        reason: AccountErrorReason::AccountBanned,
+                        message: "Google 已停用账号".into(),
+                    },
+                };
+                self.queue_health_mark(account, eligibility, failure, observed_at);
+            }
+            return error.with_retry_prohibited();
+        }
+        if crate::transport::is_request_rejection(&error) {
+            return error.with_retry_prohibited();
+        }
+        // 换号仍受 Core 的交付屏障、范围与预算约束
+        let is_retryable_503 =
+            error.kind() == Kind::Unavailable && error.upstream_status() == Some(503);
+        let error = if !error.retry_is_prohibited()
+            && (is_retryable_503
+                || matches!(
+                    error.kind(),
+                    Kind::Unauthorized
+                        | Kind::RateLimited
+                        | Kind::QuotaExhausted
+                        | Kind::UpstreamCapacityUnavailable
+                )) {
+            error.with_replay_safe().with_pre_delivery_retry()
+        } else {
+            error
+        };
+        if !eligibility.allows_account_state_mutation(account.enabled()) {
             return error;
         }
-        let feedback = async {
-            match error.kind() {
-                Kind::Unauthorized => {
-                    if account.authentication_kind() == crate::credential::api_key::API_KEY {
-                        self.accounts
-                            .apply_state_change(gateway_core::account::AccountStateChange {
-                                account_id: account.id().clone(),
-                                expected_revision: account.revision(),
-                                credential_state: gateway_core::account::CredentialState::Invalid,
-                                observed_at: SystemTime::now(),
-                                error_reason: Some(
-                                    gateway_core::account::AccountErrorReason::CredentialInvalid,
-                                ),
-                                message: Some("上游拒绝 API Key".into()),
-                            })
-                            .await
-                            .map_err(|_| ())?;
-                        return Ok(());
-                    }
-                    // 资源服务拒绝 AT 不能证明 RT 失效，续期仍由已有 OAuth worker 负责
-                    self.accounts
-                        .expire_access_token(account, SystemTime::now())
-                        .await
-                        .map_err(|_| ())?;
-                }
-                Kind::RateLimited => {
-                    let delay = error.retry_after().unwrap_or(BARE_429_COOLDOWN);
-                    if let Some(until) = SystemTime::now().checked_add(delay) {
-                        self.cooldowns
-                            .put_scoped_if_later(ProviderScopedCooldown::new(
-                                account.id().clone(),
-                                account.revision(),
-                                ProviderCooldownScope::upstream_model(model.clone()),
-                                until,
-                            ))
-                            .await
-                            .map_err(|_| ())?;
-                    }
-                }
-                _ => {}
-            }
-            Ok::<(), ()>(())
-        };
+        if error.kind() == Kind::Unauthorized {
+            crate::credential::record_account_failure(self.accounts.as_ref(), account, &error)
+                .await;
+        }
         if !matches!(
-            tokio::time::timeout(Duration::from_millis(100), feedback).await,
-            Ok(Ok(()))
+            error.kind(),
+            Kind::RateLimited | Kind::QuotaExhausted | Kind::UpstreamCapacityUnavailable
         ) {
-            tracing::warn!("Antigravity 失败反馈未能写入共享状态");
+            return error;
+        }
+        let grouped =
+            error.kind() == Kind::QuotaExhausted && account.authentication_kind() == "oauth";
+        let now = SystemTime::now();
+        let Some(until) = error
+            .retry_after()
+            .or_else(|| grouped.then_some(crate::credential::quota::QUOTA_RETRY_FALLBACK))
+            .or_else(|| (error.kind() == Kind::RateLimited).then_some(RATE_LIMIT_COOLDOWN))
+            .and_then(|delay| now.checked_add(delay))
+        else {
+            return error;
+        };
+        if grouped {
+            match tokio::time::timeout(
+                Duration::from_secs(1),
+                self.quota
+                    .record_group_rejection(account, model.as_str(), now, until),
+            )
+            .await
+            {
+                Ok(Ok(true)) => return error,
+                Ok(Ok(false)) => {}
+                _ => tracing::warn!("Antigravity 额度组反馈未能保存，按目标模型冷却"),
+            }
+        }
+        let write = self
+            .cooldowns
+            .put_scoped_if_later(ProviderScopedCooldown::new(
+                account.id().clone(),
+                account.revision(),
+                ProviderCooldownScope::upstream_model(model.clone()),
+                until,
+            ));
+        if !matches!(
+            tokio::time::timeout(Duration::from_millis(100), write).await,
+            Ok(Ok(_))
+        ) {
+            tracing::warn!("Antigravity 模型冷却未能写入共享状态");
         }
         error
     }

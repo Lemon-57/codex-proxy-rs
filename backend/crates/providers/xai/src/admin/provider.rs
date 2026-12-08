@@ -334,6 +334,14 @@ impl ProviderAdmin for XaiAdminProvider {
         crate::billing::SUPPORTED_PRICING_BANDS
     }
 
+    fn pricing_source(&self) -> gateway_admin::ports::pricing::PricingCatalogSource {
+        use gateway_admin::ports::pricing::{PricingCatalogSource, PricingSourcePolicy};
+        PricingCatalogSource::Direct(PricingSourcePolicy {
+            long_context_tokens: Some(crate::billing::LONG_CONTEXT_THRESHOLD),
+            text_only_input: false,
+        })
+    }
+
     fn pricing_catalog(&self) -> gateway_admin::model::pricing::ProviderPricingCatalog {
         crate::billing::pricing_catalog()
     }
@@ -346,7 +354,11 @@ impl ProviderAdmin for XaiAdminProvider {
         let _ = self.cooldowns.clear_all(account_id).await;
     }
 
-    async fn account_facts_changed(&self, account_ids: &[ProviderAccountId]) {
+    async fn account_facts_changed(
+        &self,
+        change: gateway_admin::ports::provider::AccountFactsChange<'_>,
+    ) {
+        let account_ids = change.ids;
         self.quota.invalidate_scheduling(account_ids);
     }
 
@@ -819,6 +831,7 @@ impl ProviderAdmin for XaiAdminProvider {
                 return Err(provider_error(ProviderAdminErrorKind::Unsupported));
             }
             return Ok(ProviderQuota {
+                daily_used_percent: None,
                 paused_windows: Vec::new(),
                 upstream: None,
                 plan_type: None,

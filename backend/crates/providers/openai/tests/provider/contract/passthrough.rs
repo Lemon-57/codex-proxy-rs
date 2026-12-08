@@ -202,13 +202,14 @@ async fn request_country_follows_the_selected_account_across_transports() {
         for api_key in [false, true] {
             let expected = if api_key { &input } else { &oauth_country };
             for websocket in [false, true] {
-                let sent = capture_downstream_with_country(
+                let sent = capture_downstream_with_settings(
                     body.clone(),
                     api_key,
                     websocket,
                     false,
                     location.cloned(),
                     policy.clone(),
+                    None,
                 )
                 .await;
                 assert_eq!(
@@ -392,7 +393,7 @@ async fn independent_endpoints_send_opaque_headers_without_client_identity() {
         let requests = server.received_requests().await.unwrap();
         let sent = requests.last().unwrap();
         assert_eq!(sent.url.path(), endpoint);
-        uuid::Uuid::parse_str(sent.headers["x-codex-installation-id"].to_str().unwrap()).unwrap();
+        assert!(!sent.headers.contains_key("x-codex-installation-id"));
         assert!(
             !sent
                 .headers
@@ -481,6 +482,59 @@ async fn websocket_messages_preserve_text_and_metadata_despite_unrecognized_json
     server.await.unwrap();
     assert!(completed);
     assert_eq!(&delivered[1..delivered.len() - 1], messages);
+}
+
+#[tokio::test]
+async fn none_effort_follows_the_selected_models_catalog_on_both_transports() {
+    for (levels, expected) in [
+        (&["high", "minimal", "low"][..], "low"),
+        (&["high", "medium"], "none"),
+        (&["low", "none"], "none"),
+        (&[], "none"),
+    ] {
+        let levels: Vec<_> = levels
+            .iter()
+            .map(|effort| json!({"effort": effort}))
+            .collect();
+        let catalog = json!({"models":[
+            {"slug":"client-alias","display_name":"alias","supported_reasoning_levels":[{"effort":"minimal"}]},
+            {"slug":"gpt-5.4","display_name":"target","supported_reasoning_levels":levels}
+        ]});
+        let body = json!({
+            "model":"client-alias", "reasoning":{"effort":"none","summary":"auto"},
+            "input":[
+                {"type":"configuration_update","reasoning":{"effort":"none","other":1}},
+                {"type":"configuration_update","reasoning":{"effort":"high"}},
+                {"type":"configuration_update","reasoning":{"effort":"none"}},
+                {"type":"configuration_update","reasoning":{"summary":"auto"}},
+                {"type":"future","reasoning":{"effort":"none"}}
+            ]
+        });
+        let mut expected_input = body["input"].clone();
+        for index in [0, 2] {
+            expected_input[index]["reasoning"]["effort"] = json!(expected);
+        }
+        for api_key in [false, true] {
+            for websocket in [false, true] {
+                let sent = capture_downstream_with_settings(
+                    body.clone(),
+                    api_key,
+                    websocket,
+                    false,
+                    None,
+                    Default::default(),
+                    Some(catalog.clone()),
+                )
+                .await;
+                assert_eq!(sent["model"], "gpt-5.4");
+                assert_eq!(
+                    sent["reasoning"],
+                    json!({"effort":expected,"summary":"auto"})
+                );
+                assert_eq!(sent["input"], expected_input);
+            }
+        }
+    }
 }
 
 #[tokio::test]

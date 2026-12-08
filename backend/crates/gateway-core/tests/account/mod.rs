@@ -1,5 +1,6 @@
 //! 账号领域测试入口，以及候选账号与调度输入构造辅助
 
+mod duty;
 mod egress;
 mod location;
 mod model_access;
@@ -62,6 +63,7 @@ fn candidate(id: &str, in_flight: u32, remaining: Option<u64>) -> AccountCandida
             recent_requests: 0,
             last_started_at: None,
             quota_reset_at: None,
+            daily_used_percent: None,
             quota_reset_windows: None,
             quota_remaining_rank: remaining,
             cooldown: None,
@@ -115,6 +117,7 @@ fn context(strategy: RotationStrategy) -> AccountSelectionContext {
         excluded_accounts: BTreeSet::new(),
         busy_accounts: Default::default(),
         preferred_account: None,
+        bound_session_account: None,
         preferred_account_overrides_weight: false,
         round_robin_cursor: 0,
         eligibility: AccountEligibilityPolicy::Enforce,
@@ -236,6 +239,7 @@ fn diagnostic_selection_bypasses_all_local_account_eligibility() {
             recent_requests: 0,
             last_started_at: None,
             quota_reset_at: None,
+            daily_used_percent: None,
             quota_reset_windows: None,
             quota_remaining_rank: None,
             cooldown: None,
@@ -257,6 +261,7 @@ fn diagnostic_selection_bypasses_all_local_account_eligibility() {
             recent_requests: 0,
             last_started_at: None,
             quota_reset_at: None,
+            daily_used_percent: None,
             quota_reset_windows: None,
             quota_remaining_rank: None,
             cooldown: None,
@@ -688,6 +693,7 @@ fn provider_quota_overlay_should_preserve_store_concurrency_facts() {
         recent_requests: 0,
         last_started_at: Some(last_started_at),
         quota_reset_at: None,
+        daily_used_percent: None,
         quota_reset_windows: None,
         quota_remaining_rank: None,
         cooldown: None,
@@ -1111,6 +1117,41 @@ fn elapsed_quota_reset_does_not_fabricate_recovery() {
 }
 
 #[test]
+fn quota_deadline_releases_status_and_selection_at_the_same_instant() {
+    let mut selection = context(RotationStrategy::Smart);
+    let deadline = selection.now;
+    let state = QuotaState::exhausted(
+        QuotaEvidence::UsageLimitReached,
+        deadline - Duration::from_secs(300),
+        None,
+    )
+    .with_exhaustion_deadline(Some(deadline));
+    let mut account = candidate("acct_window", 0, Some(100));
+    account.account =
+        account
+            .account
+            .with_account_facts(true, CredentialState::Ready, state, None, None);
+    let candidates = [account];
+    for (time, status) in [
+        (
+            deadline - Duration::from_nanos(1),
+            AccountStatus::QuotaExhausted,
+        ),
+        (deadline, AccountStatus::Normal),
+    ] {
+        selection.now = time;
+        assert_eq!(
+            candidates[0].account.status_projection(time, None).status,
+            status
+        );
+        assert_eq!(
+            AccountSelector.select(&candidates, &selection).is_some(),
+            status == AccountStatus::Normal
+        );
+    }
+}
+
+#[test]
 fn due_probe_freeze_blocks_scheduling_and_remains_visible_as_rate_limited() {
     use gateway_core::account::{AccountCooldown, AccountCooldownKind};
     let mut candidates = [
@@ -1267,6 +1308,7 @@ fn default_concurrency_rules_resolve_plan_then_provider_then_global_with_unlimit
                 recent_requests: 0,
                 last_started_at: None,
                 quota_reset_at: None,
+                daily_used_percent: None,
                 quota_reset_windows: None,
                 quota_remaining_rank: None,
                 cooldown: None,

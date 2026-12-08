@@ -307,6 +307,7 @@ async fn member_commits_preserve_account_cas_and_primary_changes_still_fence_con
     let expected_connection = UpstreamConnection::for_account(&before);
     let observed_at = SystemTime::now();
     let observation = QuotaObservation {
+        merge_base: None,
         account_id: id.clone(),
         expected_revision: before.revision(),
         expected_connection: Some(expected_connection.clone()),
@@ -1329,6 +1330,7 @@ async fn plugin_create_import_cannot_replace_authentication_on_a_grouped_account
             prepared: PreparedCredentialImport {
                 provider_kind: kind.clone(),
                 credentials: vec![PreparedCredentialCreate {
+                    preserve_catalog_etag: None,
                     account_id: ProviderAccountId::new("acct_new_import").unwrap(),
                     provider_kind: kind,
                     model_access: None,

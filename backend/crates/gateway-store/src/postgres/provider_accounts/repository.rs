@@ -110,6 +110,22 @@ impl PgProviderAccountRepository {
         self
     }
 
+    pub(super) async fn load_export_records(
+        &self,
+        provider_kind: &str,
+        ids: &[String],
+        authentication_kinds: Option<&[&str]>,
+    ) -> StoreResult<Vec<ProviderAccountRecord>> {
+        let rows = sqlx::query(ACCOUNT_SELECT_BY_IDS)
+            .bind(ids)
+            .bind(provider_kind)
+            .bind(authentication_kinds)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(|source| postgres_unavailable("export provider accounts", source))?;
+        rows.into_iter().map(account_record_from_row).collect()
+    }
+
     pub(super) async fn list_provider_account_summaries(
         &self,
         provider_kind: Option<&str>,
@@ -122,7 +138,7 @@ impl PgProviderAccountRepository {
                     upstream_account_id, plan_type, authentication_kind, credential_revision, has_refresh_token,
                     access_token_expires_at, next_refresh_at, enabled, quota_settings, quota_paused, auto_use_quota_credits, concurrency_limit, weight, model_access_json, credential_state,
                     credential_observed_at, quota_access_state, quota_evidence,
-                    quota_access_observed_at, quota_reset_at, quota_limit_window_minutes,
+                    quota_access_observed_at, quota_reset_at, quota_exhaustion_deadline, quota_limit_window_minutes,
                     quota_observed_at, last_error_reason, last_error_message, created_at, updated_at,",
             egress_columns!("provider_accounts.id"), "
              from provider_accounts
@@ -223,7 +239,7 @@ impl ProviderAccountRepository for PgProviderAccountRepository {
                     upstream_account_id, plan_type, authentication_kind, credential_revision, has_refresh_token,
                     access_token_expires_at, next_refresh_at, enabled, quota_settings, quota_paused, auto_use_quota_credits, concurrency_limit, weight, model_access_json, credential_state,
                     credential_observed_at, quota_access_state, quota_evidence,
-                    quota_access_observed_at, quota_reset_at, quota_limit_window_minutes,
+                    quota_access_observed_at, quota_reset_at, quota_exhaustion_deadline, quota_limit_window_minutes,
                     quota_observed_at, last_error_reason, last_error_message, created_at, updated_at,",
             egress_columns!("provider_accounts.id"), "
                from provider_accounts
@@ -461,33 +477,15 @@ impl ProviderAccountAdminRepository for PgProviderAccountRepository {
     ) -> StoreResult<Vec<ProviderAccountRecord>> {
         scope.validate()?;
         validate_admin_account_ids(&account_ids)?;
-        let rows = sqlx::query(ACCOUNT_SELECT_BY_IDS)
-            .bind(&account_ids)
-            .bind(&scope.provider_kind)
-            .fetch_all(&self.pool)
-            .await
-            .map_err(|source| postgres_unavailable("export provider accounts", source))?;
-        let records = rows
-            .into_iter()
-            .map(account_record_from_row)
-            .collect::<StoreResult<Vec<_>>>()?;
+        let records = self
+            .load_export_records(&scope.provider_kind, &account_ids, None)
+            .await?;
         if records.len() != account_ids.len() {
             return Err(invalid(
                 "one or more exported accounts are missing or outside the Provider scope",
             ));
         }
-        let by_id = records
-            .into_iter()
-            .map(|record| (record.summary.id.clone(), record))
-            .collect::<std::collections::HashMap<_, _>>();
-        account_ids
-            .into_iter()
-            .map(|id| {
-                by_id.get(&id).cloned().ok_or_else(|| {
-                    invalid("one or more exported accounts are missing after loading")
-                })
-            })
-            .collect()
+        Ok(records)
     }
 
     async fn import_provider_accounts(
@@ -646,6 +644,7 @@ impl ProviderAccountAdminRepository for PgProviderAccountRepository {
                      quota_evidence = null,
                      quota_access_observed_at = now(),
                      quota_reset_at = null,
+                     quota_exhaustion_deadline = null,
                      quota_limit_window_minutes = null,
                      last_error_reason = null,
                      last_error_message = null,
@@ -822,7 +821,8 @@ pub(crate) async fn upsert_provider_account_in_transaction(
            model_access_json = coalesce($20, provider_accounts.model_access_json),
            name = excluded.name,
            email = excluded.email,
-           plan_type = excluded.plan_type,
+           plan_type = case when $21 and provider_accounts.authentication_kind = excluded.authentication_kind
+                           then coalesce(excluded.plan_type, provider_accounts.plan_type) else excluded.plan_type end,
            authentication_kind = excluded.authentication_kind,
            provider_credentials_json = excluded.provider_credentials_json,
            outbound_proxy_url = coalesce(excluded.outbound_proxy_url, provider_accounts.outbound_proxy_url),
@@ -833,14 +833,13 @@ pub(crate) async fn upsert_provider_account_in_transaction(
            next_refresh_at = excluded.next_refresh_at,
            enabled = excluded.enabled,
            credential_state = excluded.credential_state,
-           provider_quota_json = null, quota_paused = false, quota_warmup_state = '{}'::jsonb, quota_warmup_revision = provider_accounts.quota_warmup_revision + 1,
-           quota_access_state = 'unknown',
-           quota_evidence = null,
-           quota_access_observed_at = null,
-           quota_reset_at = null,
-           quota_limit_window_minutes = null,
+           (provider_quota_json, quota_observed_at) = (
+               select provider_accounts.provider_quota_json, provider_accounts.quota_observed_at
+               where provider_accounts.quota_paused or excluded.outbound_proxy_url is null
+                  or provider_accounts.outbound_proxy_url is not distinct from excluded.outbound_proxy_url
+           ),
+           quota_warmup_revision = provider_accounts.quota_warmup_revision + 1,
            credential_observed_at = excluded.credential_observed_at,
-           quota_observed_at = null,
            last_error_reason = null,
            last_error_message = null,
            updated_at = greatest(now(), provider_accounts.updated_at, excluded.credential_observed_at)
@@ -869,6 +868,7 @@ pub(crate) async fn upsert_provider_account_in_transaction(
     .bind(account.outbound_proxy.as_ref().map(|proxy| proxy.expose_url()))
     .bind(proxy_id)
     .bind(account.model_access.as_ref().map(sqlx::types::Json))
+    .bind(account.preserve_catalog_etag.is_some())
     .fetch_optional(&mut **transaction)
     .await
     .map_err(|error| {
@@ -892,7 +892,36 @@ pub(crate) async fn upsert_provider_account_in_transaction(
         id: account.id.clone(),
         kind: ConflictKind::InvalidTransition,
     })?;
-    Ok((imported.0, Revision::new(to_u64(imported.1)?)?))
+    let (id, revision) = imported;
+    if revision > 1 {
+        let carried = match &account.preserve_catalog_etag {
+            Some(etag) => PgProviderAccountRepository::carry_model_catalog(
+                transaction,
+                &id,
+                revision - 1,
+                revision,
+                etag,
+            )
+            .await
+            .map_err(|error| postgres_unavailable("carry imported account catalog", error))?,
+            None => false,
+        };
+        // 目录无法续接时，一并清除依赖旧模型和套餐的额度观测
+        if !carried {
+            sqlx::query("update provider_accounts set
+                plan_type = $2,
+                provider_quota_json = null, quota_paused = false, quota_warmup_state = '{}'::jsonb,
+                quota_access_state = 'unknown', quota_evidence = null, quota_access_observed_at = null,
+                quota_reset_at = null, quota_exhaustion_deadline = null, quota_limit_window_minutes = null,
+                quota_observed_at = null where id = $1")
+                .bind(&id)
+                .bind(&account.plan_type)
+                .execute(&mut **transaction)
+                .await
+                .map_err(|error| postgres_unavailable("reset imported account quota", error))?;
+        }
+    }
+    Ok((id, Revision::new(to_u64(revision)?)?))
 }
 
 pub(crate) async fn rotate_provider_account_in_transaction(
@@ -907,19 +936,25 @@ pub(crate) async fn rotate_provider_account_in_transaction(
     let upstream_user_id = replacement_identity.map(ProviderAccountIdentity::upstream_user_id);
     let upstream_account_id =
         replacement_identity.and_then(ProviderAccountIdentity::upstream_account_id);
+    // 保留同身份的耗尽事实，额度快照仅在资料与身份均未变化时沿用
     // 事务时间可能早于应用写入的额度观测，保留既有时间下界，避免轮换破坏时间约束
+    let previous = to_i64(update.expected_revision.get())?;
     let next = sqlx::query_scalar::<_, i64>(
         "with rotated as (
          update provider_accounts
          set name = case when $14 or $16 then name else $4 end,
              email = case when $14 then email else $5 end,
              plan_type = case when $14 then plan_type else $6 end,
-             quota_warmup_state = case when $14 then quota_warmup_state else '{}'::jsonb end, quota_warmup_revision = provider_accounts.quota_warmup_revision + 1, provider_quota_json = case when $14 then provider_quota_json else null end, quota_paused = case when $14 then quota_paused else false end,
-             quota_observed_at = case when $14 then quota_observed_at else null end,
+             quota_warmup_state = case when not $11 and $14 then quota_warmup_state else '{}'::jsonb end,
+             quota_warmup_revision = provider_accounts.quota_warmup_revision + 1,
+             provider_quota_json = case when not $11 and $14 then provider_quota_json else null end,
+             quota_paused = case when not $11 and $14 then quota_paused else false end,
+             quota_observed_at = case when not $11 and $14 then quota_observed_at else null end,
              quota_access_state = case when $11 then 'unknown' else quota_access_state end,
              quota_evidence = case when $11 then null else quota_evidence end,
              quota_access_observed_at = case when $11 then null else quota_access_observed_at end,
              quota_reset_at = case when $11 then null else quota_reset_at end,
+             quota_exhaustion_deadline = case when $11 then null else quota_exhaustion_deadline end,
              quota_limit_window_minutes = case when $11 then null else quota_limit_window_minutes end,
              provider_credentials_json = $7,
              credential_revision = credential_revision + 1,
@@ -952,7 +987,7 @@ pub(crate) async fn rotate_provider_account_in_transaction(
     )
     .bind(&update.account_id)
     .bind(&scope.provider_kind)
-    .bind(to_i64(update.expected_revision.get())?)
+    .bind(previous)
     .bind(&profile.name)
     .bind(&profile.email)
     .bind(&profile.plan_type)
@@ -991,6 +1026,19 @@ pub(crate) async fn rotate_provider_account_in_transaction(
         id: update.account_id.clone(),
         kind: ConflictKind::StaleRevision,
     })?;
+    if let Some(etag) = update.preserve_catalog_etag.as_deref()
+        && !replace_identity
+    {
+        PgProviderAccountRepository::carry_model_catalog(
+            transaction,
+            &update.account_id,
+            previous,
+            next,
+            etag,
+        )
+        .await
+        .map_err(|error| postgres_unavailable("carry account model catalog", error))?;
+    }
     Revision::new(to_u64(next)?)
 }
 
@@ -1186,8 +1234,12 @@ pub(super) async fn import_provider_accounts_in_transaction(
     }
     let mut account_ids = Vec::with_capacity(command.accounts.len());
     let mut credential_revisions = std::collections::BTreeMap::new();
+    let mut created_ids = BTreeSet::new();
     for account in &command.accounts {
         let (id, revision) = upsert_provider_account_in_transaction(transaction, account).await?;
+        if revision.get() == 1 {
+            created_ids.insert(id.clone());
+        }
         credential_revisions.insert(id.clone(), revision);
         account_ids.push(id);
     }
@@ -1230,6 +1282,7 @@ pub(super) async fn import_provider_accounts_in_transaction(
     }
     append_admin_audit_event_in_transaction(transaction, command.audit, revision).await?;
     Ok(ProviderAccountAdminImport {
+        created_ids,
         config_revision: revision,
         account_ids,
         credential_revisions,
@@ -1319,7 +1372,7 @@ impl PgProviderAccountRepository {
                     upstream_account_id, plan_type, authentication_kind, credential_revision, has_refresh_token,
                     access_token_expires_at, next_refresh_at, enabled, quota_settings, quota_paused, auto_use_quota_credits, concurrency_limit, weight, model_access_json, credential_state,
                     credential_observed_at, quota_access_state, quota_evidence,
-                    quota_access_observed_at, quota_reset_at, quota_limit_window_minutes,
+                    quota_access_observed_at, quota_reset_at, quota_exhaustion_deadline, quota_limit_window_minutes,
                     quota_observed_at, last_error_reason, last_error_message, created_at, updated_at,",
             egress_columns!("provider_accounts.id"), "
                from provider_accounts
@@ -1361,7 +1414,7 @@ where
     let result = sqlx::query(
         "update provider_accounts
              set quota_access_observed_at = $3, quota_access_state = $4,
-                 quota_evidence = $5, quota_reset_at = $6, quota_limit_window_minutes = $7,
+                 quota_evidence = $5, quota_reset_at = $6, quota_limit_window_minutes = $7, quota_exhaustion_deadline = $8,
                  updated_at = greatest(now(), updated_at, $3)
              where id = $1 and credential_revision = $2
                and (quota_access_observed_at is null or quota_access_observed_at <= $3)",
@@ -1373,6 +1426,7 @@ where
     .bind(state.evidence().map(QuotaEvidence::as_str))
     .bind(state.reset_at().map(DateTime::<Utc>::from))
     .bind(state.limit_window_minutes().map(i32::from))
+    .bind(state.exhaustion_deadline().map(DateTime::<Utc>::from))
     .execute(executor)
     .await
     .map_err(|source| postgres_unavailable("apply provider quota access", source))?;
@@ -1394,7 +1448,7 @@ where
     let state = observation.state;
     let observed_at = DateTime::<Utc>::from(observation.observed_at);
     let access_observed_at = state.observed_at().map(DateTime::<Utc>::from);
-    let merge_base = observation.quota_pause.as_ref().and_then(|d| d.merge_base);
+    let merge_base = observation.merge_base;
     let result = sqlx::query(
         "update provider_accounts
              set provider_quota_json = $3, quota_observed_at = $4,
@@ -1416,6 +1470,10 @@ where
                    when $7::timestamptz is not null
                      and (quota_access_observed_at is null or quota_access_observed_at <= $7)
                    then $8 else quota_reset_at end,
+                 quota_exhaustion_deadline = case
+                   when $7::timestamptz is not null
+                     and (quota_access_observed_at is null or quota_access_observed_at <= $7)
+                   then $15 else quota_exhaustion_deadline end,
                  quota_limit_window_minutes = case
                    when $7::timestamptz is not null
                      and (quota_access_observed_at is null or quota_access_observed_at <= $7)
@@ -1424,7 +1482,7 @@ where
              where id = $1 and credential_revision = $2
                and (quota_observed_at is null or quota_observed_at <= $4)
                and ($11::jsonb is null or (quota_settings = $11 and quota_observed_at is distinct from $4))
-               and (not $12 or quota_observed_at is not distinct from $13)",
+               and (not $12 or (quota_observed_at is not distinct from $13 and quota_observed_at is distinct from $4))",
     )
     .bind(account_id)
     .bind(to_i64(expected_revision.get())?)
@@ -1445,6 +1503,7 @@ where
     .bind(merge_base.is_some())
     .bind(merge_base.and_then(|base| base.observed_at).map(DateTime::<Utc>::from))
     .bind(state.limit_window_minutes().map(i32::from))
+    .bind(state.exhaustion_deadline().map(DateTime::<Utc>::from))
     .execute(executor)
     .await
     .map_err(|source| postgres_unavailable("compare and swap provider quota", source))?;

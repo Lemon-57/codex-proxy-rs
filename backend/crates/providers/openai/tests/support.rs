@@ -84,9 +84,11 @@ pub(crate) struct MemoryAccountStore {
     next_quota_read: Mutex<Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>>,
     largest_quota_read: AtomicUsize,
     fail_provider_listing: AtomicBool,
+    pub(crate) fail_catalog_write: AtomicBool,
     pending_account_reads: bool,
     credential_load_hook: Mutex<Option<Arc<CredentialLoadHook>>>,
     credential_loads: AtomicUsize,
+    next_current_credential_read: Mutex<Option<oneshot::Receiver<()>>>,
 }
 
 impl gateway_core::account::UpstreamInfoSource for MemoryAccountStore {
@@ -328,6 +330,12 @@ impl MemoryAccountStore {
             .expect("credential hook lock") = Some(hook);
     }
 
+    pub(crate) fn hold_next_current_credential_read(&self) -> oneshot::Sender<()> {
+        let (release, held) = oneshot::channel();
+        *self.next_current_credential_read.lock().unwrap() = Some(held);
+        release
+    }
+
     pub(crate) fn credential_loads(&self) -> usize {
         self.credential_loads.load(Ordering::SeqCst)
     }
@@ -427,6 +435,9 @@ impl ProviderAccountStore for MemoryAccountStore {
         observation: &gateway_core::account::AccountCatalogObservation,
         document: &[u8],
     ) -> Result<bool, StoreError> {
+        if self.fail_catalog_write.load(Ordering::SeqCst) {
+            return Err(store_error(StoreErrorKind::Unavailable));
+        }
         let rows = self.accounts.lock().unwrap();
         if !rows.get(&observation.account_id).is_some_and(|a| {
             a.account.revision() == observation.revision
@@ -590,6 +601,10 @@ impl ProviderAccountStore for MemoryAccountStore {
         &self,
         account: &ProviderAccountId,
     ) -> Result<LoadedCredential, StoreError> {
+        let held = self.next_current_credential_read.lock().unwrap().take();
+        if let Some(held) = held {
+            held.await.expect("release current credential read");
+        }
         let accounts = self.accounts.lock().expect("account store lock");
         let stored = accounts
             .get(account)
@@ -609,6 +624,7 @@ impl ProviderAccountStore for MemoryAccountStore {
             expected_revision,
             profile,
             preserve_profile,
+            preserve_catalog_etag: _,
             preserve_access_token_expiry,
             credential,
             has_refresh_token,
@@ -738,10 +754,10 @@ impl ProviderAccountStore for MemoryAccountStore {
         if observation.quota_pause.as_ref().is_some_and(|decision| {
             &decision.limits != stored.account.quota_settings()
                 || current_version == Some(observation.observed_at)
-                || decision
-                    .merge_base
-                    .is_some_and(|base| base.observed_at != current_version)
-        }) {
+        }) || observation
+            .merge_base
+            .is_some_and(|base| base.observed_at != current_version)
+        {
             return Ok(QuotaWriteOutcome::Conflict);
         }
         if stored
@@ -1215,6 +1231,27 @@ pub(crate) struct TestLeaseCoordinator {
     pub(crate) signals: Mutex<BTreeMap<ProviderAccountId, AccountRuntimeSignals>>,
     pub(crate) reserved_signals: Mutex<BTreeMap<ProviderAccountId, AccountRuntimeSignals>>,
     round_robin_cursor: Mutex<u64>,
+    refresh_accounts: Arc<Mutex<BTreeSet<ProviderAccountId>>>,
+}
+
+struct TestRefreshGuard {
+    accounts: Arc<Mutex<BTreeSet<ProviderAccountId>>>,
+    account: ProviderAccountId,
+}
+
+impl Drop for TestRefreshGuard {
+    fn drop(&mut self) {
+        self.accounts.lock().unwrap().remove(&self.account);
+    }
+}
+
+impl gateway_core::provider_ports::ProviderLeaseGuard for TestRefreshGuard {
+    fn release(self: Box<Self>) -> BoxFuture<'static, Result<(), ProviderStoreError>> {
+        Box::pin(async move {
+            drop(self);
+            Ok(())
+        })
+    }
 }
 
 impl ProviderLeasePort for TestLeaseCoordinator {
@@ -1247,6 +1284,7 @@ impl ProviderLeasePort for TestLeaseCoordinator {
                                 recent_requests: 0,
                                 last_started_at: None,
                                 quota_reset_at: None,
+                                daily_used_percent: None,
                                 quota_reset_windows: None,
                                 quota_remaining_rank: None,
                                 cooldown: None,
@@ -1271,6 +1309,27 @@ impl ProviderLeasePort for TestLeaseCoordinator {
         request: ProviderLeaseRequest,
     ) -> BoxFuture<'_, Result<ProviderLeaseAcquisition, ProviderStoreError>> {
         Box::pin(async move {
+            if let ProviderLeaseRequest::Refresh(request) = &request {
+                let account = request.account_id().clone();
+                return Ok(
+                    if self
+                        .refresh_accounts
+                        .lock()
+                        .unwrap()
+                        .insert(account.clone())
+                    {
+                        ProviderLeaseAcquisition::Acquired(Box::new(TestRefreshGuard {
+                            accounts: Arc::clone(&self.refresh_accounts),
+                            account,
+                        }))
+                    } else {
+                        ProviderLeaseAcquisition::Busy { retry_after: None }
+                    },
+                );
+            }
+            if matches!(request, ProviderLeaseRequest::RefreshCapacity(_)) {
+                return Ok(ProviderLeaseAcquisition::Acquired(Box::new(())));
+            }
             let ProviderLeaseRequest::Scheduling(request) = request else {
                 panic!("expected scheduling lease request");
             };
@@ -1876,11 +1935,21 @@ impl ProviderCooldownPort for MemoryCooldownPort {
 
     fn clear_scoped<'a>(
         &'a self,
-        _account_id: &'a ProviderAccountId,
-        _scope: &'a ProviderCooldownScope,
-        _through_revision: CredentialRevision,
+        account_id: &'a ProviderAccountId,
+        scope: &'a ProviderCooldownScope,
+        through_revision: CredentialRevision,
     ) -> BoxFuture<'a, Result<bool, ProviderStoreError>> {
-        Box::pin(async { Ok(false) })
+        Box::pin(async move {
+            let mut scoped = self.scoped.lock().unwrap();
+            let key = (account_id.clone(), scope.clone());
+            if scoped
+                .get(&key)
+                .is_some_and(|cooldown| cooldown.credential_revision() > through_revision)
+            {
+                return Ok(false);
+            }
+            Ok(scoped.remove(&key).is_some())
+        })
     }
 
     fn clear_all<'a>(

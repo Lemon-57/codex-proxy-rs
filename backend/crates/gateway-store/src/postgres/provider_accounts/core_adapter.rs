@@ -61,6 +61,7 @@ impl ProviderAccountStore for PgProviderAccountRepository {
         )
         .map_err(core_store_error)?;
         self.insert_provider_account(NewProviderAccount {
+            preserve_catalog_etag: None,
             outbound_proxy: account.account.outbound_proxy().cloned(),
             id: account.account.id().as_str().to_owned(),
             provider_kind: account.account.provider().as_str().to_owned(),
@@ -235,6 +236,7 @@ impl ProviderAccountStore for PgProviderAccountRepository {
             expected_revision,
             profile,
             preserve_profile,
+            preserve_catalog_etag,
             preserve_access_token_expiry,
             credential,
             has_refresh_token,
@@ -265,13 +267,17 @@ impl ProviderAccountStore for PgProviderAccountRepository {
         let message = account_state
             .as_ref()
             .and_then(|state| state.message.as_deref());
-        let next = sqlx::query_scalar::<_, i64>(
+        let previous = to_i64(expected_revision.get()).map_err(core_store_error)?;
+        let update = sqlx::query_scalar::<_, i64>(
             "with rotated as (
              update provider_accounts
              set name = case when $14 then name else $3 end,
                  email = case when $14 then email else $4 end,
                  plan_type = case when $14 then plan_type else $5 end,
-                 quota_warmup_state = case when $14 then quota_warmup_state else '{}'::jsonb end, quota_warmup_revision = quota_warmup_revision + 1, provider_quota_json = case when $14 then provider_quota_json else null end, quota_paused = case when $14 then quota_paused else false end,
+                 quota_warmup_state = case when $14 then quota_warmup_state else '{}'::jsonb end,
+                 quota_warmup_revision = quota_warmup_revision + 1,
+                 provider_quota_json = case when $14 then provider_quota_json else null end,
+                 quota_paused = case when $14 then quota_paused else false end,
                  quota_observed_at = case when $14 then quota_observed_at else null end,
                  provider_credentials_json = $6,
                  credential_revision = credential_revision + 1,
@@ -313,7 +319,7 @@ impl ProviderAccountStore for PgProviderAccountRepository {
              ) select credential_revision from rotated",
         )
         .bind(&account_id)
-        .bind(to_i64(expected_revision.get()).map_err(core_store_error)?)
+        .bind(previous)
         .bind(profile.name)
         .bind(profile.email)
         .bind(profile.plan_type)
@@ -328,10 +334,24 @@ impl ProviderAccountStore for PgProviderAccountRepository {
         .bind(preserve_profile)
         .bind(preserve_access_token_expiry)
         .bind(native_refresh_plan)
-        .bind(preserve_credential_errors)
-        .fetch_optional(&self.pool)
-        .await
-        .map_err(|source| CoreStoreError::caused_by(CoreStoreErrorKind::Unavailable, source))?;
+        .bind(preserve_credential_errors);
+        let unavailable = |e| CoreStoreError::caused_by(CoreStoreErrorKind::Unavailable, e);
+        let next = if let Some(etag) = preserve_catalog_etag {
+            let mut tx = self.pool.begin().await.map_err(unavailable)?;
+            let next = update.fetch_optional(&mut *tx).await.map_err(unavailable)?;
+            if let Some(next) = next {
+                Self::carry_model_catalog(&mut tx, &account_id, previous, next, &etag)
+                    .await
+                    .map_err(unavailable)?;
+            }
+            tx.commit().await.map_err(unavailable)?;
+            next
+        } else {
+            update
+                .fetch_optional(&self.pool)
+                .await
+                .map_err(unavailable)?
+        };
         match next {
             Some(next) => {
                 let revision = Revision::new(to_u64(next).map_err(core_store_error)?)
@@ -361,7 +381,7 @@ impl ProviderAccountStore for PgProviderAccountRepository {
             .collect::<Vec<_>>();
         let rows = sqlx::query(
             "select id, credential_revision, plan_type, provider_quota_json, quota_observed_at, \
-                    quota_access_state, quota_evidence, quota_access_observed_at, quota_reset_at, quota_limit_window_minutes \
+                    quota_access_state, quota_evidence, quota_access_observed_at, quota_reset_at, quota_exhaustion_deadline, quota_limit_window_minutes \
              from provider_accounts \
              where id = any($1) and quota_observed_at is not null",
         )
@@ -395,6 +415,7 @@ impl ProviderAccountStore for PgProviderAccountRepository {
                     })?;
                 let state = rows::quota_state_from_row(&row).map_err(core_store_error)?;
                 Ok(QuotaObservation {
+                    merge_base: None,
                     quota_pause: None,
                     expected_connection: None,
                     plan_type: row.try_get("plan_type").map_err(|source| {
@@ -664,7 +685,7 @@ impl ProviderAccountStore for PgProviderAccountRepository {
             .await
             .map_err(store_unavailable("record oauth access token rejected"))?;
         let Some(current) = self
-            .lock_and_read_current(&mut *transaction, &account_id)
+            .lock_and_read_current(&mut transaction, &account_id)
             .await?
         else {
             return Ok(OAuthAccessTokenRejectedOutcome::AlreadyTerminalOrIneligible);
@@ -728,7 +749,7 @@ impl ProviderAccountStore for PgProviderAccountRepository {
             .await
             .map_err(store_unavailable("defer account refresh"))?;
         let Some(current) = self
-            .lock_and_read_current(&mut *transaction, &account_id)
+            .lock_and_read_current(&mut transaction, &account_id)
             .await?
         else {
             return Ok(false);
@@ -788,7 +809,7 @@ impl ProviderAccountStore for PgProviderAccountRepository {
             .await
             .map_err(store_unavailable("commit automatic oauth refresh"))?;
         let Some(db_row) = self
-            .lock_and_read_current(&mut *transaction, &account_id)
+            .lock_and_read_current(&mut transaction, &account_id)
             .await?
         else {
             return Ok(AutomaticRefreshOutcome::Stale);

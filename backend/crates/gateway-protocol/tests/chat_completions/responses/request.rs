@@ -1,4 +1,4 @@
-//! Chat 到 Responses 的字段、媒体和工具映射回归
+//! Chat 到 Responses 的字段、媒体和工具映射
 
 use gateway_protocol::chat_completions::responses::convert_request;
 use serde_json::{Value, json};
@@ -51,6 +51,71 @@ fn preserves_ordered_roles_images_and_modern_tool_round_trip() {
         json!({"type":"function_call_output","call_id":"call-weather","name":"weather","output":"{\"temperature\":25}"})
     );
     assert!(converted.get("previous_response_id").is_none());
+}
+
+#[test]
+fn named_tool_outputs_preserve_unpaired_identity_and_order() {
+    for call_id in [None, Some(Value::Null)] {
+        let mut notice = json!({"role":"tool","name":"lookup","namespace":"agent","content":[{"type":"text","text":"independent notice"}]});
+        if let Some(call_id) = call_id {
+            notice["tool_call_id"] = call_id;
+        }
+        let converted = convert(json!({"model":"model-a","messages":[
+            {"role":"assistant","tool_calls":[{"id":"call_lookup","type":"custom","custom":{"name":"lookup","input":"query"}}]},
+            notice,
+            {"role":"tool","tool_call_id":"call_lookup","content":"matched result"},
+            {"role":"tool","name":"notifications","content":"another notice"}
+        ]}));
+        assert_eq!(
+            converted["input"],
+            json!([
+                {"type":"custom_tool_call","call_id":"call_lookup","name":"lookup","input":"query"},
+                {"type":"function_call_output","name":"lookup","namespace":"agent","output":[{"type":"input_text","text":"independent notice"}]},
+                {"type":"custom_tool_call_output","call_id":"call_lookup","output":"matched result"},
+                {"type":"function_call_output","name":"notifications","output":"another notice"}
+            ])
+        );
+    }
+}
+
+#[test]
+fn tool_results_consume_pending_calls_within_the_current_batch() {
+    let converted = convert(json!({"model":"m","messages":[
+        {"role":"tool","content":"<heartbeat/>"},
+        {"role":"assistant","tool_calls":[
+            {"id":"a","type":"custom","custom":{"name":"patch","input":"diff"}},
+            {"id":"b","type":"function","function":{"name":"lookup","arguments":"{}"}},
+            {"id":"c","type":"function","function":{"name":"lookup","arguments":"{}"}}
+        ]},
+        {"role":"tool","tool_call_id":"c","content":"explicit"},
+        {"role":"tool","tool_call_id":null,"name":null,"content":"first pending"},
+        {"role":"tool","tool_call_id":"a","content":"duplicate"},
+        {"role":"tool","content":"second pending"},
+        {"role":"tool","content":"extra"},
+        {"role":"assistant","tool_calls":[
+            {"id":"d","type":"function","function":{"name":"lookup","arguments":"{}"}}
+        ]},
+        {"role":"user","content":"continue"},
+        {"role":"tool","content":"late"}
+    ]}));
+    let input = converted["input"].as_array().unwrap();
+    assert_eq!(input.len(), 8);
+    assert_eq!(
+        &input[3..6],
+        [
+            json!({"type":"function_call_output","call_id":"c","output":"explicit"}),
+            json!({"type":"custom_tool_call_output","call_id":"a","output":"first pending"}),
+            json!({"type":"function_call_output","call_id":"b","output":"second pending"}),
+        ]
+    );
+    assert_eq!(input[7]["role"], "user");
+}
+
+#[test]
+fn orphan_tool_results_alone_leave_no_input() {
+    let body = json!({"model":"m","messages":[{"role":"tool","content":"notice"}]});
+    let error = convert_request(body.as_object().unwrap()).unwrap_err();
+    assert_eq!(error.parameter(), Some("messages"));
 }
 
 #[test]
@@ -278,7 +343,7 @@ fn custom_tools_keep_native_input_and_mixed_call_families_through_history() {
     ]}));
     assert_eq!(
         converted["tools"][0],
-        json!({"type":"custom", "name":"patch", "format":schema})
+        json!({"type":"custom", "name":"patch", "format":{"type":"grammar","syntax":"lark","definition":"start: /.+/"}})
     );
     assert_eq!(
         converted["tool_choice"],
@@ -291,6 +356,40 @@ fn custom_tools_keep_native_input_and_mixed_call_families_through_history() {
     assert_eq!(converted["input"][2]["type"], "custom_tool_call_output");
     assert_eq!(converted["input"][3]["output"][0]["type"], "input_image");
     assert_eq!(converted["input"][5]["type"], "function_call_output");
+}
+
+#[test]
+fn custom_grammar_formats_keep_their_constraints_and_source_paths() {
+    for nested in [false, true] {
+        for syntax in ["lark", "regex"] {
+            let format =
+                json!({"type":"grammar","syntax":syntax,"definition":"OK","future_field":true});
+            let definition = json!({"name":"probe","format":format});
+            let tool = if nested {
+                json!({"type":"custom","custom":definition})
+            } else {
+                json!({"type":"custom","name":"probe","format":format})
+            };
+            let mut body =
+                json!({"model":"m","messages":[{"role":"user","content":"hello"}],"tools":[tool]});
+            assert_eq!(convert(body.clone())["tools"][0]["format"], format);
+            let declaration = if nested {
+                &mut body["tools"][0]["custom"]
+            } else {
+                &mut body["tools"][0]
+            };
+            declaration["format"] = json!({"type":"grammar","grammar":false});
+            let error = convert_request(body.as_object().unwrap()).unwrap_err();
+            assert_eq!(
+                error.parameter(),
+                Some(if nested {
+                    "tools[0].custom.format.grammar"
+                } else {
+                    "tools[0].format.grammar"
+                })
+            );
+        }
+    }
 }
 
 #[test]

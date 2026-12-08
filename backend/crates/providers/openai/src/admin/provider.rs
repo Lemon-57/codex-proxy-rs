@@ -211,6 +211,14 @@ impl ProviderAdmin for OpenAiAdminProvider {
         crate::billing::SUPPORTED_PRICING_BANDS
     }
 
+    fn pricing_source(&self) -> gateway_admin::ports::pricing::PricingCatalogSource {
+        use gateway_admin::ports::pricing::{PricingCatalogSource, PricingSourcePolicy};
+        PricingCatalogSource::Direct(PricingSourcePolicy {
+            long_context_tokens: Some(crate::billing::LONG_CONTEXT_THRESHOLD),
+            text_only_input: false,
+        })
+    }
+
     fn pricing_catalog(&self) -> gateway_admin::model::pricing::ProviderPricingCatalog {
         crate::billing::pricing_catalog()
     }
@@ -296,7 +304,11 @@ impl ProviderAdmin for OpenAiAdminProvider {
         self.websocket_pool.evict_account(account_id.as_str()).await;
     }
 
-    async fn account_facts_changed(&self, account_ids: &[ProviderAccountId]) {
+    async fn account_facts_changed(
+        &self,
+        change: gateway_admin::ports::provider::AccountFactsChange<'_>,
+    ) {
+        let account_ids = change.ids;
         if account_ids.is_empty() {
             return;
         }
@@ -653,9 +665,19 @@ impl ProviderAdmin for OpenAiAdminProvider {
                 (false, true) => RtProfilePolicy::UpdateWorkspaceAndPlan,
                 (false, false) => RtProfilePolicy::MatchWorkspaceAndPlan,
             };
+            let guards = self
+                .credentials
+                .acquire_refresh_guards(&current.account)
+                .await
+                .map_err(map_credential_admin_error)?;
+            let current = self
+                .accounts
+                .load_credential(&account_id, current.account.revision())
+                .await
+                .map_err(map_store_error)?;
             let prepared = self
                 .credentials
-                .replace_refresh_token(current, replacement, profile_policy)
+                .replace_refresh_token(current, guards, replacement, profile_policy)
                 .await
                 .map_err(map_credential_admin_error)?;
             return prepared_rotation(prepared, command.account.provider_kind);
@@ -723,10 +745,26 @@ impl ProviderAdmin for OpenAiAdminProvider {
             return Err(provider_admin_error(ProviderAdminErrorKind::Conflict)
                 .with_public_message("凭据已更新，请刷新账号列表"));
         }
+        if !current.account.has_refresh_token() {
+            return Err(map_credential_admin_error(
+                crate::credential::CodexCredentialAdminError::MissingRefreshToken,
+            ));
+        }
+        let guards = self
+            .credentials
+            .acquire_refresh_guards(&current.account)
+            .await
+            .map_err(map_credential_admin_error)?;
+        let current = self
+            .accounts
+            .load_credential(&account_id, current.account.revision())
+            .await
+            .map_err(map_store_error)?;
         let prepared = self
             .credentials
             .manual_refresh(
                 current,
+                guards,
                 &CodexCredentialRepository::new(Arc::clone(&self.accounts)),
             )
             .await

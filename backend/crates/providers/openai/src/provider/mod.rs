@@ -60,16 +60,16 @@ use crate::credential::egress::{
     EgressUse, dial_proxy,
 };
 use crate::credential::{
-    CodexAccountFailure, CodexCredentialCatalogError, CodexCredentialCatalogService,
-    CodexCredentialLease, CodexCredentialQuotaService, CodexCredentialRefreshOutcome,
-    CodexCredentialRefreshService, CodexCredentialRepository, CodexCredentialSelector,
-    CodexCyberPolicyScope, CodexQuotaRefreshPolicy, CodexSessionAffinity, CredentialSelectionError,
-    RuntimeCodexCookie, SelectCodexCredential, SelectCodexProviderEndpointCredential,
-    derive_cache_preference, derive_codex_cyber_policy_session_key,
+    CodexAccountFailure, CodexCredentialCatalogService, CodexCredentialLease,
+    CodexCredentialQuotaService, CodexCredentialRefreshOutcome, CodexCredentialRefreshService,
+    CodexCredentialRepository, CodexCredentialSelector, CodexCyberPolicyScope,
+    CodexQuotaRefreshPolicy, CodexSessionAffinity, CredentialSelectionError, RuntimeCodexCookie,
+    SelectCodexCredential, SelectCodexProviderEndpointCredential, derive_cache_preference,
     derive_chat_cyber_policy_session_key, derive_chat_session_affinity,
-    derive_codex_endpoint_session_affinity, derive_codex_session_affinity,
-    derive_codex_transport_key, derive_endpoint_affinity_with_headers,
-    derive_live_session_affinity, derive_previous_response_id_hash, derive_turn_alias,
+    derive_codex_cyber_policy_session_key, derive_codex_endpoint_session_affinity,
+    derive_codex_session_affinity, derive_codex_transport_key,
+    derive_endpoint_affinity_with_headers, derive_live_session_affinity,
+    derive_previous_response_id_hash, derive_turn_alias,
 };
 use crate::profile::{APPCAST_POLL_INTERVAL, CodexDesktopReleaseService, CodexWireProfileState};
 use crate::request_identity::{account_session_with_headers, turn_id_with_headers};
@@ -617,7 +617,7 @@ impl Provider for CodexProvider {
                 ..Default::default()
             };
         };
-        let Ok(encoded) = encode_generate_payload(request, "observability") else {
+        let Ok(encoded) = encode_generate_payload(request, "observability", || false) else {
             return ProviderRequestObservation::default();
         };
         let previous_reasoning_effort_override = request
@@ -758,7 +758,7 @@ impl Provider for CodexProvider {
         }
         // 跨协议转换必须在选号后执行；选号前只按各自协议读取明确会话身份
         let upstream = (generate.protocol_payload().protocol() == OPENAI_PROTOCOL)
-            .then(|| encode_generate_payload(generate, upstream_model.as_str()))
+            .then(|| encode_generate_payload(generate, upstream_model.as_str(), || false))
             .transpose()
             .map_err(map_request_error)?;
         // 固定调度约束：Guardian 分类先于选号，不能随原生/适配器发送路径改变
@@ -793,42 +793,44 @@ impl Provider for CodexProvider {
             .and_then(|prepared| {
                 derive_cache_preference(&prepared.upstream, context.client_api_key_ref())
             });
-        let chat_affinity = (generate.protocol_payload().protocol()
-            == gateway_protocol::chat_completions::CHAT_PROTOCOL)
-            .then(|| {
+        let payload = generate.protocol_payload();
+        // Chat 的原始会话与线程身份必须在跨协议转换前参与选号
+        let chat_affinity =
+            (payload.protocol() == gateway_protocol::chat_completions::CHAT_PROTOCOL).then(|| {
                 (
-                    derive_chat_session_affinity(
-                        generate.protocol_payload(),
-                        context.client_api_key_ref(),
-                    ),
-                    derive_chat_cyber_policy_session_key(
-                        generate.protocol_payload(),
-                        context.client_api_key_ref(),
-                    ),
+                    derive_chat_session_affinity(payload, context.client_api_key_ref()),
+                    derive_chat_cyber_policy_session_key(payload, context.client_api_key_ref()),
                     false,
                 )
             });
         let (selection_session_affinity, selection_cyber_policy_key, requires_websocket) =
-            preselection.map_or(adapter_affinity.or(chat_affinity).unwrap_or((None, None, false)), |prepared| {
-                let requires_websocket =
-                    transport_requirement(&prepared.upstream).requires_websocket()
+            preselection.map_or_else(
+                || {
+                    adapter_affinity
+                        .or(chat_affinity)
+                        .unwrap_or((None, None, false))
+                },
+                |prepared| {
+                    let connection_local =
+                        prepared.previous_session.as_ref().is_some_and(|state| {
+                            state.continuation_scope == OpenAiContinuationScope::ConnectionLocal
+                        }) || context
+                            .continuation()
+                            .and_then(ContinuationBinding::pinned)
+                            .is_some_and(|binding| {
+                                binding.scope() == NativeContinuationScope::ConnectionLocal
+                            });
+                    let requires_websocket = transport_requirement(&prepared.upstream)
+                        .requires_websocket()
                         || (context.continuation_attempt() == ContinuationAttempt::Native
-                            && (prepared.previous_session.as_ref().is_some_and(|state| {
-                                state.continuation_scope
-                                    == OpenAiContinuationScope::ConnectionLocal
-                            }) || matches!(context.continuation(), Some(ContinuationBinding::Pinned(binding))
-                                    if binding.scope() == NativeContinuationScope::ConnectionLocal)));
-                (
-                    prepared.session_affinity,
-                    prepared.cyber_policy_session_key,
-                    requires_websocket,
-                )
-            });
-        let messages_affinity = crate::credential::derive_messages_session_affinity(
-            generate.protocol_payload(),
-            &[],
-            context.client_api_key_ref(),
-        );
+                            && connection_local);
+                    (
+                        prepared.session_affinity,
+                        prepared.cyber_policy_session_key,
+                        requires_websocket,
+                    )
+                },
+            );
         if let ContinuationAttempt::RotateForClientReplay(trigger) = context.continuation_attempt()
             && (selection_session_affinity.is_none()
                 || (trigger == ClientReplayTrigger::UpstreamCapacity
@@ -841,7 +843,11 @@ impl Provider for CodexProvider {
                 UpstreamSendState::NotSent,
             ));
         }
-        // Messages 身份与内容亲和仅交给选号器，不建立 OpenAI 轮次或原生续接关联
+        let messages_affinity = crate::credential::derive_messages_session_affinity(
+            payload,
+            &[],
+            context.client_api_key_ref(),
+        );
         let account_affinity = selection_session_affinity
             .as_ref()
             .or(cache_preference.as_ref())
@@ -931,7 +937,6 @@ impl Provider for CodexProvider {
             .map_err(|_| provider_error(ProviderErrorKind::Protocol, UpstreamSendState::NotSent))?;
         let account_id = lease.account_id().clone();
         // 账号确定后再判断强制档位，避免借用其他账号的同名模型；attempt 可以继续改写正文
-        let payload = generate.protocol_payload();
         let mut operation = Operation::Generate(generate.clone());
         if payload.protocol() == OPENAI_PROTOCOL
             && !(adapter.is_none()
@@ -942,7 +947,7 @@ impl Provider for CodexProvider {
                 && codex_guardian_role(payload.body(), payload.context())
                     == Some(CodexGuardianRole::Housekeeper))
             && let Some(tier) = fast_policy_tier(
-                context.fast_mode(),
+                context.fast_mode_for_account(lease.account_id(), upstream_model.as_str()),
                 payload.body().get("service_tier").and_then(Value::as_str),
                 |tier| {
                     self.catalog
@@ -1027,7 +1032,7 @@ impl CodexProvider {
             account_selection_wait_ms,
             frozen_requirements,
             direct_model,
-            ..
+            session_affinity_hash,
         } = selected;
         let Operation::Generate(generate) = operation else {
             return Err(provider_error(
@@ -1050,8 +1055,11 @@ impl CodexProvider {
             "provider_input",
             None,
         );
-        let mut upstream = encode_generate_payload(&generate, upstream_model.as_str())
-            .map_err(map_request_error)?;
+        let mut upstream = encode_generate_payload(&generate, upstream_model.as_str(), || {
+            self.catalog
+                .should_replace_none_with_low(lease.account(), &upstream_model)
+        })
+        .map_err(map_request_error)?;
         upstream.client_account_follow_only = crate::request_identity::follows_session_with_headers(
             generate.protocol_payload().body(),
             generate.protocol_payload().context(),
@@ -1065,6 +1073,7 @@ impl CodexProvider {
         let processed = self.prepare_generate_request(&generate, upstream, &context);
         let native_scope = processed.checked_native_continuation_scope(&context, direct_model)?;
         let mut upstream_request = processed.upstream;
+        upstream_request.client_api_key_id = Some(context.client_api_key_ref().as_str().to_owned());
         let session_transport_key =
             derive_codex_transport_key(&upstream_request, context.client_api_key_ref());
         let previous_session = processed.previous_session;
@@ -1179,9 +1188,8 @@ impl CodexProvider {
             .is_enabled()
             .then(|| crate::transport::diagnostics::evidence::request_state(&upstream_request));
         let codex_oauth = oauth_identity.is_some();
-        let guardian_role = codex_oauth
-            .then(|| upstream_request.oauth_guardian_role(&middleware_headers))
-            .flatten();
+        let effective_guardian = upstream_request.effective_guardian_role(&middleware_headers);
+        let guardian_role = effective_guardian.filter(|_| codex_oauth);
         let guardian_parent = (!state_owner_cross_account
             && matches!(
                 guardian_role,
@@ -1205,7 +1213,12 @@ impl CodexProvider {
             lease.account_id(),
             lease.installation_id(),
         );
-        scope_request_to_account(&mut upstream_request, &installation_id, account_scope);
+        scope_request_to_account(
+            &mut upstream_request,
+            &installation_id,
+            account_scope,
+            effective_guardian,
+        );
         // 父响应的可信关联只恢复此字段，不把首次 Guardian 请求的其他账号状态视为可信
         if guardian_role.is_some()
             && let Some(Value::Object(metadata)) =
@@ -1355,6 +1368,8 @@ impl CodexProvider {
             .session_affinity
             .as_ref()
             .map(CodexSessionAffinity::persistence_hash);
+        // 跨协议转换可能丢弃原始会话字段，出口黏性可回退到选号时的绑定
+        let egress_affinity_hash = affinity_hash.or(session_affinity_hash.as_deref());
         let exact = requirement == TransportRequirement::ExactWebSocketContinuation;
         let locate_owner = exact && lease.account().egress().declared;
         let client = if locate_owner {
@@ -1368,7 +1383,7 @@ impl CodexProvider {
                     upstream_request
                         .downstream_websocket_connection_id
                         .as_deref(),
-                    affinity_hash,
+                    egress_affinity_hash,
                 ),
                 upstream_request.previous_response_id().filter(|_| exact),
                 client.downstream_state_locator(),

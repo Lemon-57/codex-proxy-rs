@@ -78,6 +78,8 @@ impl fmt::Debug for ImportCredentials {
 /// 批量导入提交结果
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CredentialImportResult {
+    /// 本次事务首次创建的账号，同身份重新导入沿用已有账号
+    pub created_ids: std::collections::BTreeSet<ProviderAccountId>,
     pub config_revision: Revision,
     pub credential_ids: Vec<ProviderAccountId>,
 }
@@ -100,6 +102,8 @@ impl fmt::Debug for PrepareCredentialImport {
 /// Provider 已验证、可由 Store 原子创建的一份 credential
 #[derive(Debug, Clone, PartialEq)]
 pub struct PreparedCredentialCreate {
+    /// 同身份重复导入时，允许沿用与此标识匹配的本地目录
+    pub preserve_catalog_etag: Option<String>,
     pub model_access: Option<gateway_core::account::AccountModelAccess>,
     pub outbound_proxy: Option<gateway_core::account::OutboundProxy>,
     pub account_id: ProviderAccountId,
@@ -540,10 +544,18 @@ impl fmt::Debug for AuthorizationReceiptKey {
     }
 }
 
+/// 凭据事务对账号的实际影响，同身份授权可以更新既有账号
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CredentialChange {
+    Created,
+    Updated,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AuthorizationCommitResult {
     pub result: CredentialMutationResult,
-    pub newly_committed: bool,
+    /// 重放已提交回执时没有新的账号变更
+    pub change: Option<CredentialChange>,
 }
 
 /// OAuth 准备结果拆解后的 Store 命令与两个结算 guard
@@ -737,7 +749,9 @@ pub struct PreparedCredentialRotationFacts {
     pub plan_type: Option<String>,
     /// Token 刷新保留提交时的资料，不以准备阶段的副本覆盖新套餐
     pub preserve_profile: bool,
-    /// 连接配置变更保留当前凭据健康状态与错误事实
+    /// 已核实同一身份续期时，允许把匹配此标识的目录续接至新凭据版本
+    pub preserve_catalog_etag: Option<String>,
+    /// 凭据或连接配置更新保留提交时的健康状态与错误事实
     pub preserve_credential_state: bool,
     pub preserve_access_token_expiry: bool,
     pub native_refresh_plan: Option<String>,
@@ -762,7 +776,7 @@ impl PreparedCredentialRotation {
         Self { facts, guard }
     }
 
-    /// 仅修改连接配置时，不把配置更新视为凭据恢复成功
+    /// 更新本身不能证明账号已恢复时，保留提交时的状态
     #[must_use]
     pub fn preserving_credential_state(mut self) -> Self {
         self.facts.preserve_credential_state = true;
@@ -930,6 +944,8 @@ pub struct ProviderQuotaReadRequest<'a> {
 /// Provider 已解析的 quota 结果及其不透明差异字段
 #[derive(Debug, Default, Clone, PartialEq)]
 pub struct ProviderQuota {
+    /// 与 Provider 选号使用同一日额度观测，仅在其有效期内提供
+    pub daily_used_percent: Option<u8>,
     pub paused_windows: Vec<String>,
     pub upstream: Option<super::upstream_info::ProviderUpstreamInfo>,
     /// 上游额度响应明确提供的套餐，可用于补全账号展示
@@ -1338,6 +1354,13 @@ pub struct ProviderExport {
     pub document: ProviderDocument,
 }
 
+/// 判断账号能否导出凭据所需的公开事实
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CredentialExportScope {
+    pub provider_kind: ProviderKind,
+    pub authentication_kind: String,
+}
+
 /// Store 为 Provider 导出序列化准备的最小输入；material 对公共层保持不透明
 #[derive(Debug, Clone, PartialEq)]
 pub struct ProviderExportCredentialInput {
@@ -1359,6 +1382,8 @@ impl fmt::Debug for ProviderExport {
 /// 统一账号目录的一行完整结果
 #[derive(Debug, Clone, PartialEq)]
 pub struct AccountDirectoryItem {
+    pub schedule_duty: Option<gateway_core::account::duty::ScheduleDuty>,
+    pub model_cooldowns: Vec<gateway_core::provider_ports::ProviderScopedCooldown>,
     pub platform_icon: Option<String>,
     pub protection_rules: Vec<gateway_core::account::AccountProtectionMatch>,
     pub account: AccountRecord,

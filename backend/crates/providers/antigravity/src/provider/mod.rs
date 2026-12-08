@@ -3,6 +3,7 @@
 mod affinity;
 mod candidates;
 mod chat;
+mod chat_replay;
 mod count;
 mod execution;
 mod feedback;
@@ -46,6 +47,7 @@ pub(crate) struct AntigravityProvider {
     release: Arc<ReleaseService>,
     origin: url::Url,
     clients: crate::transport::ClientPool,
+    replay: Arc<chat_replay::ReplayCache>,
     feedback: Arc<AccountFeedbackStats>,
     health_evidence: Mutex<health::HealthEvidence>,
     refusal_guard: Arc<dyn ProviderRefusalGuardPort>,
@@ -80,6 +82,7 @@ impl AntigravityProvider {
             release,
             origin,
             clients: Default::default(),
+            replay: Default::default(),
             feedback: ports.account_feedback(),
             health_evidence: Default::default(),
             refusal_guard: ports.refusal_guard(),
@@ -112,7 +115,7 @@ impl AntigravityProvider {
 #[async_trait]
 impl Provider for AntigravityProvider {
     fn is_direct_account(&self, authentication_kind: &str) -> bool {
-        authentication_kind == "oauth"
+        crate::credential::Authentication::is_direct_account_kind(authentication_kind)
     }
 
     fn default_request_profile(

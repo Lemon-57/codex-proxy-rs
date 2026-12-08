@@ -550,7 +550,6 @@ pub struct ProviderError {
     failure_observation: Option<Box<ProviderErrorFailureObservation>>,
     replay_safe: bool,
     retry_prohibited: bool,
-    refusal_origin: Option<&'static str>,
     same_account_retry_blocked: bool,
     connection_rotation_allowed: bool,
     pre_delivery_retry: Option<Box<PreDeliveryRetry>>,
@@ -575,6 +574,8 @@ struct ProviderErrorUpstreamValues {
 #[derive(Clone, Default)]
 struct ProviderErrorFailureObservation {
     invalid_request_message: Option<&'static str>,
+    /// 网关签发的权威拒绝来源，放在装箱观测中以免增大每个错误值
+    refusal_origin: Option<&'static str>,
     invalid_request_details: Option<RequestErrorDetails>,
     unreachable_proxy: Option<crate::upstream::ProxyEndpoint>,
     session_binding_recovery: bool,
@@ -608,7 +609,6 @@ impl ProviderError {
             failure_observation: None,
             replay_safe: false,
             retry_prohibited: false,
-            refusal_origin: None,
             same_account_retry_blocked: false,
             connection_rotation_allowed: false,
             pre_delivery_retry: None,
@@ -819,15 +819,17 @@ impl ProviderError {
 
     /// 标记由网关自身签发的权威拒绝来源（如 `upstream_bare_429` 或 `local_guard`）
     #[must_use]
-    pub const fn with_refusal_origin(mut self, origin: &'static str) -> Self {
-        self.refusal_origin = Some(origin);
+    pub fn with_refusal_origin(mut self, origin: &'static str) -> Self {
+        self.failure_observation_mut().refusal_origin = Some(origin);
         self
     }
 
     /// 返回网关签发的权威拒绝来源标记
     #[must_use]
-    pub const fn refusal_origin(&self) -> Option<&'static str> {
-        self.refusal_origin
+    pub fn refusal_origin(&self) -> Option<&'static str> {
+        self.failure_observation
+            .as_deref()
+            .and_then(|observation| observation.refusal_origin)
     }
 
     /// 保留已选择的耗尽策略，但禁止执行同账号退避和传输恢复
@@ -1246,7 +1248,6 @@ impl ProviderError {
             failure_observation: self.failure_observation.clone(),
             replay_safe: self.replay_safe,
             retry_prohibited: self.retry_prohibited,
-            refusal_origin: self.refusal_origin,
             same_account_retry_blocked: self.same_account_retry_blocked,
             connection_rotation_allowed: self.connection_rotation_allowed,
             pre_delivery_retry: self.pre_delivery_retry.clone(),
@@ -1277,7 +1278,7 @@ impl fmt::Debug for ProviderError {
             )
             .field("retry_after", &self.retry_after)
             .field("retry_prohibited", &self.retry_prohibited)
-            .field("refusal_origin", &self.refusal_origin)
+            .field("refusal_origin", &self.refusal_origin())
             .field(
                 "same_account_retry_blocked",
                 &self.same_account_retry_blocked,
@@ -1493,14 +1494,14 @@ impl GatewayError {
     pub(crate) const fn concurrency_queue_full() -> Self {
         Self::new(
             GatewayErrorKind::ConcurrencyQueueFull,
-            "The gateway request queue is full.",
+            "The gateway concurrency queue is full.",
         )
     }
 
     pub(crate) const fn concurrency_queue_timeout() -> Self {
         Self::new(
             GatewayErrorKind::ConcurrencyQueueTimeout,
-            "The request timed out in the gateway queue.",
+            "Timed out waiting for available concurrency in the gateway.",
         )
     }
 
@@ -1573,20 +1574,25 @@ impl GatewayError {
                 GatewayErrorKind::Unsupported,
                 "Requested capability is unsupported.",
             ),
-            ProviderErrorKind::Unauthorized | ProviderErrorKind::PermissionDenied => Self::new(
+            ProviderErrorKind::Unauthorized => Self::new(
                 GatewayErrorKind::UpstreamUnavailable,
-                "The upstream account cannot access the service.",
+                "Upstream account authentication failed.",
+            ),
+            ProviderErrorKind::PermissionDenied => Self::new(
+                GatewayErrorKind::UpstreamUnavailable,
+                "The upstream account does not have permission for this request.",
             ),
             ProviderErrorKind::RequestPolicyDenied => error.denied_group_feature.map_or_else(
                 || Self::new(GatewayErrorKind::PolicyDenied, "Request blocked by policy."),
                 Self::from,
             ),
-            ProviderErrorKind::RateLimited => {
-                Self::new(GatewayErrorKind::RateLimited, "Request rate limit reached.")
-            }
+            ProviderErrorKind::RateLimited => Self::new(
+                GatewayErrorKind::RateLimited,
+                "Upstream request rate limit reached.",
+            ),
             ProviderErrorKind::QuotaExhausted => Self::new(
                 GatewayErrorKind::QuotaExhausted,
-                "Account quota is exhausted.",
+                "Upstream account quota is exhausted.",
             ),
             ProviderErrorKind::AccountPoolQuotaExhausted => Self::new(
                 GatewayErrorKind::AccountPoolQuotaExhausted,
@@ -1596,7 +1602,7 @@ impl GatewayError {
             ProviderErrorKind::ConcurrencyQueueTimeout => Self::concurrency_queue_timeout(),
             ProviderErrorKind::AccountCapacityUnavailable => Self::new(
                 GatewayErrorKind::AccountCapacityUnavailable,
-                "The gateway account pool is busy.",
+                "No eligible account currently has capacity for this request.",
             ),
             ProviderErrorKind::NoEligibleAccount => Self::new(
                 GatewayErrorKind::NoAvailableProvider,
@@ -1616,16 +1622,33 @@ impl GatewayError {
             ProviderErrorKind::Cancelled => {
                 Self::new(GatewayErrorKind::Cancelled, "Request was cancelled.")
             }
-            ProviderErrorKind::Transport
-            | ProviderErrorKind::Protocol
-            | ProviderErrorKind::Unavailable
-            | ProviderErrorKind::UpstreamCapacityUnavailable
-            | ProviderErrorKind::ProcessTerminated => Self::new(
+            ProviderErrorKind::Transport => Self::new(
+                GatewayErrorKind::UpstreamUnavailable,
+                "Communication with the upstream service failed.",
+            ),
+            ProviderErrorKind::Protocol => Self::new(
+                GatewayErrorKind::UpstreamUnavailable,
+                "Upstream protocol handling failed.",
+            ),
+            ProviderErrorKind::ProcessTerminated => Self::new(
+                GatewayErrorKind::UpstreamUnavailable,
+                "The gateway stopped before the request completed.",
+            ),
+            ProviderErrorKind::UpstreamCapacityUnavailable => Self::new(
+                GatewayErrorKind::UpstreamUnavailable,
+                "The upstream service has no capacity for this request.",
+            ),
+            ProviderErrorKind::Unavailable => Self::new(
                 GatewayErrorKind::UpstreamUnavailable,
                 "Upstream service is unavailable.",
             ),
         };
         let mut gateway = gateway;
+        if gateway.kind() == GatewayErrorKind::AccountCapacityUnavailable
+            && let Some(delay) = error.retry_after()
+        {
+            gateway = gateway.with_retry_after(delay);
+        }
         if gateway.kind() == GatewayErrorKind::InvalidRequest
             && let Some(details) = error
                 .failure_observation

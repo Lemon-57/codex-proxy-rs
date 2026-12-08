@@ -36,6 +36,8 @@ pub type ProviderRequestProfileUpdates =
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RuntimeSettingsFields {
+    #[serde(default)]
+    pub provider_settings: gateway_admin::model::settings::ProviderSettings,
     pub openai_websocket_pool: gateway_core::settings::OpenAiWebSocketPoolSettings,
     pub openai_request_settings: gateway_core::settings::OpenAiRequestSettings,
     pub codex_privacy_policy: gateway_core::settings::privacy::CodexPrivacyPolicy,
@@ -719,6 +721,7 @@ impl RuntimeSettingsFields {
         self,
     ) -> Result<gateway_admin::model::settings::RuntimeSettingsValues, WireValidationError> {
         let values = gateway_admin::model::settings::RuntimeSettingsValues {
+            provider_settings: self.provider_settings,
             openai_websocket_pool: self.openai_websocket_pool,
             openai_request_settings: self.openai_request_settings,
             codex_privacy_policy: self.codex_privacy_policy,
@@ -776,6 +779,7 @@ impl RuntimeSettingsFields {
 impl From<gateway_admin::model::settings::RuntimeSettingsValues> for RuntimeSettingsFields {
     fn from(settings: gateway_admin::model::settings::RuntimeSettingsValues) -> Self {
         crate::admin::settings::RuntimeSettingsFields {
+            provider_settings: settings.provider_settings,
             openai_websocket_pool: settings.openai_websocket_pool,
             openai_request_settings: settings.openai_request_settings,
             codex_privacy_policy: settings.codex_privacy_policy,

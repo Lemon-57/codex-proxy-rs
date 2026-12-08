@@ -15,7 +15,7 @@ use gateway_core::{
     operation::Operation,
     upstream::{UpstreamSendState, UpstreamTransport},
 };
-use gateway_protocol::genai::GENAI_PROTOCOL;
+use gateway_protocol::{chat_completions::CHAT_PROTOCOL, genai::GENAI_PROTOCOL};
 use std::{
     sync::Arc,
     time::{Instant, SystemTime},
@@ -36,7 +36,7 @@ impl AntigravityProvider {
             Operation::Generate(_)
                 if matches!(
                     request.operation().protocol(),
-                    GENAI_PROTOCOL | gateway_protocol::chat_completions::CHAT_PROTOCOL
+                    GENAI_PROTOCOL | CHAT_PROTOCOL
                 ) => {}
             Operation::CountTokens(count)
                 if matches!(count.payload().protocol(), GENAI_PROTOCOL | "token-count") => {}
@@ -147,9 +147,9 @@ impl AntigravityProvider {
         let cancellation = ctx.cancellation().clone();
         let deadline = ctx.deadline();
         let started_at = ctx.timing_started_at();
-        let records_account_feedback = ctx
-            .account_eligibility()
-            .allows_account_state_mutation(selected.account.enabled());
+        let eligibility = ctx.account_eligibility();
+        let records_account_feedback =
+            eligibility.allows_account_state_mutation(selected.account.enabled());
         let stats = records_account_feedback.then(|| self.feedback.clone());
         let feedback = self.clone();
         let refusal_guard = self.refusal_guard.clone();
@@ -168,7 +168,6 @@ impl AntigravityProvider {
         let pacer = self.pacer.clone();
         let sample_capture = self.sample_capture.clone();
         let selected_account_id = selected.account.id().clone();
-        let account_switched = selected.account_switch;
         ctx.execute_middleware(
             request.operation().clone(),
             self.kind.clone(),
@@ -179,46 +178,69 @@ impl AntigravityProvider {
                 if requests_search != search {
                     return Err(ProviderError::invalid_request("Middleware changed the required web search after model selection."));
                 }
-                let is_diagnostic_probe =
-                    matches!(terminal_context.account_eligibility(), AccountEligibilityPolicy::BypassForDiagnostic | AccountEligibilityPolicy::AntigravityHealthRecheck);
                 // 在 Chat 翻译和原生请求构建前统一计算按账号隔离的会话键，防止切号分流时
                 // Chat 路径把原绑定账号的 sessionId 写入新账号请求体
-                let isolated_affinity = if search
+                let isolated_affinity = if native_api
+                    || search
                     || is_diagnostic_probe
                     || matches!(operation, Operation::CountTokens(_))
                 {
                     None
                 } else {
-                    match affinity.as_ref() {
-                        Some(key) if !account_switched && !wire_compat.normalize_wire_format => {
-                            Some(key.clone())
-                        }
-                        Some(key) => {
-                            let digest = super::refusal_guard::keyed_hmac_hex(
-                                "agy-session-account/v1",
-                                format!(
-                                    "{}\x1f{}",
-                                    selected_account_id.as_str(),
-                                    key.expose_to_store()
-                                )
-                                .as_bytes(),
-                            );
-                            gateway_core::provider_ports::ProviderSessionAffinityKey::try_new(
-                                digest,
+                    affinity.as_ref().and_then(|key| {
+                        let digest = super::refusal_guard::keyed_hmac_hex(
+                            "agy-session-account/v1",
+                            format!(
+                                "{}\x1f{}",
+                                selected_account_id.as_str(),
+                                key.expose_to_store()
                             )
+                            .as_bytes(),
+                        );
+                        gateway_core::provider_ports::ProviderSessionAffinityKey::try_new(digest)
                             .ok()
-                        }
-                        None => None,
-                    }
+                    })
                 };
+                let mut pre_replay_body = None;
                 let (operation, translator, count_translator) = if matches!(operation, Operation::CountTokens(_)) {
                     let (operation, translator) = super::count::prepare(operation, &terminal_context, native_api.then_some(model.as_str()))?;
                     (operation, None, translator)
                 } else {
-                    let (operation, translator) = super::chat::prepare(operation, &terminal_context, isolated_affinity.as_ref().filter(|_| !native_api))?;
+                    let session = isolated_affinity.as_ref();
+                    // 缓存以入站会话、选中账号、凭据版本和项目为范围，出站 ID 另按账号派生
+                    let replay = match (&selected.project, affinity.as_ref()) {
+                        (Project::Catalog { project, .. }, Some(session))
+                            if operation.protocol() == CHAT_PROTOCOL
+                                && model.as_str().starts_with("gemini-")
+                                && !is_diagnostic_probe
+                                && !search =>
+                        {
+                            Some(super::chat_replay::Replay::new(
+                                feedback.replay.clone(), session, &selected.account, project,
+                            ))
+                        }
+                        _ => None,
+                    };
+                    // 护栏与样本使用客户端历史，避免账号私有的思考和签名改变判定或写入样本
+                    if replay.is_some()
+                        && (guard_policy.shadow_enabled || guard_policy.enforce_enabled || sample_capture.is_some())
+                    {
+                        let (unreplayed, _) = super::chat::prepare(
+                            operation.clone(), &terminal_context, session, None,
+                        )?;
+                        pre_replay_body = Some(unreplayed.middleware_body().map_err(|_| unsent(Kind::InvalidRequest))?);
+                    }
+                    let (operation, translator) = super::chat::prepare(operation, &terminal_context, session, replay)?;
                     (operation, translator, None)
                 };
-                let headers = crate::transport::request_headers(&operation, headers, selected.account_switch);
+                let mut headers = crate::transport::request_headers(&operation, headers, selected.account_switch);
+                if !native_api {
+                    // 会话头只参与入站亲和，OAuth 上游使用账号派生的正文会话
+                    headers.retain(|header| {
+                        !header.name().eq_ignore_ascii_case("x-http-session-id")
+                            && !header.name().eq_ignore_ascii_case("x-session-id")
+                    });
+                }
                 if operation.protocol() != GENAI_PROTOCOL {
                     return Err(unsent(Kind::Unsupported));
                 }
@@ -232,6 +254,7 @@ impl AntigravityProvider {
                     _ => return Err(unsent(Kind::Unsupported)),
                 };
                 let body = operation.middleware_body().map_err(|_| unsent(Kind::InvalidRequest))?;
+                let guard_body = pre_replay_body.as_deref().unwrap_or(&body);
                 let translated_chat = translator.is_some();
                 let trusted_tenant = match &operation {
                     Operation::Generate(generate) => generate
@@ -258,7 +281,7 @@ impl AntigravityProvider {
                         model.as_str(),
                         guard_op_name,
                         rewrite_version,
-                        &body,
+                        guard_body,
                     )
                 });
                 // 中间件或 Chat 翻译未改变语义正文时沿用选号前判定，避免重复抢占单飞探针；
@@ -268,12 +291,16 @@ impl AntigravityProvider {
                 });
                 // 会话标识按出站账号严格隔离，避免突发跨号分流时不同 Google 账号共享同一 sessionId；
                 // 计数、独立搜索和诊断探针均不携带会话标识
-                let derived_session_id = if counted || search || is_diagnostic_probe {
+                let carries_body_session = matches!(&operation, Operation::Generate(generate) if {
+                    let body = generate.protocol_payload().body();
+                    body.get("sessionId").is_some() || body.get("session_id").is_some()
+                });
+                let derived_session_id = if native_api || counted || search || is_diagnostic_probe {
                     None
                 } else {
                     match isolated_affinity.as_ref() {
                         Some(key) => Some(super::affinity::upstream_session_id(key)),
-                        None if wire_compat.normalize_wire_format => {
+                        None if wire_compat.normalize_wire_format || carries_body_session => {
                             let scope = trusted_tenant.as_deref().unwrap_or(client_key_ref.as_str());
                             let digest = super::refusal_guard::keyed_hmac_hex(
                                 "agy-session-fallback/v1",
@@ -300,11 +327,9 @@ impl AntigravityProvider {
                 } else {
                     crate::transport::GenerateMode::from(stream)
                 };
-                // 诊断样本写盘前抹去本次请求使用的访问令牌，仅在记录器启用时复制
-                let redact_token = sample_capture
-                    .is_some()
-                    .then(|| selected.material.token().to_owned());
+                let native_error = !translated_chat && count_translator.is_none();
                 let events = async_stream::try_stream! {
+                    let guard_body = pre_replay_body.as_deref().unwrap_or(&body);
                     if cancellation.is_cancelled() {
                         Err(unsent(Kind::Cancelled))?;
                     }
@@ -343,8 +368,6 @@ impl AntigravityProvider {
                             }
                         }
                     }
-                    let probe_token = is_diagnostic_probe
-                        .then(|| selected.material.token().to_owned());
                     // 项目目录事实在发送前即可确定，固定探测的项目发现仍在可取消的发送阶段完成
                     let default_max_output_tokens = match &selected.project {
                         Project::Catalog { max_output_tokens, .. } => *max_output_tokens,
@@ -367,12 +390,42 @@ impl AntigravityProvider {
                             &body,
                             gen_options,
                         )));
-                    let record_failure = async |error| {
-                        let error = match &probe_token {
-                            Some(token) => crate::transport::connection_test_error(error, token),
-                            None => error,
+                    let oauth_refresh_secret = match &selected.material {
+                        crate::credential::Authentication::OAuth(material) => Some(material.tokens()[1].to_owned()),
+                        crate::credential::Authentication::ApiKey(_) => None,
+                    };
+                    let record_failure = async |
+                        error: ProviderError,
+                        generation_sent_at: Option<(SystemTime, u64)>,
+                        client_output_started: bool,
+                        token: &str,
+                    | {
+                        let secrets = [token, oauth_refresh_secret.as_deref().unwrap_or_default()];
+                        let health_failure = generation_sent_at.is_some_and(|send| {
+                            // 已开始交付的 404 不证明该账号无法访问这个模型
+                            (!client_output_started || error.upstream_status() != Some(404))
+                                && feedback.record_generation_health(&selected.account, &model, eligibility, &error, send, &secrets)
+                        });
+                        let recorded = if health_failure {
+                            let error = error.with_kind(Kind::PermissionDenied).with_same_account_retry_blocked();
+                            if client_output_started {
+                                error.with_retry_prohibited()
+                            } else {
+                                error.with_replay_safe().with_pre_delivery_retry()
+                            }
+                        } else {
+                            let observed_at = generation_sent_at.map_or_else(SystemTime::now, |(at, _)| at);
+                            feedback.record_failure(&selected.account, &model, eligibility, error, observed_at, &secrets).await
                         };
-                        let recorded = feedback.record_failure(&selected.account, &model, records_account_feedback, error).await;
+                        let recorded = match eligibility {
+                            AccountEligibilityPolicy::BypassForDiagnostic => {
+                                crate::transport::connection_test_error(recorded, &secrets)
+                            }
+                            AccountEligibilityPolicy::Enforce => crate::transport::client_error(
+                                recorded, &secrets, native_error, health_failure, client_output_started,
+                            ),
+                            _ => recorded,
+                        };
                         // 裸 429 只让该账号短暂让位并留存有界脱敏样本，不冷却、不停用账号
                         if crate::transport::is_bare_generic_429(&recorded) && !is_diagnostic_probe {
                             pacer.record_bare_429(&selected_account_id, Instant::now());
@@ -387,12 +440,11 @@ impl AntigravityProvider {
                                             model.as_str(),
                                             guard_op_name,
                                             rewrite_version,
-                                            &body,
+                                            guard_body,
                                         );
                                         &fallback_key
                                     }
                                 };
-                                let redact_ref = redact_token.as_deref();
                                 capture.try_capture(
                                     &super::pacing::Bare429Sample {
                                         model: model.as_str(),
@@ -406,16 +458,16 @@ impl AntigravityProvider {
                                         upstream_error: recorded
                                             .raw_upstream_error()
                                             .map(gateway_core::error::RawUpstreamError::as_str),
-                                        inbound_body: &body,
+                                        inbound_body: guard_body,
                                         include_body: sample_include_body,
-                                        redact: redact_ref.as_slice(),
+                                        redact: &secrets,
                                     },
                                     || {
                                         super::refusal_guard::build_redacted_diagnostic_json_with_version(
                                             model.as_str(),
                                             guard_op_name,
                                             "upstream_bare_429",
-                                            &body,
+                                            guard_body,
                                             &key.content_hmac,
                                             &key.tenant_hash,
                                             rewrite_version,
@@ -444,7 +496,7 @@ impl AntigravityProvider {
                                     model.as_str(),
                                     guard_op_name,
                                     "upstream_bare_429",
-                                    &body,
+                                    guard_body,
                                     &key.content_hmac,
                                     &key.tenant_hash,
                                     rewrite_version,
@@ -494,63 +546,69 @@ impl AntigravityProvider {
                             if counted {
                                 return resource.count_tokens(token, &body, &headers).await;
                             }
-                            let project = match selected.project {
+                            let discovered_project;
+                            let project = match &selected.project {
                                 Project::Catalog { project, .. } => project,
                                 // 固定探测使用该账号实际授权的项目，包括尚无公开目录的停用账号
-                                Project::Discover => resource.account_info(token).await?.project,
+                                Project::Discover => {
+                                    discovered_project = resource.account_info(token).await?.project;
+                                    &discovered_project
+                                }
                                 Project::GenAi => return Err(unsent(Kind::ProviderInfrastructureUnavailable)),
                             };
                             pacing_reservation.commit();
                             generation_sent_at = Some((SystemTime::now(), super::health::next_send_seq()));
                             resource
-                                .generate_with_options(&project, model.as_str(), token, &body, mode, &headers, gen_options)
+                                .generate_with_options(project, model.as_str(), token, &body, mode, &headers, gen_options)
                                 .await
                         } => response,
                     };
                     let response = match response {
                         Ok(response) => response,
                         Err(error) => {
-                            let error = match (generation_sent_at, &selected.material) {
-                                (Some((observed_at, send_seq)), crate::credential::Authentication::OAuth(material)) => {
-                                    feedback.record_generation_health(&selected.account, &model, terminal_context.account_eligibility(),
-                                        error, observed_at, send_seq, material.tokens())
-                                }
-                                _ => error,
-                            };
-                            Err(record_failure(error).await)?
+                            Err(record_failure(error, generation_sent_at, false, selected.material.token()).await)?
                         }
                     };
-                    if terminal_context.account_eligibility() == AccountEligibilityPolicy::AntigravityHealthRecheck
+                    if eligibility == AccountEligibilityPolicy::AntigravityHealthRecheck
                         && response.status() != reqwest::StatusCode::OK
                     {
                         Err(crate::transport::sent(Kind::Protocol).with_status(response.status().as_u16()))?;
                     }
                     let generation_ok = !counted && response.status() == reqwest::StatusCode::OK;
-                    if let Some((_, send_seq)) = generation_sent_at.filter(|_| generation_ok) {
-                        feedback.record_generation_success(&model, &selected_account_id, send_seq);
-                    }
+                    let mut model_success = generation_sent_at.filter(|_| generation_ok);
                     let mut health_clear = generation_sent_at.filter(|_| generation_ok).map(|(observed_at, _)| observed_at)
                         .zip(selected.account.last_error_reason())
                         .filter(|(_, reason)| (records_account_feedback
-                            || terminal_context.account_eligibility() == AccountEligibilityPolicy::BypassForDiagnostic)
+                            || eligibility == AccountEligibilityPolicy::BypassForDiagnostic)
                             && reason.antigravity_health_state() == Some(selected.account.credential_state()));
+                    let response_token = selected.material.token().to_owned();
                     let context = crate::transport::ResponseContext {
-                            stream, model: model.clone(), deadline, cancel: cancellation,
-                            token: selected.material.into_token(), pricing, started_at,
-                        };
+                        stream, model: model.clone(), deadline, cancel: cancellation,
+                        token: selected.material.into_token(), pricing, started_at,
+                    };
                     let mut events: gateway_core::engine::provider::EventStream = if counted {
                         Box::pin(crate::transport::count_events(response, context))
                     } else if native_api {
                         Box::pin(crate::transport::genai_events(response, context))
-                    } else {
+                    } else if upstream_stream && !stream {
                         Box::pin(crate::transport::events_from_upstream(response, context, upstream_stream))
+                    } else {
+                        Box::pin(crate::transport::events(response, context))
                     };
                     let mut saw_terminal_completed = false;
+                    let mut client_output_started = false;
                     while let Some(event) = events.next().await {
                         let event = match event {
                             Ok(event) => event,
-                            Err(error) => Err(record_failure(error).await)?,
+                            Err(error) => Err(record_failure(error, generation_sent_at, client_output_started, &response_token).await)?,
                         };
+                        if event.has_client_event() {
+                            client_output_started = true;
+                            // HTTP 200 封套也可能只含拒绝，以首个生成事件确认模型可用
+                            if let Some((_, send_seq)) = model_success.take() {
+                                feedback.record_generation_success(&model, &selected_account_id, send_seq);
+                            }
+                        }
                         if event.canonical_facts().iter().any(|fact| {
                             matches!(fact, gateway_core::event::GatewayEvent::Completed(_))
                         }) {
@@ -562,7 +620,7 @@ impl AntigravityProvider {
                         yield event;
                     }
                     // 仅当完整响应通过校验或流解析器在正常 EOF 后最终产出 Completed 终态，
-                    // 且当前请求持有对应代次的探测租约时，才执行 CAS 清除护栏。
+                    // 且当前请求持有对应代次的探测租约时，才执行 CAS 清除护栏
                     if saw_terminal_completed
                         && let (Some(generation), Some(key)) = (probe_generation, guard_key.as_ref())
                     {

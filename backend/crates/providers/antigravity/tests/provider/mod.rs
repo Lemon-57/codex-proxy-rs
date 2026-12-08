@@ -2,7 +2,9 @@
 
 mod affinity;
 mod api_key;
+mod chat_replay;
 mod execution;
+mod feedback;
 mod headers;
 mod health;
 mod middleware;

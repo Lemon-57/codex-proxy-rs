@@ -33,10 +33,7 @@ pub(crate) fn contributions(
                 Duration::from_secs(300),
             )?,
             lease: Some(WorkerLeaseRequest::try_new(refresh_id, ttl)?),
-            task: Box::new(RefreshTask {
-                credentials,
-                catalog: catalog.clone(),
-            }),
+            task: Box::new(RefreshTask { credentials }),
         },
     )?;
     // 发布资料由各实例本地冻结，不共享账号级租约
@@ -97,37 +94,28 @@ pub(crate) fn contributions(
 
 struct RefreshTask {
     credentials: Arc<CredentialService>,
-    catalog: Arc<CatalogService>,
 }
 
 impl ScheduledTask for RefreshTask {
     fn run_cycle(&self, context: WorkerCycleContext) -> BoxFuture<'_, Result<(), WorkerTaskError>> {
         Box::pin(async move {
-            let (candidates, concurrency) = self.credentials.refresh_candidates().await?;
-            if candidates.is_empty() || context.cancellation().is_cancelled() {
+            let cancellation = context.cancellation();
+            let Some(batch) = cancellation
+                .run_until_cancelled(self.credentials.refresh_candidates())
+                .await
+            else {
+                return Ok(());
+            };
+            let (candidates, concurrency) = batch?;
+            if candidates.is_empty() {
                 return Ok(());
             }
-            let mut catalogs = self
-                .catalog
-                .capture_refresh_catalogs(&candidates)
-                .await
-                .unwrap_or_else(|_| {
-                    tracing::warn!("Antigravity 目录读取失败，凭据续期后重新查询目录");
-                    Default::default()
-                });
             let mut updates = stream::iter(candidates)
-                .map(|loaded| {
-                    let cancellation = context.cancellation();
-                    let catalog = catalogs.remove(loaded.account.id());
-                    async move {
-                        if cancellation.is_cancelled() {
-                            return Ok(());
-                        }
-                        let revision = self.credentials.refresh_due(&loaded).await?;
-                        self.catalog
-                            .after_credential_refresh(loaded.account.id(), revision, catalog)
-                            .await
+                .map(|loaded| async move {
+                    if cancellation.is_cancelled() {
+                        return Ok(());
                     }
+                    self.credentials.refresh_due(&loaded).await.map(|_| ())
                 })
                 .buffer_unordered(concurrency);
             // 取消时停止发起新请求，已交换的 refresh token 仍要等 CAS 完成

@@ -77,13 +77,7 @@ pub(super) fn request_body_with_options(
             .transpose()?;
         let appended_session = options
             .session_id
-            .filter(|id| {
-                normalize
-                    && !id.is_empty()
-                    && !fields
-                        .iter()
-                        .any(|(name, _)| matches!(name.as_str(), "sessionId" | "session_id"))
-            })
+            .filter(|id| !count && !options.is_diagnostic_probe && !id.is_empty())
             .map(to_raw_value)
             .transpose()?;
         let mut trailing: Vec<(&str, &RawValue)> = Vec::with_capacity(4);
@@ -102,6 +96,16 @@ pub(super) fn request_body_with_options(
         edit_object_multi(
             raw,
             |name, value| {
+                // Gateway 入口的本地状态不能声明成 OAuth 生成请求字段；正文和工具参数不递归改写
+                if matches!(name, "hasFingerprintSet" | "has_fingerprint_set") {
+                    return Ok(Edit::Remove);
+                }
+                // 出站会话以选中账号为范围，客户端别名不能覆盖派生值
+                if matches!(name, "sessionId" | "session_id")
+                    && (appended_session.is_some() || options.is_diagnostic_probe || count)
+                {
+                    return Ok(Edit::Remove);
+                }
                 if (instruction.is_some()
                     && matches!(name, "systemInstruction" | "system_instruction"))
                     || (count
@@ -113,8 +117,6 @@ pub(super) fn request_body_with_options(
                                 | "toolConfig"
                                 | "tool_config"
                                 | "labels"
-                                | "sessionId"
-                                | "session_id"
                         ))
                 {
                     return Ok(Edit::Remove);

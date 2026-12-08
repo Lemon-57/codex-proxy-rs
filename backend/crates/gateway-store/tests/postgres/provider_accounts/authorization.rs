@@ -1,7 +1,8 @@
 //! 验证账号授权回执的并发幂等、事务回滚与过期清理
 
+use chrono::{DateTime, SubsecRound};
 use gateway_admin::model::provider_credentials::{
-    AuthorizationReceiptKey, PreparedCredentialRotationFacts,
+    AuthorizationReceiptKey, CredentialChange, PreparedCredentialRotationFacts,
 };
 
 use super::{
@@ -177,7 +178,10 @@ async fn concurrent_authorization_retries_share_one_account_write_and_one_receip
     );
     let (first, second) = (first.unwrap(), second.unwrap());
     assert_eq!(first.result, second.result);
-    assert_ne!(first.newly_committed, second.newly_committed);
+    assert!(matches!(
+        (first.change, second.change),
+        (Some(CredentialChange::Created), None) | (None, Some(CredentialChange::Created))
+    ));
     assert_eq!(first.result.credential_revision.unwrap().get(), 1);
     let counts: (i64, i64, i64) = sqlx::query_as("select (select count(*) from provider_accounts), (select count(*) from admin_audit_events where action='authorize'), (select count(*) from provider_authorization_receipts)")
         .fetch_one(&database.pool).await.unwrap();
@@ -248,7 +252,8 @@ async fn a_receipt_failure_rolls_back_accounts_audit_and_config_revision() {
             .commit_authorization(command, &context)
             .await
             .unwrap()
-            .newly_committed
+            .change
+            .is_some()
     );
     database.close().await;
 }
@@ -294,13 +299,14 @@ async fn same_identity_oauth_reauthorization_clears_snapshot_but_keeps_exhaustio
         .unwrap()
         .result
         .account_id;
-    let evidence: (chrono::DateTime<Utc>, chrono::DateTime<Utc>) = sqlx::query_as(
+    let evidence: (DateTime<Utc>, DateTime<Utc>, DateTime<Utc>) = sqlx::query_as(
         "update provider_accounts set enabled = false,
          provider_quota_json = '{}'::jsonb, quota_observed_at = now(),
          quota_access_state = 'exhausted', quota_evidence = 'usage_limit_reached',
          quota_access_observed_at = now(), quota_reset_at = now() + interval '1 hour',
+         quota_exhaustion_deadline = now() + interval '1 hour',
          updated_at = greatest(updated_at, now()) where id = $1
-         returning quota_access_observed_at, quota_reset_at",
+         returning quota_access_observed_at, quota_reset_at, quota_exhaustion_deadline",
     )
     .bind(id.as_str())
     .fetch_one(&database.pool)
@@ -331,6 +337,7 @@ async fn same_identity_oauth_reauthorization_clears_snapshot_but_keeps_exhaustio
                 email: Some("same@example.com".into()),
                 plan_type: Some("plus".into()),
                 preserve_profile: false,
+                preserve_catalog_etag: None,
                 preserve_credential_state: false,
                 preserve_access_token_expiry: false,
                 native_refresh_plan: None,
@@ -346,24 +353,26 @@ async fn same_identity_oauth_reauthorization_clears_snapshot_but_keeps_exhaustio
             },
         )),
     };
-    assert!(
+    assert_eq!(
         store
             .commit_authorization(reauthorize, &context)
             .await
             .unwrap()
-            .newly_committed
+            .change,
+        Some(CredentialChange::Updated)
     );
-    let (enabled, snapshot_cleared, state, reason, observed, reset): (
+    let (enabled, snapshot_cleared, state, reason, observed, reset, deadline): (
         bool,
         bool,
         String,
         String,
-        chrono::DateTime<Utc>,
-        chrono::DateTime<Utc>,
+        DateTime<Utc>,
+        DateTime<Utc>,
+        DateTime<Utc>,
     ) = sqlx::query_as(
         "select enabled, provider_quota_json is null and quota_observed_at is null,
-         quota_access_state, quota_evidence, quota_access_observed_at, quota_reset_at
-         from provider_accounts where id = $1",
+         quota_access_state, quota_evidence, quota_access_observed_at, quota_reset_at,
+         quota_exhaustion_deadline from provider_accounts where id = $1",
     )
     .bind(id.as_str())
     .fetch_one(&database.pool)
@@ -373,32 +382,25 @@ async fn same_identity_oauth_reauthorization_clears_snapshot_but_keeps_exhaustio
     assert!(snapshot_cleared);
     assert_eq!(state, "exhausted");
     assert_eq!(reason, "usage_limit_reached");
-    assert_eq!((observed, reset), evidence);
+    assert_eq!((observed, reset, deadline), evidence);
     database.close().await;
 }
 
-#[tokio::test]
-async fn reauthorization_replay_keeps_the_committed_revision_and_later_profile_edits() {
-    let Some(database) = TestDatabase::create("reauthorization_receipt").await else {
-        return;
-    };
-    let store = admin_account_store(&database.pool);
-    let (seed, context) = command(credential("acct_reauthorize", "reauthorize-user"));
-    let receipt = store.commit_authorization(seed, &context).await.unwrap();
-    let id = receipt.result.account_id.clone();
-    let command = AuthorizationCommit {
-        key: AuthorizationReceiptKey::new(
-            ProviderKind::new("openai").unwrap(),
-            "reauthorize-flow",
-            &context,
-        )
-        .unwrap(),
+fn reauthorization(
+    id: &ProviderAccountId,
+    context: &MutationContext,
+    flow_id: &str,
+    replacement_identity: Option<ProviderAccountIdentity>,
+) -> AuthorizationCommit {
+    AuthorizationCommit {
+        key: AuthorizationReceiptKey::new(ProviderKind::new("openai").unwrap(), flow_id, context)
+            .unwrap(),
         pending: PendingAuthorizationMutation::new(
             ProviderKind::new("openai").unwrap(),
             AuthorizationMutationTarget::Reauthorize {
                 account_id: id.clone(),
             },
-            AuthorizationOwnerBinding::from_context(&context),
+            AuthorizationOwnerBinding::from_context(context),
         ),
         settings: None,
         credential: AuthorizationCredentialCommit::Reauthorize(Box::new(
@@ -406,14 +408,12 @@ async fn reauthorization_replay_keeps_the_committed_revision_and_later_profile_e
                 account_id: id.clone(),
                 provider_kind: ProviderKind::new("openai").unwrap(),
                 expected_credential_revision: gateway_admin::model::Revision::new(1).unwrap(),
-                replacement_identity: Some(ProviderAccountIdentity::new(
-                    "new-user".into(),
-                    Some("new-workspace".into()),
-                )),
+                replacement_identity,
                 name: "remote profile".into(),
                 email: Some("new@example.com".into()),
                 plan_type: Some("plus".into()),
                 preserve_profile: false,
+                preserve_catalog_etag: None,
                 preserve_credential_state: false,
                 preserve_access_token_expiry: false,
                 native_refresh_plan: None,
@@ -428,7 +428,167 @@ async fn reauthorization_replay_keeps_the_committed_revision_and_later_profile_e
                 next_refresh_at: None,
             },
         )),
+    }
+}
+
+#[tokio::test]
+async fn reauthorization_keeps_quota_when_profile_and_identity_are_preserved() {
+    let Some(database) = TestDatabase::create("reauthorization_quota").await else {
+        return;
     };
+    let store = admin_account_store(&database.pool);
+    let repository = PgProviderAccountRepository::new(database.pool.clone());
+    for (slot, replacement) in [
+        ("acct_same", None),
+        (
+            "acct_rebound",
+            Some(ProviderAccountIdentity::new(
+                "new-user".into(),
+                Some("new-workspace".into()),
+            )),
+        ),
+    ] {
+        let mut input = credential(slot, slot);
+        input.enabled = false;
+        input.email = Some("original@example.com".into());
+        let (seed, context) = command(input);
+        let id = store
+            .commit_authorization(seed, &context)
+            .await
+            .unwrap()
+            .result
+            .account_id;
+        let observed_at = SystemTime::from(Utc::now().round_subsecs(6));
+        let reset_at = Utc::now() + TimeDelta::days(2);
+        let weekly = json!({"rate_limit":{"secondary_window":{
+            "used_percent":42, "limit_window_seconds":604800, "reset_at":reset_at.timestamp()
+        }}});
+        let observation = QuotaObservation {
+            account_id: id.clone(),
+            expected_revision: CredentialRevision::new(1).unwrap(),
+            quota: OpaqueProviderData::new(weekly.as_object().unwrap().clone()),
+            observed_at,
+            state: QuotaState::allowed(observed_at),
+            expected_connection: None,
+            merge_base: None,
+            quota_pause: None,
+            plan_type: None,
+        };
+        assert_eq!(
+            repository
+                .compare_and_swap_quota(observation.clone())
+                .await
+                .unwrap(),
+            QuotaWriteOutcome::Updated
+        );
+        let same_identity = replacement.is_none();
+        let mut reauthorize = reauthorization(&id, &context, slot, replacement);
+        let AuthorizationCredentialCommit::Reauthorize(facts) = &mut reauthorize.credential else {
+            unreachable!()
+        };
+        facts.preserve_profile = true;
+        assert_eq!(
+            store
+                .commit_authorization(reauthorize, &context)
+                .await
+                .unwrap()
+                .change,
+            Some(CredentialChange::Updated)
+        );
+        let account = repository.get_account(&id).await.unwrap().unwrap();
+        assert!(!account.enabled());
+        assert_eq!(account.email(), Some("original@example.com"));
+        assert_eq!(
+            repository
+                .compare_and_swap_quota(observation.clone())
+                .await
+                .unwrap(),
+            QuotaWriteOutcome::Conflict
+        );
+        let mut snapshots = repository
+            .get_quotas(std::slice::from_ref(&id))
+            .await
+            .unwrap();
+        if same_identity {
+            let current = snapshots
+                .pop()
+                .expect("same quota window after reauthorization");
+            assert_eq!(current.expected_revision, account.revision());
+            assert_eq!(current.observed_at, observed_at);
+            assert_eq!(current.quota, observation.quota);
+        } else {
+            assert!(snapshots.is_empty());
+            assert_eq!(account.quota(), QuotaState::unknown());
+        }
+    }
+    database.close().await;
+}
+
+#[tokio::test]
+async fn reauthorization_carries_a_verified_catalog_to_the_new_revision() {
+    let Some(database) = TestDatabase::create("reauthorize_catalog").await else {
+        return;
+    };
+    let store = admin_account_store(&database.pool);
+    let repo = PgProviderAccountRepository::new(database.pool.clone());
+    let (seed, context) = command(credential("acct_reauthorize", "verified-user"));
+    let id = store
+        .commit_authorization(seed, &context)
+        .await
+        .unwrap()
+        .result
+        .account_id;
+    let original = repo.get_account(&id).await.unwrap().unwrap();
+    let catalog = gateway_core::account::AccountCatalogObservation {
+        account_id: id.clone(),
+        revision: original.revision(),
+        plan: original.plan_type().map(str::to_owned),
+        etag: Some("registration".into()),
+        observed_at: SystemTime::UNIX_EPOCH,
+    };
+    assert!(
+        repo.save_account_catalog(&catalog, b"models")
+            .await
+            .unwrap()
+    );
+    let mut authorization = reauthorization(&id, &context, "verified-flow", None);
+    let AuthorizationCredentialCommit::Reauthorize(facts) = &mut authorization.credential else {
+        unreachable!()
+    };
+    facts.preserve_catalog_etag = catalog.etag.clone();
+    facts.preserve_profile = true;
+    store
+        .commit_authorization(authorization, &context)
+        .await
+        .unwrap();
+    let catalogs = repo
+        .load_account_catalogs(original.provider())
+        .await
+        .unwrap();
+    assert_eq!(catalogs[0].accounts[0].revision.get(), 2);
+    assert_eq!(catalogs[0].accounts[0].observed_at, catalog.observed_at);
+    assert_eq!(catalogs[0].document.as_ref(), b"models");
+    database.close().await;
+}
+
+#[tokio::test]
+async fn reauthorization_replay_keeps_the_committed_revision_and_later_profile_edits() {
+    let Some(database) = TestDatabase::create("reauthorization_receipt").await else {
+        return;
+    };
+    let store = admin_account_store(&database.pool);
+    let (seed, context) = command(credential("acct_reauthorize", "reauthorize-user"));
+    let receipt = store.commit_authorization(seed, &context).await.unwrap();
+    let id = receipt.result.account_id.clone();
+    let command = reauthorization(
+        &id,
+        &context,
+        "reauthorize-flow",
+        Some(ProviderAccountIdentity::new(
+            "new-user".into(),
+            Some("new-workspace".into()),
+        )),
+    );
     let rename = UpdateAccount {
         supplier: None,
         manual_starts_at: None,
@@ -478,7 +638,7 @@ async fn reauthorization_replay_keeps_the_committed_revision_and_later_profile_e
         .commit_authorization(command.clone(), &context)
         .await
         .unwrap();
-    assert!(!replayed.newly_committed);
+    assert!(replayed.change.is_none());
     assert_eq!(replayed.result, committed.result);
     let account: (String, i64) =
         sqlx::query_as("select name, credential_revision from provider_accounts where id=$1")

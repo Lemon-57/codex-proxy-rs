@@ -507,6 +507,9 @@ async fn selection_uses_the_last_catalog_for_the_same_account_identity() {
                 .expect(1)
                 .mount(&api)
                 .await;
+            tokio::time::pause();
+            tokio::time::advance(Duration::from_mins(1)).await;
+            tokio::time::resume();
             catalog.refresh_catalogs().await.unwrap();
         }
         let mut stream = execute().await.unwrap();
@@ -705,6 +708,7 @@ async fn upstream_model_rejection_cools_only_that_model_across_requests_and_tran
             .err()
             .expect("model cooldown must survive the first request");
         assert_eq!(blocked.kind(), ProviderErrorKind::NoEligibleAccount);
+        assert!(blocked.retry_after().is_none());
         assert!(cooldowns.cooldowns.lock().unwrap().is_empty());
         server.reset().await;
         Mock::given(method("POST"))

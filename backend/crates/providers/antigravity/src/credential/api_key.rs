@@ -147,6 +147,7 @@ impl CredentialService {
             api_key: input.api_key,
         };
         Ok(PreparedCredentialCreate {
+            preserve_catalog_etag: None,
             account_id: ProviderAccountId::new(format!("acct_{}", uuid::Uuid::now_v7().simple()))
                 .map_err(|_| error(Kind::Internal))?,
             provider_kind: self.kind.clone(),
@@ -206,6 +207,7 @@ impl CredentialService {
                 email: None,
                 plan_type: None,
                 preserve_profile: false,
+                preserve_catalog_etag: None,
                 preserve_credential_state: false,
                 preserve_access_token_expiry: false,
                 native_refresh_plan: None,

@@ -231,6 +231,7 @@ fn prepare_create(
 ) -> Result<PreparedCredentialCreate, PluginFault> {
     validate_facts(&facts)?;
     Ok(PreparedCredentialCreate {
+        preserve_catalog_etag: None,
         model_access: None,
         outbound_proxy: None,
         account_id: ProviderAccountId::new(format!("acct_{}", uuid::Uuid::now_v7().simple()))
@@ -272,6 +273,7 @@ fn prepare_replace(
         email: facts.email,
         plan_type: facts.plan_type,
         preserve_profile: false,
+        preserve_catalog_etag: None,
         preserve_credential_state: false,
         preserve_access_token_expiry: false,
         native_refresh_plan: None,

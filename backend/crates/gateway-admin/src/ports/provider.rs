@@ -1,6 +1,9 @@
 //! 原生 Provider 管理能力与启动时注册表
 
-use std::{collections::BTreeMap, sync::Arc};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
 
 use async_trait::async_trait;
 use gateway_core::{
@@ -145,6 +148,24 @@ struct ProviderAdminDiagnostic {
     source: Option<gateway_core::error::ErrorSource>,
 }
 
+/// 账号事务影响的账号及其中首次创建的账号
+#[derive(Clone, Copy)]
+pub struct AccountFactsChange<'a> {
+    pub ids: &'a [ProviderAccountId],
+    pub created_ids: &'a BTreeSet<ProviderAccountId>,
+}
+
+impl<'a> AccountFactsChange<'a> {
+    #[must_use]
+    pub const fn updated(ids: &'a [ProviderAccountId]) -> Self {
+        static EMPTY: BTreeSet<ProviderAccountId> = BTreeSet::new();
+        Self {
+            ids,
+            created_ids: &EMPTY,
+        }
+    }
+}
+
 /// 一个具体 Provider 对管理控制面提供的解析、验证、上游交互与运行时资源回收能力
 ///
 /// 数据变更由 Provider 返回 prepared facts；config revision、审计与 PostgreSQL 事务
@@ -195,7 +216,7 @@ pub trait ProviderAdmin: Send + Sync {
 
     /// 外部参考价到本 Provider 上游模型的对应关系，与内置价共用登记
     fn pricing_source(&self) -> crate::ports::pricing::PricingCatalogSource {
-        crate::ports::pricing::PricingCatalogSource::Direct
+        crate::ports::pricing::PricingCatalogSource::Direct(Default::default())
     }
 
     fn evaluate_usage_pricing(
@@ -297,7 +318,27 @@ pub trait ProviderAdmin: Send + Sync {
     /// 该通知发生在 Store 事务成功之后、下一份 RuntimeSnapshot 编译之前；通知
     /// 不参与已提交事务成败
     /// 没有账号派生状态的 Provider 可使用默认空实现
-    async fn account_facts_changed(&self, _account_ids: &[ProviderAccountId]) {}
+    async fn account_facts_changed(&self, _change: AccountFactsChange<'_>) {}
+
+    /// 选择本批变更后需要观察额度的账号，提交、发布及互联分派由 Admin 负责
+    async fn quota_observation_targets(
+        &self,
+        change: AccountFactsChange<'_>,
+    ) -> Vec<ProviderAccountId> {
+        change.ids.to_vec()
+    }
+
+    /// 平台设置由所属 Provider 校验，空对象表示使用平台默认值
+    fn validate_settings(
+        &self,
+        settings: &gateway_core::account::OpaqueProviderData,
+    ) -> Result<(), ProviderAdminError> {
+        if settings.expose_to_provider().is_empty() {
+            Ok(())
+        } else {
+            Err(ProviderAdminError::new(ProviderAdminErrorKind::Unsupported))
+        }
+    }
 
     /// 生成一次连接测试所需的 Provider-owned operation；Core 负责实际执行与落账
     async fn connection_test_operation(

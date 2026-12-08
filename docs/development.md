@@ -6,14 +6,14 @@
 | --- | --- |
 | 修改宿主前后端 | [环境与依赖](#环境与依赖) → [启动宿主](#启动宿主) |
 | 定位模块与共享实现 | [源码入口](#源码入口) |
+| 验证后端改动 | [测试环境](../backend/migrations/README.md#本地测试库) → [验证命令](architecture.md#验证命令) |
 | 同时修改 UI 或插件 | [源码联调](#源码联调) → [启动与检查](#启动与检查) |
 | 验证本地 SDK | [本地 SDK 验证](#本地-sdk-验证) |
 | 提交跨仓库改动 | [编辑与提交](#编辑与提交) |
 
 ## 环境与依赖
 
-使用 PostgreSQL 16 或更高版本、Redis 和各前端 `packageManager` 指定的 pnpm。Node.js 版本与 [Dockerfile](../deploy/Dockerfile) 的 `frontend-builder` 一致，CI 从该镜像声明读取版本。
-在仓库根目录运行 Cargo 时，用 `+版本号` 选择 `backend/rust-toolchain.toml` 指定的[工具链](architecture.md#验证命令)
+后端使用 [Rust 工具链](../backend/rust-toolchain.toml)、PostgreSQL 16 或更高版本和 Redis。从仓库根目录运行 Cargo 时指定工具链和 `--manifest-path backend/Cargo.toml`。前端使用 [Dockerfile](../deploy/Dockerfile) 中的 Node.js 版本和各项目 `packageManager` 指定的 pnpm
 
 ```bash
 git clone https://github.com/zyycn/codex-proxy-rs.git
@@ -29,18 +29,14 @@ pnpm --dir frontend install --frozen-lockfile
 
 ## 启动宿主
 
-使用源码仓库自带的 Compose 与配置模板，按[手动安装](../deploy/README.md#手动安装)中的配置与权限要求准备 `deploy/config.yaml` 和 `.runtime/` 目录
-
-数据库及 Redis 可由 Compose 启动：
+从源码树的 `deploy/config.example.yaml` 创建 `deploy/config.yaml`，填写数据库、Redis 和管理员密码，并按[手动安装](../deploy/README.md#手动安装)准备 `.runtime/` 目录与权限。已有配置保留原值。使用仓内 Compose 时，本机网关通过 `127.0.0.1:5432` 和 `127.0.0.1:6379` 访问两个服务
 
 ```bash
-docker compose -f deploy/compose.yaml up -d postgres redis
+docker compose -f deploy/compose.yaml up -d --wait postgres redis
 cargo +1.99.1 run --manifest-path backend/Cargo.toml -p codex-proxy-rs --locked
 ```
 
-后端从当前目录向上查找 `deploy/config.yaml`，本机运行时数据库与 Redis 地址应指向可访问的本机端口
-
-`host.runtime_data_dir` 和日志的相对路径以该配置文件所在目录解析
+网关在数据库迁移和初始化完成后监听，默认可用 `curl -fsS http://127.0.0.1:8080/readyz` 确认就绪。相对数据、日志和静态资源路径均以 `deploy/config.yaml` 所在目录解析
 
 另开终端启动管理端：
 
@@ -48,25 +44,23 @@ cargo +1.99.1 run --manifest-path backend/Cargo.toml -p codex-proxy-rs --locked
 pnpm --dir frontend dev
 ```
 
-后端代理由 `frontend/vite.config.ts` 配置，验证 WebSocket 时直接连接后端
+访问管理端开发服务输出的地址。HTTP 请求由 `frontend/vite.config.ts` 代理至后端，验证 WebSocket 时直接连接后端
 
-前后端检查见 [贡献与审查](../CONTRIBUTING.md#验证)，数据库集成测试使用[专用测试库](../backend/migrations/README.md#本地测试库)
+验证后端时，先在测试终端配置[专用 PostgreSQL 与 Redis](../backend/migrations/README.md#本地测试库)，再运行[格式、Clippy 和测试命令](architecture.md#验证命令)。只验证一个 crate 时，可给测试命令加 `-p gateway-store` 等包名。前端检查见[贡献与审查](../CONTRIBUTING.md#验证)
 
 ## 源码入口
 
 [后端 Workspace 边界](architecture.md#3-workspace-边界) · [前端模块职责](architecture.md#34-前端模块职责) · [共享 UI 组件架构](https://github.com/zyycn/codex-proxy-ui/blob/main/playground/guide/architecture.md)
 
-Chat Completions 到 Responses、Messages、GenAI 的纯协议转换位于 `backend/crates/gateway-protocol/src/chat_completions/`，
-Chat HTTP 入口位于 `backend/crates/gateway-api/src/data_plane/chat_completions/`，各 Provider 的 `provider/chat/` 或 `provider/chat.rs` 负责调用获准的转换。
-Messages 原生类型位于 `backend/crates/gateway-protocol/src/anthropic/`，账号协议分派、HTTP 执行和计数位于 `backend/crates/providers/openai/src/provider/messages/`。
-模块职责见 [Provider 与协议边界](architecture.md#5-provider-与协议边界)
+协议转换、原生类型和 Provider 执行入口见 [Provider 与协议边界](architecture.md#5-provider-与协议边界)，请求格式与支持范围见 [模型数据面](api.md#3-模型数据面与模型目录)
 
-联调协议时为各 Provider 准备对应的原生账号，并通过账号分组与 Client Key 固定上游范围；OpenAI 的 Responses 与 Messages API Key 账号应分组验证。
-分别检查各账号的原生入口与 Chat 入口的 JSON、SSE、工具往返、取消和错误；支持计数的账号另测原生计数入口，并确认其他原生协议入口不会触发内置转换。
-请求格式与支持范围见 [模型数据面](api.md#3-模型数据面与模型目录)。
-Messages 账号只配置 HTTP；本地计数估算不能替代上游计费核对
+联调协议时：
 
-OpenAI 的 `transport::tls::` 测试在本机回环地址采集 ClientHello，覆盖默认 HTTP、自定义 CA 的 HTTP 和 WebSocket。运行方式见[后端验证命令](architecture.md#验证命令)
+1. 为各 Provider 准备对应的原生账号，通过账号分组与 Client Key 固定上游范围；OpenAI 的 Responses 与 Messages API Key 账号分组验证
+2. 分别检查原生入口与 Chat 入口的 JSON、SSE、工具往返、取消和错误，确认其他原生协议入口不会触发内置转换
+3. 支持计数的账号另测原生计数入口；本地计数估算不能替代上游计费核对
+
+验证 OpenAI 出站 TLS 时，可在 nextest 命令后加 `-E 'package(=provider-openai) & test(transport::tls::)'`。这些测试在回环地址采集 ClientHello，覆盖默认 HTTP、自定义 CA 的 HTTP 和 WebSocket
 
 ## 源码联调
 
@@ -140,7 +134,6 @@ pnpm --dir modules/plugins/examples/workbench/frontend build:source
 ```
 
 独立插件的构建、打包和安装后功能验证见 [Workbench 示例](https://github.com/zyycn/codex-proxy-plugins/blob/main/examples/workbench/README.md)。
-宿主插件集成测试的数据库与 Redis 配置见[本地测试库](../backend/migrations/README.md#本地测试库)
 
 ## 编辑与提交
 

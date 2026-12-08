@@ -13,6 +13,17 @@ use gateway_core::provider_ports::ProviderCooldownPort;
 use super::*;
 use crate::postgres::ObservabilityQueryBudget;
 
+fn credential_export_input(
+    record: ProviderAccountRecord,
+) -> AdminStoreResult<ProviderExportCredentialInput> {
+    Ok(ProviderExportCredentialInput {
+        account: admin_account_record(record.summary)?,
+        provider_material: ProviderDocument::new(OpaqueProviderData::new(
+            record.provider_credentials_json.into_fields(),
+        )),
+    })
+}
+
 fn account_capacity(
     account: &AccountRecord,
     default_concurrency: u64,
@@ -438,19 +449,36 @@ impl AccountStore for PgAdminAccountStore {
             ));
         }
         let now = Utc::now();
-        let cooldown = runtime.cooldown;
         let now_system_time = std::time::SystemTime::from(now);
-        let active_rate_limited_ids = cooldown
+        let active_rate_limited_ids = runtime
+            .cooldown
             .iter()
             .filter(|(_, cooldown)| cooldown.is_active(now_system_time))
             .map(|(account_id, _)| account_id.clone())
             .collect::<Vec<_>>();
+        let active_model_revisions = runtime
+            .model_cooldowns
+            .iter()
+            .flat_map(|(account, models)| {
+                models
+                    .iter()
+                    .filter(|model| model.until() > now_system_time)
+                    .filter_map(|model| {
+                        i64::try_from(model.credential_revision().get())
+                            .ok()
+                            .map(|revision| (account.clone(), revision))
+                    })
+            })
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .collect();
         let page = load_admin_account_page(
             &self.pool,
             &self.query_budget,
             &query,
             now,
             active_rate_limited_ids,
+            active_model_revisions,
         )
         .await?;
         let item_ids = page
@@ -464,14 +492,12 @@ impl AccountStore for PgAdminAccountStore {
             .into_iter()
             .map(|(summary, platform_icon)| {
                 let account_id = summary.id.clone();
-                let projection = account_status_projection(
-                    &summary,
-                    now.into(),
-                    cooldown.get(&account_id).copied(),
-                );
+                let (projection, model_cooldowns) =
+                    super::runtime::account_directory_projection(&summary, now.into(), &runtime);
                 let mut account = admin_account_record(summary)?;
                 account.groups = groups_by_account.remove(&account_id).unwrap_or_default();
                 Ok(AccountPageItem {
+                    model_cooldowns,
                     platform_icon,
                     protection_rules: runtime
                         .protection_rules
@@ -511,8 +537,8 @@ impl AccountStore for PgAdminAccountStore {
             return Ok(None);
         };
         let now = Utc::now();
-        let cooldown = runtime.cooldown.get(account_id).copied();
-        let projection = account_status_projection(&record.summary, now.into(), cooldown);
+        let (projection, model_cooldowns) =
+            super::runtime::account_directory_projection(&record.summary, now.into(), &runtime);
         let account_id = record.summary.id.clone();
         let mut groups = self
             .account_groups_by_account(std::slice::from_ref(&account_id))
@@ -550,6 +576,7 @@ impl AccountStore for PgAdminAccountStore {
             )
         })?;
         Ok(Some(AccountPageItem {
+            model_cooldowns,
             platform_icon,
             protection_rules: runtime
                 .protection_rules
@@ -656,45 +683,69 @@ impl AccountStore for PgAdminAccountStore {
             .transpose()
     }
 
+    async fn credential_export_scopes(
+        &self,
+        account_ids: &[CoreProviderAccountId],
+    ) -> AdminStoreResult<BTreeMap<String, CredentialExportScope>> {
+        let ids = account_ids
+            .iter()
+            .map(CoreProviderAccountId::as_str)
+            .collect::<Vec<_>>();
+        let rows: Vec<(String, String, String)> = sqlx::query_as(
+            "select id, provider_kind, authentication_kind from provider_accounts where id = any($1::text[])",
+        )
+        .bind(&ids)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|source| {
+            admin_store_error(ENTITY, postgres_unavailable("read credential export scopes", source))
+        })?;
+        rows.into_iter()
+            .map(|(id, kind, authentication_kind)| {
+                let provider_kind = ProviderKind::new(kind).map_err(|source| {
+                    admin_store_error(
+                        ENTITY,
+                        invalid("persisted Provider kind is invalid").with_source(source),
+                    )
+                })?;
+                Ok((
+                    id,
+                    CredentialExportScope {
+                        provider_kind,
+                        authentication_kind,
+                    },
+                ))
+            })
+            .collect()
+    }
+
     async fn load_credentials_for_export(
         &self,
         provider_kind: &ProviderKind,
-        account_ids: &[CoreProviderAccountId],
+        accounts: &[(CoreProviderAccountId, String)],
     ) -> AdminStoreResult<Vec<ProviderExportCredentialInput>> {
-        let ids = account_ids
+        let ids = accounts
             .iter()
-            .map(|id| id.as_str().to_owned())
+            .map(|(id, _)| id.as_str().to_owned())
             .collect::<Vec<_>>();
         validate_admin_account_ids(&ids).map_err(|error| admin_store_error(ENTITY, error))?;
-        let mut credentials = Vec::with_capacity(account_ids.len());
-        for account_id in account_ids {
-            let record = self
-                .accounts
-                .load_provider_account(account_id.as_str())
-                .await
-                .map_err(|error| admin_store_error(ENTITY, error))?
-                .ok_or_else(|| {
-                    AdminStoreError::new(
-                        AdminStoreErrorKind::NotFound,
-                        ENTITY,
-                        "one or more exported credentials do not exist",
-                    )
-                })?;
-            if record.summary.provider_kind != provider_kind.as_str() {
-                return Err(AdminStoreError::new(
-                    AdminStoreErrorKind::NotFound,
-                    ENTITY,
-                    "one or more exported credentials belong to another Provider",
-                ));
-            }
-            credentials.push(ProviderExportCredentialInput {
-                account: admin_account_record(record.summary)?,
-                provider_material: ProviderDocument::new(OpaqueProviderData::new(
-                    record.provider_credentials_json.fields().clone(),
-                )),
-            });
+        let kinds = accounts
+            .iter()
+            .map(|(_, kind)| kind.as_str())
+            .collect::<Vec<_>>();
+        let records = self
+            .accounts
+            .load_export_records(provider_kind.as_str(), &ids, Some(&kinds))
+            .await
+            .map_err(|error| admin_store_error(ENTITY, error))?;
+        if records.len() != ids.len() {
+            return Err(AdminStoreError::new(
+                AdminStoreErrorKind::NotFound,
+                ENTITY,
+                "one or more credentials are missing or outside the verified export scope",
+            ));
         }
-        Ok(credentials)
+        records.into_iter().map(credential_export_input).collect()
     }
 
     async fn load_credential_for_plugin(
@@ -705,14 +756,7 @@ impl AccountStore for PgAdminAccountStore {
             .load_provider_account(account_id.as_str())
             .await
             .map_err(|error| admin_store_error(ENTITY, error))?
-            .map(|record| {
-                Ok(ProviderExportCredentialInput {
-                    account: admin_account_record(record.summary)?,
-                    provider_material: ProviderDocument::new(OpaqueProviderData::new(
-                        record.provider_credentials_json.fields().clone(),
-                    )),
-                })
-            })
+            .map(credential_export_input)
             .transpose()
     }
 
@@ -1020,27 +1064,6 @@ impl AccountStore for PgAdminAccountStore {
             .map(|id| id.as_str().to_owned())
             .collect::<Vec<_>>();
         validate_admin_account_ids(&ids).map_err(|error| admin_store_error(ENTITY, error))?;
-        for account_id in &ids {
-            if self
-                .accounts
-                .load_provider_account(account_id)
-                .await
-                .map_err(|error| admin_store_error(ENTITY, error))?
-                .is_none()
-            {
-                return Err(AdminStoreError::new(
-                    AdminStoreErrorKind::NotFound,
-                    ENTITY,
-                    "one or more exported credentials do not exist",
-                ));
-            }
-        }
-        let control_plane = self
-            .control_plane
-            .load_control_plane()
-            .await
-            .map_err(|error| admin_store_error(ENTITY, error))?;
-        let revision = control_plane.settings.config_revision;
         let mut transaction = self.accounts.pool.begin().await.map_err(|source| {
             admin_store_error(
                 ENTITY,
@@ -1048,20 +1071,38 @@ impl AccountStore for PgAdminAccountStore {
             )
         })?;
         let result = async {
-            for account_id in &ids {
-                append_admin_audit_event_in_transaction(
-                    &mut transaction,
-                    mutation_audit(
+            // 凭据序列化后重新确认账号存在，并阻止删除越过本次审计提交
+            let (revision, locked_ids): (i64, Vec<String>) = sqlx::query_as(
+                "select config_revision, array(
+                    select id from provider_accounts where id = any($1::text[]) order by id for key share
+                 ) from runtime_settings where id = 1",
+            )
+            .bind(&ids)
+            .fetch_one(&mut *transaction)
+            .await
+            .map_err(|source| postgres_unavailable("lock audited credential export accounts", source))?;
+            let found = locked_ids.into_iter().collect::<BTreeSet<_>>();
+            if let Some(id) = ids.iter().find(|id| !found.contains(*id)) {
+                return Err(StoreError::NotFound {
+                    entity: ENTITY,
+                    id: id.clone(),
+                    source: None,
+                });
+            }
+            let events = ids
+                .iter()
+                .map(|id| {
+                    let mut event = mutation_audit(
                         context,
                         MutationAuditOperation::ProviderAccountExportCredentials,
-                        account_id,
+                        id,
                         Vec::new(),
-                    ),
-                    revision,
-                )
-                .await?;
-            }
-            Ok(())
+                    );
+                    event.config_revision = Some(revision);
+                    event
+                })
+                .collect::<Vec<_>>();
+            crate::postgres::insert_admin_audit_events(&mut *transaction, &events).await
         }
         .await;
         finish_admin_transaction(transaction, result, "credential export audit")
@@ -1126,21 +1167,28 @@ pub(super) fn prepare_import(
 pub(super) fn import_result(
     imported: ProviderAccountAdminImport,
 ) -> AdminStoreResult<CredentialImportResult> {
+    let credential_ids = imported
+        .account_ids
+        .into_iter()
+        .map(|id| {
+            CoreProviderAccountId::new(id).map_err(|_| {
+                AdminStoreError::new(
+                    AdminStoreErrorKind::Unavailable,
+                    ENTITY,
+                    "provider account import returned an invalid account ID",
+                )
+            })
+        })
+        .collect::<AdminStoreResult<Vec<_>>>()?;
+    let created_ids = credential_ids
+        .iter()
+        .filter(|id| imported.created_ids.contains(id.as_str()))
+        .cloned()
+        .collect();
     Ok(CredentialImportResult {
         config_revision: admin_revision(imported.config_revision)?,
-        credential_ids: imported
-            .account_ids
-            .into_iter()
-            .map(|id| {
-                CoreProviderAccountId::new(id).map_err(|_| {
-                    AdminStoreError::new(
-                        AdminStoreErrorKind::Unavailable,
-                        ENTITY,
-                        "provider account import returned an invalid account ID",
-                    )
-                })
-            })
-            .collect::<AdminStoreResult<_>>()?,
+        credential_ids,
+        created_ids,
     })
 }
 
@@ -1223,6 +1271,7 @@ pub(super) fn prepare_rotation(
             access_token_expires_at: prepared.access_token_expires_at,
             next_refresh_at: prepared.next_refresh_at,
             preserve_profile: prepared.preserve_profile,
+            preserve_catalog_etag: prepared.preserve_catalog_etag,
             preserve_credential_state: prepared.preserve_credential_state,
             preserve_access_token_expiry: prepared.preserve_access_token_expiry,
             native_refresh_plan: if action

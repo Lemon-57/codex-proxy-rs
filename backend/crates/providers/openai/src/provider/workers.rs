@@ -142,12 +142,9 @@ pub(super) struct OpenAiOAuthRefreshTask {
 impl ScheduledTask for OpenAiOAuthRefreshTask {
     fn run_cycle(&self, context: WorkerCycleContext) -> BoxFuture<'_, Result<(), WorkerTaskError>> {
         Box::pin(async move {
-            if context.cancellation().is_cancelled() {
-                return Ok(());
-            }
             let outcomes = self
                 .service
-                .refresh_due()
+                .refresh_due_until(context.cancellation())
                 .await
                 .map_err(|error| WorkerTaskError::safe("令牌刷新失败").with_source(error))?;
             let mut changed = Vec::new();
@@ -272,10 +269,11 @@ impl ScheduledTask for OpenAiDesktopReleaseTask {
 impl ScheduledTask for OpenAiQuotaTask {
     fn run_cycle(&self, context: WorkerCycleContext) -> BoxFuture<'_, Result<(), WorkerTaskError>> {
         Box::pin(async move {
-            if context.cancellation().is_cancelled() {
-                return Ok(());
-            }
-            match self.quota.synchronize().await {
+            match self
+                .quota
+                .synchronize_until(std::time::SystemTime::now(), context.cancellation())
+                .await
+            {
                 Ok(summary) if summary.has_operational_failures() => {
                     tracing::warn!(
                         updated = summary.updated,
@@ -300,27 +298,22 @@ impl ScheduledTask for OpenAiQuotaTask {
 impl ScheduledTask for OpenAiCatalogTask {
     fn run_cycle(&self, context: WorkerCycleContext) -> BoxFuture<'_, Result<(), WorkerTaskError>> {
         Box::pin(async move {
-            if context.cancellation().is_cancelled() {
+            let Some(result) = context
+                .cancellation()
+                .run_until_cancelled(self.catalog.refresh_catalogs())
+                .await
+            else {
                 return Ok(());
-            }
-            let result = match self.catalog.refresh_catalogs().await {
-                Ok(_) | Err(CodexCredentialCatalogError::NoEligibleCredential) => Ok(()),
-                Err(error) => Err(WorkerTaskError::safe("模型目录同步失败").with_source(error)),
             };
-            // 成功周期尾部追加 [0, 20%) 单侧随机抖动，打破固定周期轮询特征；
-            // 放在周期尾部避免延迟冷启动首轮刷新，失败路径交给宿主退避不叠加。
-            // 抖动期间 leader lease 由宿主监督循环并发续租，不会超时。
-            if result.is_ok() {
-                let jitter = crate::jitter::catalog_refresh_jitter(
-                    crate::jitter::random_u64(),
-                    self.interval,
-                );
-                tokio::select! {
-                    () = context.cancellation().cancelled() => {},
-                    () = tokio::time::sleep(jitter) => {},
-                }
-            }
-            result
+            result.map_err(|error| WorkerTaskError::safe("模型目录同步失败").with_source(error))?;
+            // 成功周期尾部追加抖动，首轮刷新和失败重试不额外等待
+            let jitter =
+                crate::jitter::catalog_refresh_jitter(crate::jitter::random_u64(), self.interval);
+            context
+                .cancellation()
+                .run_until_cancelled(tokio::time::sleep(jitter))
+                .await;
+            Ok(())
         })
     }
 }
@@ -338,12 +331,9 @@ impl DaemonTask for OpenAiCatalogEtagTask {
                     ()=cancellation.cancelled()=>return Ok(()),
                     result=self.catalog.refresh_catalogs()=>result,
                 };
-                match result {
-                    Ok(_) | Err(CodexCredentialCatalogError::NoEligibleCredential) => {}
-                    Err(error) => {
-                        self.catalog.schedule_refresh();
-                        return Err(WorkerTaskError::safe("模型目录刷新失败").with_source(error));
-                    }
+                if let Err(error) = result {
+                    self.catalog.schedule_refresh();
+                    return Err(WorkerTaskError::safe("模型目录刷新失败").with_source(error));
                 }
                 context.succeeded();
             }
@@ -401,10 +391,18 @@ impl OpenAiWarmupTask {
 impl ScheduledTask for OpenAiWarmupTask {
     fn run_cycle(&self, context: WorkerCycleContext) -> BoxFuture<'_, Result<(), WorkerTaskError>> {
         Box::pin(async move {
-            let cron_result = self.run_cron_cycle(&context).await;
-            let bucket_result = tokio::select! {
-                () = context.cancellation().cancelled() => return Ok(()),
-                result = self.quota.execute_bucket_warmup_at(chrono::Utc::now()) => result,
+            let cancellation = context.cancellation();
+            let Some(cron_result) = cancellation
+                .run_until_cancelled(self.run_cron_cycle())
+                .await
+            else {
+                return Ok(());
+            };
+            let Some(bucket_result) = cancellation
+                .run_until_cancelled(self.quota.execute_bucket_warmup_at(chrono::Utc::now()))
+                .await
+            else {
+                return Ok(());
             };
             if let Err(error) = bucket_result {
                 tracing::warn!(error = %error, "OpenAI quota bucket warmup cycle failed");
@@ -415,10 +413,7 @@ impl ScheduledTask for OpenAiWarmupTask {
 }
 
 impl OpenAiWarmupTask {
-    async fn run_cron_cycle(&self, context: &WorkerCycleContext) -> Result<(), WorkerTaskError> {
-        if context.cancellation().is_cancelled() {
-            return Ok(());
-        }
+    async fn run_cron_cycle(&self) -> Result<(), WorkerTaskError> {
         let policy = self
             .quota
             .runtime_policy()
@@ -460,11 +455,7 @@ impl OpenAiWarmupTask {
             return Ok(());
         }
         tracing::info!(%slot, model, "OpenAI account warmup cycle started");
-        let outcome = tokio::select! {
-            () = context.cancellation().cancelled() => return Ok(()),
-            outcome = self.quota.execute_warmup(model) => outcome,
-        };
-        match outcome {
+        match self.quota.execute_warmup(model).await {
             Ok(summary) => {
                 tracing::info!(
                     warmed_up = summary.warmed_up,

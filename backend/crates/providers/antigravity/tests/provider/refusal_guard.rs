@@ -163,7 +163,7 @@ fn test_profile() -> gateway_core::account::OpaqueProviderData {
         "client":"cli", "platform":"linux", "versionMode":"fixed", "clientVersion":"1.5.17"
     })))
     .unwrap()
-    .resolve("1.5.17")
+    .resolve("1.5.17", None)
     .frozen()
 }
 

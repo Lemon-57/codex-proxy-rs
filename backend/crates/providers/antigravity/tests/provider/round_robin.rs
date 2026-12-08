@@ -392,6 +392,7 @@ async fn smart_pacing_spreads_bursts_across_accounts_and_falls_back_when_all_pac
             .store
             .compare_and_swap_quota(QuotaObservation {
                 quota_pause: None,
+                merge_base: None,
                 expected_connection: None,
                 account_id: ProviderAccountId::new(account_id).unwrap(),
                 expected_revision: CredentialRevision::new(1).unwrap(),

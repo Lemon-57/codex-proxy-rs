@@ -262,7 +262,6 @@ impl CompleteAccountAuthorizationRequest {
         if self.expected_identity_revision.is_some() && provider.as_str() != "openai" {
             return Err(WireValidationError::new("expectedIdentityRevision"));
         }
-        validate_authorization_flow(&provider, &self.flow_id)?;
         require_text(&self.callback_url, MAX_CALLBACK_URL_BYTES, "callbackUrl")
     }
 
@@ -285,23 +284,6 @@ impl CompleteAccountAuthorizationRequest {
                 expected_identity_revision: self.expected_identity_revision,
             },
         ))
-    }
-}
-
-fn validate_authorization_flow(
-    provider: &ProviderKind,
-    flow_id: &str,
-) -> Result<(), WireValidationError> {
-    if provider.as_str() == "openai" {
-        if !URL_SAFE_NO_PAD
-            .decode(flow_id)
-            .is_ok_and(|decoded| decoded.len() == 32)
-        {
-            return Err(WireValidationError::new("flowId"));
-        }
-        Ok(())
-    } else {
-        require_wire_id(flow_id, "flowId")
     }
 }
 

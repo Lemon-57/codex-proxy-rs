@@ -40,9 +40,9 @@ use crate::model::{
         UsageSummaryObservation,
     },
     provider_credentials::{
-        AuthorizationCommit, CredentialDetails, CredentialImportCommit, CredentialImportResult,
-        CredentialMutationResult, CredentialRotationCommit, PluginAccountListQuery,
-        PluginAccountPage, ProviderExportCredentialInput,
+        AuthorizationCommit, CredentialDetails, CredentialExportScope, CredentialImportCommit,
+        CredentialImportResult, CredentialMutationResult, CredentialRotationCommit,
+        PluginAccountListQuery, PluginAccountPage, ProviderExportCredentialInput,
     },
     quota_forecast::QuotaForecastHistory,
     settings::{AdminApiKey, AdminApiKeyMutation, ReplaceRuntimeSettings, RuntimeSettings},
@@ -578,10 +578,17 @@ pub trait AccountStore:
         account_id: &gateway_core::account::ProviderAccountId,
     ) -> AdminStoreResult<Option<CredentialDetails>>;
 
+    /// 只读取所选账号的 Provider 和认证方式，缺失的 ID 不在结果中
+    async fn credential_export_scopes(
+        &self,
+        account_ids: &[gateway_core::account::ProviderAccountId],
+    ) -> AdminStoreResult<BTreeMap<String, CredentialExportScope>>;
+
+    /// 按请求顺序读取凭据，同时复核每个账号仍属于获准的 Provider 和认证方式
     async fn load_credentials_for_export(
         &self,
         provider_kind: &gateway_core::routing::ProviderKind,
-        account_ids: &[gateway_core::account::ProviderAccountId],
+        accounts: &[(gateway_core::account::ProviderAccountId, String)],
     ) -> AdminStoreResult<Vec<ProviderExportCredentialInput>>;
 
     /// 插件凭据读取只接收账号 ID，不接受调用方另行声明 Provider
@@ -1021,6 +1028,7 @@ pub struct AdminAccountStorePorts {
     accounts: Arc<dyn AccountStore>,
     runtime: Arc<dyn AccountRuntimeStore>,
     groups: Arc<dyn AccountGroupStore>,
+    schedules: Arc<dyn super::account_schedules::AccountScheduleStore>,
     proxies: Arc<dyn super::proxy::ProxyStore>,
 }
 
@@ -1030,12 +1038,14 @@ impl AdminAccountStorePorts {
         accounts: Arc<dyn AccountStore>,
         runtime: Arc<dyn AccountRuntimeStore>,
         groups: Arc<dyn AccountGroupStore>,
+        schedules: Arc<dyn super::account_schedules::AccountScheduleStore>,
         proxies: Arc<dyn super::proxy::ProxyStore>,
     ) -> Self {
         Self {
             accounts,
             runtime,
             groups,
+            schedules,
             proxies,
         }
     }
@@ -1119,6 +1129,11 @@ impl AdminStorePorts {
     #[must_use]
     pub fn account_runtime(&self) -> Arc<dyn AccountRuntimeStore> {
         self.accounts.runtime.clone()
+    }
+
+    #[must_use]
+    pub fn account_schedules(&self) -> Arc<dyn super::account_schedules::AccountScheduleStore> {
+        self.accounts.schedules.clone()
     }
 
     #[must_use]

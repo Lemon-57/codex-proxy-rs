@@ -416,6 +416,7 @@ fn account_fixture(proxy: &OutboundProxy) -> AccountPageItem {
         },
         projection: resolve_account_status(&facts, now.into()),
         protection_rules: Vec::new(),
+        model_cooldowns: Vec::new(),
     }
 }
 

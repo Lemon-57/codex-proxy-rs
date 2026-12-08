@@ -90,6 +90,14 @@ fn proxy_reads_are_limited_to_registered_sites() {
             ],
         ),
         (
+            "providers/openai/src/credential/selector.rs",
+            &[
+                "&& !request.attempt.excludes_proxy(account.outbound_proxy());", // WebSocket 拒绝诊断的排除比较
+                "|| latest.outbound_proxy() != sent.outbound_proxy()", // 401 重试前核对出口
+                "|| current.outbound_proxy() != account.outbound_proxy()", // 成功反馈前核对出口
+            ],
+        ),
+        (
             "providers/openai/src/transport/client/backend.rs",
             &[
                 "account.outbound_proxy()",                // 主出口守卫投影

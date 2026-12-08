@@ -1023,7 +1023,7 @@ mod errors {
         config.config.auth.oauth_token_endpoint = "http://127.0.0.1:0/oauth/token".to_owned();
         let bundle = provider_openai::initialize(
             config.config,
-            refresh_ports(store.clone(), false),
+            refresh_ports(store.clone(), false, false),
             Arc::new(gateway_core::account::UpstreamInfoReader::default()),
         )
         .await
@@ -1202,7 +1202,7 @@ mod errors {
             config.config.auth.oauth_token_endpoint = format!("{}/oauth/token", direct.uri());
             let bundle = provider_openai::initialize(
                 config.config,
-                refresh_ports(store.clone(), false),
+                refresh_ports(store.clone(), false, false),
                 Arc::new(gateway_core::account::UpstreamInfoReader::default()),
             )
             .await
@@ -1321,7 +1321,7 @@ mod errors {
             config.config.auth.oauth_token_endpoint = format!("{}/oauth/token", server.uri());
             let bundle = provider_openai::initialize(
                 config.config,
-                refresh_ports(store.clone(), false),
+                refresh_ports(store.clone(), false, false),
                 Arc::new(gateway_core::account::UpstreamInfoReader::default()),
             )
             .await
@@ -1342,6 +1342,39 @@ mod errors {
             assert!(prepared.facts().preserve_profile, "{case}");
             server.verify().await;
         }
+    }
+
+    #[tokio::test]
+    async fn manual_refresh_rechecks_revision_after_acquiring_the_lease() {
+        let server = MockServer::start().await;
+        let (_, store, config) = refresh_fixture(&server, false, true).await;
+        let before = store.account("acct_refresh_error").unwrap();
+        let bundle = provider_openai::initialize(
+            config.config,
+            refresh_ports(store.clone(), false, true),
+            Arc::new(gateway_core::account::UpstreamInfoReader::default()),
+        )
+        .await
+        .unwrap();
+        let error = bundle
+            .admin
+            .prepare_refresh(PrepareCredentialRefresh {
+                account: account_record(&before),
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind(), Kind::Conflict);
+        assert!(server.received_requests().await.unwrap().is_empty());
+        let current = store.account("acct_refresh_error").unwrap();
+        let data = store
+            .repository()
+            .load_complete_data(&current)
+            .await
+            .unwrap();
+        assert_eq!(
+            data.oauth().unwrap().refresh_token.as_deref(),
+            Some("rt-concurrent-refresh")
+        );
     }
 
     async fn refresh_fixture(
@@ -1372,7 +1405,7 @@ mod errors {
         config.config.auth.oauth_token_endpoint = format!("{}/oauth/token", server.uri());
         let bundle = provider_openai::initialize(
             config.config.clone(),
-            refresh_ports(store.clone(), busy),
+            refresh_ports(store.clone(), busy, false),
             Arc::new(gateway_core::account::UpstreamInfoReader::default()),
         )
         .await
@@ -1380,10 +1413,18 @@ mod errors {
         (bundle, store, config)
     }
 
-    fn refresh_ports(store: Arc<MemoryAccountStore>, busy: bool) -> ProviderStorePorts {
+    fn refresh_ports(
+        store: Arc<MemoryAccountStore>,
+        busy: bool,
+        rotate: bool,
+    ) -> ProviderStorePorts {
+        let rotate_before_acquire = rotate.then(|| store.clone());
         ProviderStorePorts::new(
             store,
-            Arc::new(RefreshLeases { busy }),
+            Arc::new(RefreshLeases {
+                busy,
+                rotate_before_acquire,
+            }),
             Arc::new(MemorySessionAffinity::default()),
             Arc::new(MemorySessionExclusions::default()),
             Arc::new(TestCatalogCache::default()),
@@ -1398,6 +1439,7 @@ mod errors {
 
     struct RefreshLeases {
         busy: bool,
+        rotate_before_acquire: Option<Arc<MemoryAccountStore>>,
     }
 
     impl ProviderLeasePort for RefreshLeases {
@@ -1420,6 +1462,22 @@ mod errors {
                 ProviderLeaseRequest::Refresh(_) | ProviderLeaseRequest::RefreshCapacity(_)
             ));
             Box::pin(async move {
+                if let (ProviderLeaseRequest::Refresh(request), Some(store)) =
+                    (&request, &self.rotate_before_acquire)
+                {
+                    let current = store.account(request.account_id().as_str()).unwrap();
+                    store
+                        .repository()
+                        .rotate_refreshed_oauth_secret(
+                            &current,
+                            secret("concurrent-refresh"),
+                            current.access_token_expires_at(),
+                            None,
+                            None,
+                        )
+                        .await
+                        .unwrap();
+                }
                 Ok(if self.busy {
                     ProviderLeaseAcquisition::Busy { retry_after: None }
                 } else {

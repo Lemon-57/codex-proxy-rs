@@ -25,7 +25,7 @@ use crate::{
             AntigravityHealthRecheckCandidate,
         },
     },
-    ports::store::AccountStore,
+    ports::store::{AccountStore, SettingsStore},
     use_case::accounts::AccountsService,
 };
 
@@ -35,6 +35,7 @@ const LEASE_TTL: Duration = Duration::from_secs(180);
 pub(crate) struct AntigravityHealthRecheckTask {
     accounts: Arc<dyn AccountsService>,
     store: Arc<dyn AccountStore>,
+    settings: Arc<dyn SettingsStore>,
     schedule: Mutex<RecheckSchedule>,
 }
 
@@ -86,10 +87,15 @@ fn probe_delay(reason: AccountErrorReason, attempt: usize) -> Duration {
 }
 
 impl AntigravityHealthRecheckTask {
-    pub(crate) fn new(accounts: Arc<dyn AccountsService>, store: Arc<dyn AccountStore>) -> Self {
+    pub(crate) fn new(
+        accounts: Arc<dyn AccountsService>,
+        store: Arc<dyn AccountStore>,
+        settings: Arc<dyn SettingsStore>,
+    ) -> Self {
         Self {
             accounts,
             store,
+            settings,
             schedule: Mutex::new(RecheckSchedule::default()),
         }
     }
@@ -119,6 +125,25 @@ impl AntigravityHealthRecheckTask {
         Ok(WorkerContribution::Registration(registration))
     }
 
+    /// 复检会向上游发起生成请求，按 Antigravity 账号查询设置决定是否运行
+    /// 零主动探测或设置无法确认时本轮不探测，管理员仍可手动验证账号
+    async fn background_probes_enabled(&self) -> bool {
+        let Ok(settings) = self.settings.load_runtime_settings().await else {
+            return false;
+        };
+        settings
+            .values
+            .provider_settings
+            .iter()
+            .find(|(kind, _)| kind.as_str() == "antigravity")
+            .is_none_or(|(_, settings)| {
+                match settings.expose_to_provider().get("backgroundRefresh") {
+                    None => true,
+                    Some(value) => value.as_bool().unwrap_or(false),
+                }
+            })
+    }
+
     async fn candidate_is_current(&self, candidate: &AntigravityHealthRecheckCandidate) -> bool {
         let Ok(Some(account)) = self.store.load_account_record(&candidate.account_id).await else {
             return false;
@@ -138,9 +163,10 @@ impl AntigravityHealthRecheckTask {
             if !self.candidate_is_current(candidate).await {
                 return None;
             }
+            // 普通读取不为失效或封禁账号查询上游，复检显式实时读取目录
             let catalog = self
                 .accounts
-                .models(&candidate.account_id, false)
+                .models(&candidate.account_id, true)
                 .await
                 .ok()?;
             let model = recheck_model(candidate, &catalog.models)?;
@@ -265,7 +291,7 @@ impl ScheduledTask for AntigravityHealthRecheckTask {
         context: WorkerCycleContext,
     ) -> futures::future::BoxFuture<'_, Result<(), WorkerTaskError>> {
         Box::pin(async move {
-            if context.cancellation().is_cancelled() {
+            if context.cancellation().is_cancelled() || !self.background_probes_enabled().await {
                 return Ok(());
             }
             let first_cycle_ran_at = self

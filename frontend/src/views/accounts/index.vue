@@ -1,9 +1,9 @@
 <script setup lang="ts">
 import type { Account } from '@/api'
 
-import { useTableColumns, ZCard, ZCheckbox, ZConfirmDialog, ZIconButton, ZPageHeader, ZPagination, ZTable, ZTableColumnSettings } from '@codex-proxy/ui'
+import { useTableColumns, ZCard, ZCheckbox, ZConfirmDialog, ZIconButton, ZPageHeader, ZPagination, ZPopover, ZTable, ZTableColumnSettings } from '@codex-proxy/ui'
 
-import { ChevronDown } from '@lucide/vue'
+import { CalendarClock, ChevronDown } from '@lucide/vue'
 import { ref, shallowRef } from 'vue'
 import { useI18n } from 'vue-i18n'
 import AccountPlanBadge from '@/components/account-plan-badge/index.vue'
@@ -16,6 +16,7 @@ import AccountCreateModal from './components/account-create-modal/index.vue'
 import AccountImportTasks from './components/account-import-tasks/index.vue'
 import AccountQuotaPanel from './components/account-quota-panel/index.vue'
 import AccountQuotaSummaryCell from './components/account-quota-summary-cell/index.vue'
+import AccountSchedule from './components/account-schedule/index.vue'
 import AccountStatusBadge from './components/account-status-badge/index.vue'
 import AccountBatchEditModal from './components/AccountBatchEditModal.vue'
 import AccountConnectionTestModal from './components/AccountConnectionTestModal.vue'
@@ -38,6 +39,7 @@ import { accountIdentityLabel } from './utils/accountIdentity'
 const { t } = useI18n({ useScope: 'global' })
 
 const concurrencyAccount = shallowRef<Account | null>(null)
+const showSchedule = shallowRef(false)
 const showConcurrency = shallowRef(false)
 function openConcurrency(account: Account) {
   concurrencyAccount.value = account
@@ -183,7 +185,7 @@ const {
   weight: batchWeight,
   modelAccess: batchModelAccess,
   editedFields: batchEditedFields,
-  catalogAccountId: batchCatalogAccountId,
+  catalogAccount: batchCatalogAccount,
   provider: batchProvider,
   editingCount: batchEditingCount,
   proxyMode: batchProxyMode,
@@ -224,7 +226,7 @@ const {
 </script>
 
 <template>
-  <div class="flex min-h-0 w-full flex-col xl:h-[calc(100dvh-3rem)] xl:flex-none!">
+  <div class="flex min-h-0 w-full flex-col xl:h-page xl:flex-none!">
     <ZPageHeader
       :title="t('navigation.accounts')"
       :description="t('accounts.page.description')"
@@ -259,6 +261,16 @@ const {
           @edit-selected="openBatchEdit"
         >
           <template #actions>
+            <ZPopover trigger="hover" placement="top" role="tooltip">
+              <template #reference="{ close }">
+                <ZIconButton variant="plain" :aria-label="t('accounts.schedule.entry')" aria-haspopup="dialog" :aria-expanded="showSchedule" @click="close(); showSchedule = true">
+                  <CalendarClock class="size-4.5" aria-hidden="true" />
+                </ZIconButton>
+              </template>
+              <div class="px-3 py-2 text-z-xs">
+                {{ t('accounts.schedule.entry') }}
+              </div>
+            </ZPopover>
             <ZTableColumnSettings
               :options="columnOptions"
               @change="setColumnVisible"
@@ -315,7 +327,7 @@ const {
             </template>
 
             <template #identity="{ row }">
-              <AccountIdentityCell :account="row" show-notes />
+              <AccountIdentityCell :account="row" :schedule-duty="row.scheduleDuty" show-notes />
             </template>
 
             <template #provider="{ row }">
@@ -408,6 +420,7 @@ const {
       </template>
     </ZCard>
 
+    <AccountSchedule v-if="showSchedule" v-model="showSchedule" @saved="refreshAccountsSilently" />
     <AccountConcurrencyModal v-model="showConcurrency" :account="concurrencyAccount" />
 
     <AccountConnectionTestModal
@@ -488,7 +501,7 @@ const {
       v-model:proxy-mode="batchProxyMode"
       v-model:proxy-id="batchProxyId"
       v-model:selected-group-ids="batchGroupIds"
-      :catalog-account-id="batchCatalogAccountId"
+      :catalog-account="batchCatalogAccount"
       :provider="batchProvider"
       :edited-fields="batchEditedFields"
       :selected-count="batchEditingCount"

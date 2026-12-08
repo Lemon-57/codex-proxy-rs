@@ -117,7 +117,10 @@ impl TokenRefresher for FailingRefresher {
     }
 }
 
-struct RefreshLeases;
+#[derive(Default)]
+struct RefreshLeases {
+    rotate_before_acquire: Option<Arc<MemoryAccountStore>>,
+}
 
 impl ProviderLeasePort for RefreshLeases {
     fn load_state<'a>(
@@ -135,6 +138,22 @@ impl ProviderLeasePort for RefreshLeases {
         request: ProviderLeaseRequest,
     ) -> BoxFuture<'_, Result<ProviderLeaseAcquisition, ProviderStoreError>> {
         Box::pin(async move {
+            if let (ProviderLeaseRequest::Refresh(request), Some(store)) =
+                (&request, &self.rotate_before_acquire)
+            {
+                let before = store.account(request.account_id().as_str()).unwrap();
+                store
+                    .repository()
+                    .rotate_refreshed_oauth_secret(
+                        &before,
+                        secret("another-refresh"),
+                        Some(SystemTime::now() + Duration::from_secs(3600)),
+                        None,
+                        None,
+                    )
+                    .await
+                    .unwrap();
+            }
             match request {
                 ProviderLeaseRequest::RefreshCapacity(_) | ProviderLeaseRequest::Refresh(_) => {
                     Ok(ProviderLeaseAcquisition::Acquired(Box::new(())))
@@ -221,7 +240,7 @@ fn refresh_service(
     CodexCredentialRefreshService::new(
         store.repository(),
         refresher,
-        Arc::new(RefreshLeases),
+        Arc::new(RefreshLeases::default()),
         Arc::new(RefreshCredentialState),
         runtime_policy,
         Arc::new(crate::RecordingDiagnostics::default()),
@@ -246,6 +265,58 @@ async fn seed_refreshable_account(
             enabled: true,
         })
         .await;
+}
+
+#[tokio::test]
+async fn shutdown_preserves_inflight_token_rotation_and_skips_queued_accounts() {
+    struct RotatingRefresher(gateway_core::lifecycle::CancellationToken);
+    #[async_trait]
+    impl TokenRefresher for RotatingRefresher {
+        async fn refresh(&self, _: &str) -> Result<TokenPair, RefreshFailure> {
+            self.0.cancel();
+            tokio::task::yield_now().await;
+            Ok(TokenPair {
+                access_token: Some("new-access".to_owned()),
+                refresh_token: Some("new-refresh".to_owned()),
+                id_token: None,
+            })
+        }
+    }
+
+    let store = Arc::new(MemoryAccountStore::default());
+    let cancellation = gateway_core::lifecycle::CancellationToken::new();
+    let service = CodexCredentialRefreshService::new(
+        store.repository(),
+        Arc::new(RotatingRefresher(cancellation.clone())),
+        Arc::new(RefreshLeases::default()),
+        Arc::new(RefreshCredentialState),
+        MutableRuntimePolicy::new(Duration::from_secs(300)),
+        Arc::new(crate::RecordingDiagnostics::default()),
+    );
+    for id in ["acct_rotation_a", "acct_rotation_b"] {
+        seed_refreshable_account(&store, id, SystemTime::now(), None).await;
+    }
+    let outcomes = service.refresh_due_until(&cancellation).await.unwrap();
+    let [CodexCredentialRefreshOutcome::Refreshed { account_id, .. }] = outcomes.as_slice() else {
+        panic!("only the started exchange should finish");
+    };
+    let account = store.account(account_id).expect("refreshed account");
+    let stored = store
+        .load_credential(account.id(), account.revision())
+        .await
+        .expect("stored rotation");
+    let runtime = CodexCredentialCodec::decode(&stored.credential).expect("runtime credential");
+    assert_eq!(
+        runtime
+            .authentication
+            .oauth()
+            .expect("OAuth credential")
+            .refresh_token
+            .as_ref()
+            .expect("rotated refresh token")
+            .expose_secret(),
+        "new-refresh"
+    );
 }
 
 #[tokio::test]
@@ -304,7 +375,7 @@ async fn scheduled_refresh_stops_retrying_rejected_disabled_credentials() {
                 upstream: None,
             },
         }),
-        Arc::new(RefreshLeases),
+        Arc::new(RefreshLeases::default()),
         Arc::new(RefreshCredentialState),
         MutableRuntimePolicy::new(Duration::from_secs(5 * 60)),
         Arc::new(crate::RecordingDiagnostics::default()),
@@ -552,7 +623,7 @@ async fn scheduled_refresh_persists_the_original_upstream_error_message() {
                 upstream: None,
             },
         }),
-        Arc::new(RefreshLeases),
+        Arc::new(RefreshLeases::default()),
         Arc::new(RefreshCredentialState),
         policy,
         Arc::new(crate::RecordingDiagnostics::default()),
@@ -747,7 +818,7 @@ fn refresh_service_with_token_endpoint(
             provider_openai::profile::CodexWireProfileState::new(Default::default()),
             crate::support::runtime_policy(),
         )),
-        Arc::new(RefreshLeases),
+        Arc::new(RefreshLeases::default()),
         Arc::new(RefreshCredentialState),
         MutableRuntimePolicy::new(Duration::from_secs(5 * 60)),
         diagnostics,
@@ -825,7 +896,7 @@ async fn scheduled_refresh_uses_the_final_message_after_the_two_hour_window() {
                 upstream: None,
             },
         }),
-        Arc::new(RefreshLeases),
+        Arc::new(RefreshLeases::default()),
         Arc::new(RefreshCredentialState),
         policy,
         Arc::new(crate::RecordingDiagnostics::default()),
@@ -1147,7 +1218,7 @@ async fn quota_revocation_during_oauth_refresh_preserves_terminal_and_retry_resu
                     }
                 },
             }),
-            Arc::new(RefreshLeases),
+            Arc::new(RefreshLeases::default()),
             Arc::new(RefreshCredentialState),
             MutableRuntimePolicy::new(Duration::from_secs(5 * 60)),
             Arc::new(crate::RecordingDiagnostics::default()),
@@ -1195,7 +1266,7 @@ async fn scheduled_refresh_records_native_failure_once_and_keeps_retry_state() {
                 source: Some(std::io::Error::other("PRIVATE_OAUTH_NATIVE_CAUSE").into()),
             },
         }),
-        Arc::new(RefreshLeases),
+        Arc::new(RefreshLeases::default()),
         Arc::new(RefreshCredentialState),
         MutableRuntimePolicy::new(Duration::from_secs(300)),
         diagnostics.clone(),
@@ -1360,7 +1431,7 @@ async fn future_exp_oauth_401_with_permanent_rejection_goes_terminal() {
                 upstream: None,
             },
         }),
-        Arc::new(RefreshLeases),
+        Arc::new(RefreshLeases::default()),
         Arc::new(RefreshCredentialState),
         MutableRuntimePolicy::new(Duration::from_secs(5 * 60)),
         Arc::new(crate::RecordingDiagnostics::default()),
@@ -1453,4 +1524,126 @@ impl ProviderLeasePort for BusyRefreshLeases {
             })
         })
     }
+}
+
+struct PausedRefresher {
+    entered: tokio::sync::Notify,
+    resume: tokio::sync::Notify,
+}
+
+#[async_trait]
+impl TokenRefresher for PausedRefresher {
+    async fn refresh(&self, _: &str) -> Result<TokenPair, RefreshFailure> {
+        self.entered.notify_one();
+        self.resume.notified().await;
+        Ok(TokenPair {
+            access_token: Some("rotated-access".to_owned()),
+            refresh_token: Some("rotated-refresh".to_owned()),
+            id_token: None,
+        })
+    }
+}
+
+#[tokio::test]
+async fn cookie_feedback_during_token_exchange_cannot_discard_rotated_tokens() {
+    let store = Arc::new(MemoryAccountStore::default());
+    let id = "acct_cookie_refresh";
+    seed_refreshable_account(&store, id, SystemTime::now(), None).await;
+    let leases = Arc::new(crate::support::TestLeaseCoordinator::default());
+    let selector = super::contract::selector(&store, leases.clone());
+    let origin = url::Url::parse("https://chatgpt.com/backend-api/codex/responses").unwrap();
+    let headers = vec!["__cf_bm=initial; Path=/; Secure; HttpOnly; Max-Age=3600".to_owned()];
+    selector
+        .capture_response_cookies(&store.account(id).unwrap(), &origin, &headers)
+        .await
+        .unwrap();
+    let before = store.account(id).unwrap();
+    let refresher = Arc::new(PausedRefresher {
+        entered: Default::default(),
+        resume: Default::default(),
+    });
+    let service = CodexCredentialRefreshService::new(
+        store.repository(),
+        refresher.clone(),
+        leases,
+        Arc::new(RefreshCredentialState),
+        MutableRuntimePolicy::new(Duration::from_secs(300)),
+        Arc::new(crate::RecordingDiagnostics::default()),
+    );
+    let refresh = tokio::spawn(async move { service.refresh_due().await });
+    refresher.entered.notified().await;
+    let capture = selector
+        .capture_response_cookies(
+            &before,
+            &origin,
+            &["__cf_bm=concurrent; Path=/; Secure; HttpOnly; Max-Age=3600".to_owned()],
+        )
+        .await
+        .unwrap();
+    assert_eq!(capture.credential_revision, None);
+    selector
+        .record_failure(
+            &before,
+            &provider_openai::credential::CodexRuntimeAuthentication::OAuth(secret(&format!(
+                "access-{id}"
+            ))),
+            provider_openai::credential::CodexAccountFailure::CloudflareChallenge {
+                retry_after: None,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(store.account(id).unwrap().revision(), before.revision());
+    refresher.resume.notify_one();
+    assert!(matches!(
+        refresh.await.unwrap().unwrap().as_slice(),
+        [CodexCredentialRefreshOutcome::Refreshed { .. }]
+    ));
+    let after = store.account(id).unwrap();
+    let data = store.repository().load_complete_data(&after).await.unwrap();
+    let oauth = data.oauth().unwrap();
+    assert_eq!(oauth.access_token, "rotated-access");
+    assert_eq!(oauth.refresh_token.as_deref(), Some("rotated-refresh"));
+    assert_eq!(oauth.cookies[0].value, "initial");
+    // 提交后释放租约，后续响应仍能更新 Cookie
+    let capture = selector
+        .capture_response_cookies(&after, &origin, &headers)
+        .await
+        .unwrap();
+    assert!(capture.credential_revision.is_some());
+}
+
+#[tokio::test]
+async fn scheduled_refresh_rechecks_revision_after_acquiring_the_lease() {
+    let store = Arc::new(MemoryAccountStore::default());
+    let id = "acct_refresh_snapshot";
+    seed_refreshable_account(&store, id, SystemTime::now(), None).await;
+    let refresher = SingleUseRefresher::new();
+    let service = CodexCredentialRefreshService::new(
+        store.repository(),
+        refresher.clone(),
+        Arc::new(RefreshLeases {
+            rotate_before_acquire: Some(store.clone()),
+        }),
+        Arc::new(RefreshCredentialState),
+        MutableRuntimePolicy::new(Duration::from_secs(300)),
+        Arc::new(crate::RecordingDiagnostics::default()),
+    );
+    assert_eq!(
+        service.refresh_due().await.unwrap(),
+        vec![CodexCredentialRefreshOutcome::Stale {
+            account_id: id.to_owned()
+        }]
+    );
+    assert_eq!(refresher.calls(), 0);
+    let data = store
+        .repository()
+        .load_complete_data(&store.account(id).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(
+        data.oauth().unwrap().refresh_token.as_deref(),
+        Some("rt-another-refresh")
+    );
 }

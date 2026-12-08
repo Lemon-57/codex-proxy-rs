@@ -38,6 +38,10 @@ pub(crate) enum Authentication {
 }
 
 impl Authentication {
+    pub(crate) fn is_direct_account_kind(kind: &str) -> bool {
+        kind == "oauth"
+    }
+
     pub(crate) fn token(&self) -> &str {
         match self {
             Self::OAuth(material) => &material.access_token,
@@ -78,6 +82,40 @@ impl CredentialService {
             release,
         }
     }
+    pub(crate) async fn background_refresh_enabled(&self) -> Result<bool, ProviderAdminError> {
+        let settings = self
+            .runtime_policy
+            .load_provider_settings(&self.kind)
+            .await
+            .map_err(|e| error(Kind::Unavailable).with_source(e))?;
+        settings
+            .as_ref()
+            .map_or(Ok(true), Self::parse_background_refresh)
+    }
+
+    pub(crate) fn parse_background_refresh(
+        settings: &OpaqueProviderData,
+    ) -> Result<bool, ProviderAdminError> {
+        #[derive(serde::Deserialize)]
+        #[serde(deny_unknown_fields, rename_all = "camelCase")]
+        struct AccountQueries {
+            #[serde(default = "scheduled")]
+            background_refresh: bool,
+        }
+        const fn scheduled() -> bool {
+            true
+        }
+        serde_json::from_value::<AccountQueries>(Value::Object(
+            settings.expose_to_provider().clone(),
+        ))
+        .map(|value| value.background_refresh)
+        .map_err(|e| {
+            error(Kind::Invalid)
+                .with_public_message("Antigravity 账号查询设置无效")
+                .with_source(e)
+        })
+    }
+
     pub(super) async fn request_profile(
         &self,
     ) -> Result<crate::profile::ClientProfile, ProviderAdminError> {
@@ -242,6 +280,7 @@ impl CredentialService {
         let account_id = ProviderAccountId::new(format!("acct_{}", Uuid::now_v7().simple()))
             .map_err(|_| error(Kind::Internal))?;
         Ok(PreparedCredentialCreate {
+            preserve_catalog_etag: Some(grant.material.registration.clone()),
             account_id,
             provider_kind: self.kind.clone(),
             name,
@@ -298,19 +337,20 @@ impl CredentialService {
                 {
                     Ok(()) => {}
                     Err(err) if err.kind() == gateway_core::error::StoreErrorKind::Conflict => {
-                        self.defer_refresh(current).await?;
+                        self.defer_refresh(current, previous.registration).await?;
                     }
                     Err(err) => return Err(error(Kind::Unavailable).with_source(err)),
                 }
                 return Err(failure);
             }
             Err(failure) => {
-                self.defer_refresh(current).await?;
+                self.defer_refresh(current, previous.registration).await?;
                 return Err(failure);
             }
             Ok(grant) => grant,
         };
         self.rotation(&current.account, grant, guards)
+            .map(PreparedCredentialRotation::preserving_credential_state)
     }
 
     pub(super) fn rotation(
@@ -334,6 +374,7 @@ impl CredentialService {
             email: grant.email,
             plan_type: None,
             preserve_profile: true,
+            preserve_catalog_etag: Some(grant.material.registration.clone()),
             preserve_credential_state: false,
             preserve_access_token_expiry: false,
             native_refresh_plan: None,

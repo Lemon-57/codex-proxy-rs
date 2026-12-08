@@ -1,10 +1,14 @@
 //! Chat 请求到 Responses 的直接字段与内容映射
 
-use std::collections::HashSet;
+use std::collections::VecDeque;
 
 use serde_json::{Map, Value, json};
 
-use crate::chat_completions::{ChatError as RequestDecodeError, validate_request};
+use crate::chat_completions::{
+    ChatError as RequestDecodeError,
+    request::{block_text, empty_history_content, empty_history_part},
+    validate_request,
+};
 
 /// 将已验证的 Chat 正文直接转换为 Responses 请求
 pub fn convert_request(
@@ -156,45 +160,40 @@ fn web_search_tool(value: Value) -> Result<Value, RequestDecodeError> {
 fn messages(value: Value) -> Result<Vec<Value>, RequestDecodeError> {
     let messages = array(value, "messages")?;
     let mut input = Vec::with_capacity(messages.len());
-    let mut custom_calls = HashSet::new();
+    let mut pending_calls = VecDeque::new();
     for (index, value) in messages.into_iter().enumerate() {
         let path = format!("messages[{index}]");
         let mut message = object(value, &path)?;
         let role = required_string(&mut message, "role", &format!("{path}.role"), false)?;
-        let name = optional(&mut message, "name").filter(|name| name != "");
         if role == "tool" {
-            let call_id = required_string(
-                &mut message,
-                "tool_call_id",
-                &format!("{path}.tool_call_id"),
-                false,
-            )?;
+            let Some(mut item) = tool_output_identity(&message, &mut pending_calls, &input) else {
+                continue;
+            };
             let content_path = format!("{path}.content");
             let content = required(&mut message, "content", &content_path)?;
-            let output = if content.is_string() {
+            item["output"] = if content.is_string() {
                 content
             } else {
                 content_parts(content, &role, &content_path, false)?.into()
             };
-            let kind = if custom_calls.contains(&call_id) {
-                "custom_tool_call_output"
-            } else {
-                "function_call_output"
-            };
-            let mut item = json!({"type": kind, "call_id": call_id, "output": output});
-            if let Some(name) = name {
-                item["name"] = name;
+            for field in ["name", "namespace"] {
+                if let Some(value) = optional(&mut message, field).filter(|value| value != "") {
+                    string(&value, &format!("{path}.{field}"), true)?;
+                    item[field] = value;
+                }
             }
             input.push(item);
             continue;
         }
 
+        pending_calls.clear();
         let calls = optional(&mut message, "tool_calls")
             .map(|value| tool_calls(value, &format!("{path}.tool_calls")))
             .transpose()?
             .unwrap_or_default();
-        let refusal = optional(&mut message, "refusal");
-        let content = optional(&mut message, "content");
+        let refusal = optional(&mut message, "refusal").filter(|v| v != "");
+        let content =
+            optional(&mut message, "content").filter(|v| !empty_history_content(&role, v));
         let is_assistant = role == "assistant";
         let mut parts = content
             .map(|value| content_parts(value, &role, &format!("{path}.content"), is_assistant))
@@ -214,16 +213,44 @@ fn messages(value: Value) -> Result<Vec<Value>, RequestDecodeError> {
             input.push(item);
         }
         for call in calls {
-            let id = string(&call["call_id"], &format!("{path}.tool_calls.id"), false)?.to_owned();
-            if call["type"] == "custom_tool_call" {
-                custom_calls.insert(id);
-            } else {
-                custom_calls.remove(&id);
-            }
+            pending_calls.push_back(input.len());
             input.push(call);
         }
     }
+    if input.is_empty() {
+        return Err(RequestDecodeError::EmptyField {
+            field: "messages".into(),
+        });
+    }
     Ok(input)
+}
+
+fn tool_output_identity(
+    message: &Map<String, Value>,
+    pending_calls: &mut VecDeque<usize>,
+    input: &[Value],
+) -> Option<Value> {
+    let call_id = message.get("tool_call_id").and_then(Value::as_str);
+    // 具名独立输出有自己的身份，不占用当前批次的调用
+    if call_id.is_none() && message.get("name").is_some_and(Value::is_string) {
+        return Some(json!({"type": "function_call_output"}));
+    }
+    let index = match call_id {
+        Some(id) => {
+            let position = pending_calls
+                .iter()
+                .position(|&i| input[i]["call_id"] == id)?;
+            pending_calls.remove(position)?
+        }
+        None => pending_calls.pop_front()?,
+    };
+    let call = &input[index];
+    let kind = if call["type"] == "custom_tool_call" {
+        "custom_tool_call_output"
+    } else {
+        "function_call_output"
+    };
+    Some(json!({"type": kind, "call_id": call["call_id"]}))
 }
 
 fn content_parts(
@@ -233,20 +260,23 @@ fn content_parts(
     is_assistant: bool,
 ) -> Result<Vec<Value>, RequestDecodeError> {
     let parts = match value {
-        Value::String(text) => return Ok(vec![text_part(text, is_assistant)]),
+        Value::String(text) => return Ok(vec![text_part(&text, is_assistant)]),
         Value::Array(parts) => parts,
         _ => return Err(invalid_type(path, "a string or an array")),
     };
     let mut result = Vec::with_capacity(parts.len());
-    for (index, value) in parts.into_iter().enumerate() {
+    for (index, value) in parts
+        .into_iter()
+        .enumerate()
+        .filter(|(_, part)| !empty_history_part(role, part))
+    {
         let path = format!("{path}[{index}]");
         let mut part = object(value, &path)?;
         let kind = required_string(&mut part, "type", &format!("{path}.type"), false)?;
         let mut converted = match kind.as_str() {
-            "text" | "input_text" | "output_text" => text_part(
-                required_string(&mut part, "text", &format!("{path}.text"), true)?,
-                is_assistant,
-            ),
+            "text" | "input_text" | "output_text" => {
+                text_part(block_text(part.get("text"), &path)?, is_assistant)
+            }
             "image_url" if matches!(role, "user" | "tool") => image_part(
                 required(&mut part, "image_url", &format!("{path}.image_url"))?,
                 &format!("{path}.image_url"),
@@ -278,7 +308,7 @@ fn content_parts(
     Ok(result)
 }
 
-fn text_part(text: String, is_assistant: bool) -> Value {
+fn text_part(text: &str, is_assistant: bool) -> Value {
     if is_assistant {
         json!({"type": "output_text", "text": text, "annotations": []})
     } else {
@@ -369,16 +399,33 @@ fn tools(value: Value) -> Result<Vec<Value>, RequestDecodeError> {
         .into_iter()
         .enumerate()
         .map(|(index, value)| {
-            let path = format!("tools[{index}]");
+            let mut path = format!("tools[{index}]");
             let mut tool = object(value, &path)?;
             let kind = required_string(&mut tool, "type", &format!("{path}.type"), false)?;
             if matches!(kind.as_str(), "function" | "custom") {
                 if let Some(nested) = optional(&mut tool, &kind) {
-                    tool = object(nested, &format!("{path}.{kind}"))?;
+                    path = format!("{path}.{kind}");
+                    tool = object(nested, &path)?;
                 }
-                if kind == "function" && tool.get("strict").is_none_or(Value::is_null) {
-                    // Chat 的缺省是宽松 schema，不能让 Responses 收紧参数合同
-                    tool.insert("strict".into(), false.into());
+                if tool.get("description") == Some(&Value::Null) {
+                    tool.remove("description");
+                }
+                if kind == "function" {
+                    if tool.get("parameters") == Some(&Value::Null) {
+                        tool.remove("parameters");
+                    }
+                    if tool.get("strict").is_none_or(Value::is_null) {
+                        // Chat 的缺省是宽松 schema，不能让 Responses 收紧参数合同
+                        tool.insert("strict".into(), false.into());
+                    }
+                } else if let Some(format) = tool.get_mut("format").and_then(Value::as_object_mut)
+                    && format.get("type").and_then(Value::as_str) == Some("grammar")
+                    && let Some(grammar) = optional(format, "grammar")
+                {
+                    // Chat 将语法嵌套在 grammar，Responses 使用同层的 syntax 和 definition
+                    let grammar = object(grammar, &format!("{path}.format.grammar"))?;
+                    format.extend(grammar);
+                    format.insert("type".into(), "grammar".into());
                 }
             }
             // hosted 工具采用原生 Responses 结构，支持范围由选中的 Provider 决定

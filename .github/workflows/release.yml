@@ -51,6 +51,8 @@ jobs:
       rust: ${{ steps.toolchains.outputs.rust }}
       rust_image: ${{ steps.toolchains.outputs.rust_image }}
       run_backend: ${{ steps.quality.outputs.run_backend }}
+      backend_source_sha: ${{ steps.quality.outputs.backend_source_sha }}
+      backend_evidence_url: ${{ steps.quality.outputs.backend_evidence_url }}
 
     steps:
       - name: Checkout
@@ -68,6 +70,7 @@ jobs:
       - name: Read release metadata and seal plugin manifest
         id: version
         env:
+          GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ inputs.tag }}
         run: ruby .github/scripts/release-metadata.rb outputs "$RELEASE_TAG" >> "$GITHUB_OUTPUT"
 
@@ -97,6 +100,31 @@ jobs:
       run_backend: ${{ needs.release-info.outputs.run_backend == 'true' }}
       run_frontend: false
 
+  backend-validation:
+    name: backend-validation (${{ needs.release-info.outputs.run_backend == 'true' && 'current release' || 'reused CI' }})
+    needs: [release-info, quality]
+    if: ${{ !cancelled() && needs.release-info.result == 'success' }}
+    runs-on: ubuntu-26.04
+    timeout-minutes: 5
+    steps:
+      - name: Report backend validation evidence
+        env:
+          QUALITY_RESULT: ${{ needs.quality.result }}
+          RUN_BACKEND: ${{ needs.release-info.outputs.run_backend }}
+          SOURCE_SHA: ${{ needs.release-info.outputs.backend_source_sha }}
+          EVIDENCE_URL: ${{ needs.release-info.outputs.backend_evidence_url }}
+        run: |
+          if [ "$QUALITY_RESULT" != success ]; then
+            echo "后端质量检查未通过：$QUALITY_RESULT" | tee -a "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+          if [ "$RUN_BACKEND" = true ]; then
+            echo "后端质量检查已执行并通过，提交：\`$SOURCE_SHA\`" | tee -a "$GITHUB_STEP_SUMMARY"
+          else
+            test -n "$EVIDENCE_URL"
+            echo "后端质量检查复用 \`$SOURCE_SHA\` 的[成功 CI]($EVIDENCE_URL)；发行提交仅版本与发布说明不同" | tee -a "$GITHUB_STEP_SUMMARY"
+          fi
+
   windows:
     needs: release-info
     name: windows-tests (${{ matrix.arch }})
@@ -124,7 +152,7 @@ jobs:
           cache-bin: false
           save-if: ${{ github.event_name != 'pull_request' }}
       - name: Setup nextest
-        uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
+        uses: taiki-e/install-action@b581dad4aab2de49d9f6c9a8dfadeeef765c8960 # v2.90.13
         with:
           tool: cargo-nextest@0.9.143
           fallback: none
@@ -411,7 +439,7 @@ jobs:
       group: release-publication
       queue: max
     # 产物准备可与测试重叠，版本标签和 GitHub Release 必须等全部质量与镜像验证通过
-    needs: [release-info, quality, windows, security, package-assets, build-docker-image]
+    needs: [release-info, backend-validation, windows, security, package-assets, build-docker-image]
     runs-on: ubuntu-26.04
     timeout-minutes: 20
     permissions:
@@ -522,6 +550,8 @@ jobs:
       - name: Prepare release notes
         shell: bash
         env:
+          PREVIOUS_TAG: ${{ needs.release-info.outputs.previous_tag }}
+          RELEASE_TAG: ${{ needs.release-info.outputs.tag }}
           BUILD_TYPE: ${{ needs.release-info.outputs.build_type }}
           INSTALLATION_NOTES: |
             ## Linux 一键安装（Docker Compose）
@@ -537,7 +567,12 @@ jobs:
         run: |
           ruby <<'RUBY'
           notes = File.readlines('release/notes.md').drop(1).join.strip
-          notes += "\n\n#{ENV.fetch('INSTALLATION_NOTES').strip}" unless ENV.fetch('BUILD_TYPE') == 'experimental'
+          unless ENV.fetch('BUILD_TYPE') == 'experimental'
+            notes += "\n\n#{ENV.fetch('INSTALLATION_NOTES').strip}"
+            if ENV.fetch('PREVIOUS_TAG').empty?
+              notes += "\n\n**Full Changelog**: https://github.com/#{ENV.fetch('GITHUB_REPOSITORY')}/commits/#{ENV.fetch('RELEASE_TAG')}"
+            end
+          end
           output = File.join(ENV.fetch('RUNNER_TEMP'), 'release-notes.md')
           File.write(output, "#{notes}\n")
           RUBY
@@ -549,10 +584,10 @@ jobs:
 
       - name: Upload GitHub Release assets
         id: release
-        uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3 # v3.0.4
+        uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3.0.5
         with:
           tag_name: ${{ needs.release-info.outputs.tag }}
-          generate_release_notes: ${{ needs.release-info.outputs.build_type != 'experimental' }}
+          generate_release_notes: ${{ needs.release-info.outputs.build_type != 'experimental' && needs.release-info.outputs.previous_tag != '' }}
           previous_tag: ${{ needs.release-info.outputs.previous_tag }}
           prerelease: ${{ needs.release-info.outputs.prerelease == 'true' }}
           # action 保留已公开 Release 的状态，新 Release 上传完成后仍保持草稿

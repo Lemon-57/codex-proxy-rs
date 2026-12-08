@@ -115,7 +115,15 @@ fn native_search_helper_routes_only_to_each_authorized_accounts_own_target() {
                 ProviderModel::new(
                     provider.clone(),
                     UpstreamModelId::new("search-helper").unwrap(),
-                    caps().with_generation_protocol(same_name_protocol),
+                    ModelCapabilities::from_operation_accounts(
+                        [(
+                            OperationKind::Generate,
+                            [ProviderAccountId::new("acct_first").unwrap()].into(),
+                        )]
+                        .into(),
+                        None,
+                    )
+                    .with_generation_protocol(same_name_protocol),
                 ),
             ],
             vec![],
@@ -158,6 +166,15 @@ fn native_search_helper_routes_only_to_each_authorized_accounts_own_target() {
         route("openai", BTreeMap::new(), scope.clone()),
         Err(RoutingError::WebSearchUnavailable)
     ));
+    let second_only = Arc::new(scope.restricted_to(
+        &Default::default(),
+        &[ProviderAccountId::new("acct_second").unwrap()].into(),
+    ));
+    let next = route("genai", targets.clone(), second_only).unwrap();
+    assert_eq!(
+        next.candidates()[0].upstream_model().unwrap().as_str(),
+        "search-b"
+    );
     assert!(matches!(
         route("genai", targets, scope),
         Err(RoutingError::GroupModelDenied)
@@ -212,14 +229,16 @@ fn reasoning_groups_resolve_before_account_and_group_model_policies() {
         )
         .unwrap(),
     ));
+    let genai = |caps: ModelCapabilities| {
+        caps.with_generation_protocol("genai")
+            .with_translated_generation_protocols(["openai"])
+            .with_upstream_feature_validation()
+    };
     let caps = || {
-        ModelCapabilities::new(
+        genai(ModelCapabilities::new(
             BTreeSet::from([OperationKind::Generate, OperationKind::CountTokens]),
             None,
-        )
-        .with_generation_protocol("genai")
-        .with_translated_generation_protocols(["openai"])
-        .with_upstream_feature_validation()
+        ))
     };
     let variants = BTreeMap::from_iter(["medium", "high"].map(|level| {
         (
@@ -293,7 +312,17 @@ fn reasoning_groups_resolve_before_account_and_group_model_policies() {
             ProviderModel::new(
                 provider.clone(),
                 UpstreamModelId::new("family-high").unwrap(),
-                caps().with_account_metadata(BTreeMap::from([
+                genai(ModelCapabilities::from_operation_accounts(
+                    BTreeMap::from([
+                        (
+                            OperationKind::Generate,
+                            [declared.clone(), high_only.clone()].into(),
+                        ),
+                        (OperationKind::CountTokens, [declared.clone()].into()),
+                    ]),
+                    None,
+                ))
+                .with_account_metadata(BTreeMap::from([
                     (declared.clone(), AccountModelMetadata::default()),
                     (
                         high_only.clone(),
@@ -428,12 +457,37 @@ fn reasoning_groups_resolve_before_account_and_group_model_policies() {
     assert!(target.account_scope().allows(&declared));
     assert!(!target.account_scope().allows(&other));
     assert!(!target.account_scope().allows(&high_only));
-    let only_high_scope = all.restricted_to(&BTreeSet::new(), &BTreeSet::from([high_only]));
+    let only_high_scope =
+        Arc::new(all.restricted_to(&BTreeSet::new(), &BTreeSet::from([high_only])));
+    let high_model = UpstreamModelId::new("family-high").unwrap();
+    for (count, supported) in [(false, true), (true, false)] {
+        let request = operation("", count);
+        let listed = snapshot.public_models_for_operation(&only_high_scope, &request);
+        for name in ["family", "family-high", "alias"] {
+            assert_eq!(
+                listed.contains(&PublicModelId::new(name).unwrap()),
+                supported,
+                "{name} {count}"
+            );
+        }
+        assert_eq!(
+            snapshot
+                .plan_provider_endpoint(
+                    &provider,
+                    Some(&high_model),
+                    &request,
+                    only_high_scope.clone(),
+                    &Default::default()
+                )
+                .is_ok(),
+            supported
+        );
+    }
     assert!(matches!(
         snapshot.plan(
             &base,
             &native_search,
-            Arc::new(only_high_scope.clone()),
+            only_high_scope.clone(),
             &RoutingContext::default()
         ),
         Err(RoutingError::WebSearchUnavailable)
@@ -731,7 +785,7 @@ fn same_name_native_and_adapted_sources_keep_account_capabilities_separate() {
         operation::{Feature, GenerateRequest, Operation, ProtocolPayload},
         routing::{ContributedModel, SupportLevel},
     };
-    struct Catalog;
+    struct Catalog(ModelCapabilities);
     impl ProviderCatalogPort for Catalog {
         fn catalog_generations(&self) -> BTreeMap<ProviderKind, ProviderCatalogGeneration> {
             [(
@@ -749,7 +803,9 @@ fn same_name_native_and_adapted_sources_keep_account_capabilities_separate() {
                 Ok(vec![
                     ProviderModelCapabilities::new(
                         UpstreamModelId::new("shared-model").unwrap(),
-                        super::capabilities().with_feature(Feature::Tools, SupportLevel::Native),
+                        self.0
+                            .clone()
+                            .with_feature(Feature::Tools, SupportLevel::Native),
                     )
                     .with_catalog_accounts([ProviderAccountId::new("acct_a").unwrap()].into())
                     .with_presentation(ModelPresentation::new(Some("Native".into()), None)),
@@ -796,14 +852,17 @@ fn same_name_native_and_adapted_sources_keep_account_capabilities_separate() {
             .collect(),
         vec![],
     );
-    let native = block_on(
-        RuntimeSnapshotCompiler::new(
-            Arc::new(TestSnapshotStore::new(Ok(facts))),
-            Arc::new(Catalog),
+    let load_native = |capabilities| {
+        block_on(
+            RuntimeSnapshotCompiler::new(
+                Arc::new(TestSnapshotStore::new(Ok(facts.clone()))),
+                Arc::new(Catalog(capabilities)),
+            )
+            .compile(),
         )
-        .compile(),
-    )
-    .unwrap();
+        .unwrap()
+    };
+    let native = load_native(super::capabilities());
     let scope = native.all_account_scope();
     let b_only = Arc::new(scope.restricted_to(&Default::default(), &[b.clone()].into()));
     assert!(native.public_models_for_scope(&b_only).is_empty());
@@ -823,6 +882,24 @@ fn same_name_native_and_adapted_sources_keep_account_capabilities_separate() {
             .candidates()[0]
             .account_scope()
             .allows(&b)
+    );
+    let native = load_native(ModelCapabilities::from_operation_accounts(
+        [(
+            OperationKind::Generate,
+            [ProviderAccountId::new("acct_a").unwrap()].into(),
+        )]
+        .into(),
+        None,
+    ));
+    assert!(
+        native
+            .plan(
+                &id,
+                &super::operation(),
+                b_only.clone(),
+                &Default::default()
+            )
+            .is_err()
     );
     let snapshot = native.with_extensions(Some(ExtensionSetReference::new(
         ExtensionSetId::new("adapted".into()).unwrap(),
@@ -1064,7 +1141,10 @@ fn compile_aliases(
 
 #[test]
 fn contributed_alias_uses_the_same_target_for_listing_profiles_and_routing() {
-    let snapshot = compile_aliases(vec![alias("plugin-model", "upstream-model")]).unwrap();
+    let mut shadowed = alias("plugin-model", "unrelated-model");
+    shadowed.provider = ProviderKind::new("other").unwrap();
+    let snapshot =
+        compile_aliases(vec![alias("plugin-model", "upstream-model"), shadowed]).unwrap();
     let model = PublicModelId::new("plugin-model").unwrap();
     let provider = ProviderKind::new("alpha").unwrap();
     assert!(
@@ -2758,7 +2838,7 @@ fn decompression_setting_should_validate_and_remain_frozen_across_publication() 
 }
 
 #[test]
-fn fast_mode_merges_only_bound_groups_without_changing_account_scope() {
+fn fast_mode_merges_only_enabled_bound_groups_of_the_selected_account() {
     use gateway_core::account::ProviderAccountId;
     use gateway_core::routing::AccountGroupId;
     for (mode, other_mode, expected) in [
@@ -2789,6 +2869,8 @@ fn fast_mode_merges_only_bound_groups_without_changing_account_scope() {
                 let open_group_id =
                     AccountGroupId::new("grp_00000000000000000000000000000002").unwrap();
                 let account_id = ProviderAccountId::new("acct_fast_policy").unwrap();
+                let first_account = ProviderAccountId::new("acct_first_group").unwrap();
+                let second_account = ProviderAccountId::new("acct_second_group").unwrap();
                 let facts = SnapshotFacts::new(
                     revision(1),
                     revision(1),
@@ -2817,11 +2899,19 @@ fn fast_mode_merges_only_bound_groups_without_changing_account_scope() {
                         )
                         .with_fast_mode(other_mode),
                     ],
-                    vec![SnapshotProviderAccountFacts::new(
-                        account_id.clone(),
-                        "alpha",
-                    )],
+                    [&account_id, &first_account, &second_account]
+                        .into_iter()
+                        .map(|id| SnapshotProviderAccountFacts::new(id.clone(), "alpha"))
+                        .collect(),
                     vec![
+                        SnapshotAccountGroupMemberFacts::new(
+                            group_id.clone(),
+                            first_account.clone(),
+                        ),
+                        SnapshotAccountGroupMemberFacts::new(
+                            open_group_id.clone(),
+                            second_account.clone(),
+                        ),
                         SnapshotAccountGroupMemberFacts::new(group_id, account_id.clone()),
                         SnapshotAccountGroupMemberFacts::new(open_group_id, account_id.clone()),
                     ],
@@ -2849,13 +2939,96 @@ fn fast_mode_merges_only_bound_groups_without_changing_account_scope() {
                         &Default::default(),
                     )
                     .unwrap();
+                for (account, effective) in [
+                    (
+                        &account_id,
+                        if group_enabled { expected } else { other_mode },
+                    ),
+                    (
+                        &first_account,
+                        if group_enabled {
+                            mode
+                        } else {
+                            FastMode::Default
+                        },
+                    ),
+                    (&second_account, other_mode),
+                ] {
+                    assert_eq!(
+                        plan.account_scope()
+                            .fast_mode_for_account(account, "public-model"),
+                        if bound { effective } else { FastMode::Default },
+                        "account={account}, mode={mode:?}, other={other_mode:?}, enabled={group_enabled}, bound={bound}"
+                    );
+                }
                 assert_eq!(
-                    plan.fast_mode(),
-                    if bound { expected } else { FastMode::Default },
-                    "mode={mode:?}, other={other_mode:?}, enabled={group_enabled}, bound={bound}"
+                    plan.account_scope().allows(&first_account),
+                    !bound || group_enabled
                 );
             }
         }
+    }
+}
+
+#[test]
+fn fast_mode_ignores_unbound_groups_and_groups_that_deny_the_model() {
+    use gateway_core::account::{AccountModelAccess, AccountModelAccessMode, ProviderAccountId};
+    use gateway_core::routing::AccountGroupId;
+
+    let group = |id| AccountGroupId::new(format!("grp_{id:032x}")).unwrap();
+    let account = ProviderAccountId::new("acct_model_fast").unwrap();
+    let facts = SnapshotFacts::new(
+        revision(1),
+        revision(1),
+        SettingsValues::new(3, "smart", BTreeMap::new(), None, None),
+        vec![SnapshotClientPolicyFacts::new(
+            ClientApiKeyId::new("key_model_fast").unwrap(),
+            PlaintextClientApiKey::new("fixture-model-fast").unwrap(),
+            vec![group(1), group(2)],
+            RateLimits::unlimited(),
+        )],
+        vec![
+            SnapshotAccountGroupFacts::new(group(1), "Fast".into(), true)
+                .with_fast_mode(FastMode::Enabled)
+                .with_model_access(
+                    AccountModelAccess::new(
+                        AccountModelAccessMode::Allowlist,
+                        vec!["fast-model".into()],
+                    )
+                    .unwrap(),
+                ),
+            SnapshotAccountGroupFacts::new(group(2), "Standard".into(), true)
+                .with_fast_mode(FastMode::Disabled)
+                .with_model_access(
+                    AccountModelAccess::new(
+                        AccountModelAccessMode::Denylist,
+                        vec!["fast-model".into()],
+                    )
+                    .unwrap(),
+                ),
+            SnapshotAccountGroupFacts::new(group(3), "Unbound".into(), true)
+                .with_fast_mode(FastMode::Disabled),
+        ],
+        vec![SnapshotProviderAccountFacts::new(account.clone(), "alpha")],
+        (1..=3)
+            .map(|id| SnapshotAccountGroupMemberFacts::new(group(id), account.clone()))
+            .collect(),
+    );
+    let snapshot = block_on(
+        RuntimeSnapshotCompiler::new(
+            Arc::new(TestSnapshotStore::new(Ok(facts))),
+            Arc::new(TestCatalog::Unavailable),
+        )
+        .compile(),
+    )
+    .unwrap();
+    let scope = snapshot.client_policies().next().unwrap().account_scope();
+    for (model, expected) in [
+        ("fast-model", FastMode::Enabled),
+        ("standard-model", FastMode::Disabled),
+    ] {
+        assert!(scope.allows_model(&account, model));
+        assert_eq!(scope.fast_mode_for_account(&account, model), expected);
     }
 }
 

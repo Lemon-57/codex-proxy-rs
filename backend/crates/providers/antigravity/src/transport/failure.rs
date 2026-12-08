@@ -2,10 +2,11 @@
 
 use gateway_core::{
     error::{
-        ClientVisibleUpstreamError, GatewayError, ProviderDiagnostic, ProviderError,
-        ProviderErrorKind as Kind, RawUpstreamError,
+        ClientVisibleUpstreamError, ClientVisibleUpstreamResponse, GatewayError,
+        OpaqueUpstreamValue, ProviderDiagnostic, ProviderError, ProviderErrorKind as Kind,
+        RawUpstreamError,
     },
-    upstream::UpstreamSendState,
+    upstream::{UpstreamFailureFields, UpstreamSendState},
 };
 use reqwest::{Response, StatusCode};
 use serde_json::Value;
@@ -43,27 +44,92 @@ fn status_kind(status: StatusCode) -> Kind {
         _ => Kind::Protocol,
     }
 }
-pub(super) fn body_error(
+pub(super) fn body_error(status: Option<u16>, body: &str, token: &str) -> ProviderError {
+    parse_body_error(status, body, token, None, true, false)
+}
+
+pub(super) fn stream_body_error(
     status: Option<u16>,
     body: &str,
     token: &str,
     has_retry_after_header: bool,
     header_retry_after: Option<Duration>,
-    allow_in_stream_bare_429: bool,
+    allow_bare_429: bool,
 ) -> ProviderError {
-    let status = status.and_then(|code| StatusCode::from_u16(code).ok());
-    let mut error = sent(status.map_or(Kind::Unavailable, status_kind));
-    if let Some(status) = status {
-        error = error.with_status(status.as_u16());
+    parse_body_error(
+        status,
+        body,
+        token,
+        header_retry_after,
+        true,
+        allow_bare_429 && !has_retry_after_header,
+    )
+}
+
+fn parse_body_error(
+    status: Option<u16>,
+    body: &str,
+    token: &str,
+    header_retry_after: Option<Duration>,
+    complete: bool,
+    allow_bare_429: bool,
+) -> ProviderError {
+    let document = (complete && body.len() <= MAX_ERROR_BYTES)
+        .then(|| serde_json::from_str::<Value>(body).ok())
+        .flatten();
+    let failure = document
+        .as_ref()
+        .and_then(google_error)
+        .filter(|error| error.is_object());
+    let info = failure.and_then(error_info);
+    let status = status
+        .filter(|code| (400..=599).contains(code))
+        .or_else(|| failure.and_then(rpc_status))
+        .or_else(|| status.filter(|code| (300..400).contains(code)));
+    let mut kind = status
+        .and_then(|code| StatusCode::from_u16(code).ok())
+        .map_or(Kind::Unavailable, status_kind);
+    match (status, info.and_then(|info| info["reason"].as_str())) {
+        (Some(503), Some("MODEL_CAPACITY_EXHAUSTED")) => {
+            kind = Kind::UpstreamCapacityUnavailable;
+        }
+        (
+            Some(429),
+            Some(
+                "QUOTA_EXHAUSTED"
+                | "QUOTA_ENDPOINT_EXHAUSTED"
+                | "QUOTA_PRODUCT_EXHAUSTED"
+                | "QUOTA_RECIPE_EXHAUSTED",
+            ),
+        ) => kind = Kind::QuotaExhausted,
+        _ => {}
     }
-    if let Some(delay) = header_retry_after {
+    let fields = UpstreamFailureFields {
+        status,
+        code: None,
+        error_type: None,
+        message: None,
+    };
+    let mut error = sent(kind).with_upstream_failure_fields(fields);
+    if let Some(status) = status {
+        error = error.with_status(status);
+    }
+    let body_delay = failure.and_then(retry_info);
+    let quota_delay = if kind == Kind::QuotaExhausted {
+        info.and_then(quota_reset_after)
+    } else if body_delay.is_none() {
+        failure.and_then(legacy_quota_delay)
+    } else {
+        None
+    };
+    if let Some(delay) = header_retry_after.max(body_delay).max(quota_delay) {
         error = error.with_retry_after(delay);
     }
-    let redacted = !token.is_empty() && body.contains(token);
-    let error = attach_body(error, body, token, true);
-    if allow_in_stream_bare_429
-        && !has_retry_after_header
-        && !redacted
+    let error = attach_body(error, body, token, complete, failure, info);
+    if allow_bare_429
+        && error
+            .raw_upstream_error()
+            .is_some_and(RawUpstreamError::is_complete)
         && matches_exact_bare_generic_429(&error, body)
     {
         error
@@ -84,18 +150,15 @@ pub(crate) fn local_guard_429(retry_after: Duration) -> ProviderError {
     })
     .to_string();
     // 本地护栏未接触上游：不得写入 upstream_status，客户端 429 由下方可见响应与 Kind 共同保证
-    let mut error = unsent(Kind::RateLimited)
+    unsent(Kind::RateLimited)
         .with_retry_after(retry_after)
         .with_retry_prohibited()
-        .with_refusal_origin("local_guard");
-    error = error.with_client_visible_upstream_response(
-        gateway_core::error::ClientVisibleUpstreamResponse::new(
+        .with_refusal_origin("local_guard")
+        .with_client_visible_upstream_response(ClientVisibleUpstreamResponse::new(
             429,
             Some(b"application/json".to_vec()),
             bytes::Bytes::from(body),
-        ),
-    );
-    error
+        ))
 }
 
 /// 本地内容级护栏签发的拒绝：未发送上游，不得计入账号反馈或冷却
@@ -106,7 +169,8 @@ pub(crate) fn is_local_guard_refusal(error: &ProviderError) -> bool {
 }
 
 pub(crate) fn is_bare_generic_429(error: &ProviderError) -> bool {
-    error.retry_is_prohibited()
+    error.refusal_origin() == Some("upstream_bare_429")
+        && error.retry_is_prohibited()
         && error.kind() == Kind::RateLimited
         && error.upstream_status() == Some(429)
 }
@@ -196,20 +260,35 @@ fn matches_exact_bare_generic_429(error: &ProviderError, body: &str) -> bool {
     }
     true
 }
-fn attach_body(error: ProviderError, body: &str, token: &str, complete: bool) -> ProviderError {
-    let error = if let Some(delay) = retry_info(body) {
-        let delay = error
-            .retry_after()
-            .map_or(delay, |header| header.max(delay));
-        error.with_retry_after(delay)
-    } else {
-        error
-    };
+fn attach_body(
+    mut error: ProviderError,
+    body: &str,
+    token: &str,
+    complete: bool,
+    failure: Option<&Value>,
+    info: Option<&Value>,
+) -> ProviderError {
     if !token.is_empty() && body.contains(token) {
         return error.redact_sensitive_context(body);
     }
     if body.is_empty() {
         return error;
+    }
+    if let Some(failure) = failure {
+        let code = info
+            .and_then(|info| info["reason"].as_str())
+            .map(str::to_owned)
+            .or_else(|| failure["code"].as_u64().map(|code| code.to_string()));
+        let status = error.upstream_status();
+        error = error.with_upstream_failure_fields(UpstreamFailureFields {
+            status,
+            code: code.clone(),
+            error_type: failure["status"].as_str().map(str::to_owned),
+            message: failure["message"].as_str().map(str::to_owned),
+        });
+        if let Some(code) = code {
+            error = error.with_upstream_code(OpaqueUpstreamValue::new(code));
+        }
     }
     let end = body.floor_char_boundary(MAX_ERROR_BYTES.min(body.len()));
     let text = if end < body.len() {
@@ -218,6 +297,7 @@ fn attach_body(error: ProviderError, body: &str, token: &str, complete: bool) ->
         body.to_owned()
     };
     let error = if error.upstream_status() == Some(400)
+        && complete
         && end == body.len()
         && unsupported_tool_schema(body)
     {
@@ -289,24 +369,32 @@ fn unsupported_tool_schema(body: &str) -> bool {
 }
 
 /// 连接测试只取 Google 的错误字段，验证链接和其他 metadata 留在受控详情中
-pub(crate) fn connection_test_error(error: ProviderError, token: &str) -> ProviderError {
-    let Some(document) = error
+pub(crate) fn connection_test_error(error: ProviderError, secrets: &[&str]) -> ProviderError {
+    match client_error_details(&error, secrets) {
+        Some(detail) => error.with_client_visible_upstream_error(detail),
+        None => error,
+    }
+}
+
+fn client_error_details(
+    error: &ProviderError,
+    secrets: &[&str],
+) -> Option<ClientVisibleUpstreamError> {
+    let document = error
         .raw_upstream_error()
-        .and_then(|raw| serde_json::from_str::<Value>(raw.as_str()).ok())
-    else {
-        return error;
-    };
-    let Some(failure) = google_error(&document) else {
-        return error;
-    };
-    let info = google_error_detail(failure, "type.googleapis.com/google.rpc.ErrorInfo");
+        .filter(|raw| raw.is_complete())
+        .and_then(|raw| serde_json::from_str::<Value>(raw.as_str()).ok())?;
+    let failure = google_error(&document)?;
+    let info = error_info(failure);
     let safe_text = |value: &Value| {
         value
             .as_str()
             .filter(|s| {
                 !s.trim().is_empty()
                     && !s.contains("://")
-                    && (token.is_empty() || !s.contains(token))
+                    && !secrets
+                        .iter()
+                        .any(|secret| !secret.is_empty() && s.contains(secret))
             })
             .map(str::to_owned)
     };
@@ -316,22 +404,225 @@ pub(crate) fn connection_test_error(error: ProviderError, token: &str) -> Provid
         .and_then(|detail| safe_text(&detail["metadata"]["validation_error_message"]))
         .or_else(|| safe_text(&failure["message"]));
     if code.is_none() && error_type.is_none() && message.is_none() {
-        return error;
+        return None;
     }
-    let message = message.unwrap_or_else(|| {
-        GatewayError::from_provider(&error)
-            .safe_message()
-            .to_owned()
-    });
-    error.with_client_visible_upstream_error(ClientVisibleUpstreamError::new(
-        message, code, error_type,
-    ))
+    let message =
+        message.unwrap_or_else(|| GatewayError::from_provider(error).safe_message().to_owned());
+    Some(ClientVisibleUpstreamError::new(message, code, error_type))
 }
 
 pub(super) fn google_error(document: &Value) -> Option<&Value> {
     document
         .get("error")
         .or_else(|| document.pointer("/response/error"))
+}
+
+fn error_info(error: &Value) -> Option<&Value> {
+    error
+        .get("details")?
+        .as_array()?
+        .iter()
+        .filter(|detail| {
+            detail["@type"] == "type.googleapis.com/google.rpc.ErrorInfo"
+                && detail["reason"]
+                    .as_str()
+                    .is_some_and(|reason| !reason.is_empty())
+        })
+        .max_by_key(|detail| {
+            let reason = detail["reason"].as_str().unwrap_or_default();
+            match account_rejection_reason(reason) {
+                Some(AccountRejection::Banned) => 4,
+                Some(AccountRejection::VerificationRequired) => 3,
+                None if request_rejection(reason) => 2,
+                None => 1,
+            }
+        })
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum AccountRejection {
+    VerificationRequired,
+    Banned,
+}
+
+pub(crate) fn account_rejection(error: &ProviderError) -> Option<AccountRejection> {
+    if error.send_state() != UpstreamSendState::Sent || error.upstream_status() != Some(403) {
+        return None;
+    }
+    account_rejection_reason(error.upstream_code()?.as_str())
+}
+
+fn account_rejection_reason(reason: &str) -> Option<AccountRejection> {
+    match reason {
+        "VALIDATION_REQUIRED" => Some(AccountRejection::VerificationRequired),
+        "TOS_VIOLATION"
+        | "WORKSPACE_TOS_VIOLATION_CONTACT_SUPPORT"
+        | "ACCOUNT_SUSPENDED"
+        | "ACCOUNT_DISABLED"
+        | "USER_SUSPENDED"
+        | "USER_DISABLED" => Some(AccountRejection::Banned),
+        _ => None,
+    }
+}
+
+pub(crate) fn is_request_rejection(error: &ProviderError) -> bool {
+    error.upstream_status() == Some(403)
+        && error
+            .upstream_code()
+            .is_some_and(|code| request_rejection(code.as_str()))
+}
+
+fn request_rejection(reason: &str) -> bool {
+    matches!(
+        reason,
+        "AI_POLICY_REQUIRED"
+            | "AI_POLICY_SOFT_BLOCK_BANNER"
+            | "AI_POLICY_SOFT_BLOCK_CLI"
+            | "UNSUPPORTED_CLIENT"
+    )
+}
+
+fn rpc_status(error: &Value) -> Option<u16> {
+    let code = error["code"].as_u64();
+    if let Some(code @ 400..=599) = code {
+        return u16::try_from(code).ok();
+    }
+    match error["status"].as_str() {
+        Some("INVALID_ARGUMENT" | "FAILED_PRECONDITION" | "OUT_OF_RANGE") => Some(400),
+        Some("UNAUTHENTICATED") => Some(401),
+        Some("PERMISSION_DENIED") => Some(403),
+        Some("NOT_FOUND") => Some(404),
+        Some("ALREADY_EXISTS" | "ABORTED") => Some(409),
+        Some("RESOURCE_EXHAUSTED") => Some(429),
+        Some("CANCELLED") => Some(499),
+        Some("UNKNOWN" | "INTERNAL" | "DATA_LOSS") => Some(500),
+        Some("UNIMPLEMENTED") => Some(501),
+        Some("UNAVAILABLE") => Some(503),
+        Some("DEADLINE_EXCEEDED") => Some(504),
+        _ => match code {
+            Some(1) => Some(499),
+            Some(2 | 13 | 15) => Some(500),
+            Some(3 | 9 | 11) => Some(400),
+            Some(4) => Some(504),
+            Some(5) => Some(404),
+            Some(6 | 10) => Some(409),
+            Some(7) => Some(403),
+            Some(8) => Some(429),
+            Some(12) => Some(501),
+            Some(14) => Some(503),
+            Some(16) => Some(401),
+            _ => None,
+        },
+    }
+}
+
+/// 模型客户端只收到协议字段，账号验证链接和其他 metadata 留在受控诊断中
+pub(crate) fn client_error(
+    error: ProviderError,
+    secrets: &[&str],
+    native: bool,
+    account_access_failure: bool,
+    client_output_started: bool,
+) -> ProviderError {
+    let details = client_error_details(&error, secrets);
+    let error = if !account_access_failure && error.client_visible_upstream_error().is_none() {
+        match details.as_ref() {
+            Some(detail) => error.with_client_visible_upstream_error(detail.clone()),
+            None => error,
+        }
+    } else {
+        error
+    };
+    let Some(status) = error
+        .upstream_status()
+        .filter(|status| (400..=599).contains(status))
+    else {
+        return error;
+    };
+    let gateway = GatewayError::from_provider(&error);
+    let detail = error.client_visible_upstream_error().or(details.as_ref());
+    // 账号访问失败沿用 Core 的静态文案，与换号耗尽后的兜底响应一致
+    let message = if account_access_failure {
+        gateway.safe_message()
+    } else {
+        detail.map_or(gateway.safe_message(), ClientVisibleUpstreamError::message)
+    };
+    let code = detail.and_then(ClientVisibleUpstreamError::code);
+    let body = if native {
+        let rpc = match status {
+            400 | 413 | 422 => "INVALID_ARGUMENT",
+            401 => "UNAUTHENTICATED",
+            403 => "PERMISSION_DENIED",
+            404 => "NOT_FOUND",
+            408 | 504 => "DEADLINE_EXCEEDED",
+            409 => "ABORTED",
+            429 => "RESOURCE_EXHAUSTED",
+            499 => "CANCELLED",
+            501 => "UNIMPLEMENTED",
+            502 | 503 => "UNAVAILABLE",
+            _ => "INTERNAL",
+        };
+        let mut body = serde_json::json!({"error":{"code":status,"status":rpc,"message":message}});
+        if let Some(kind) = detail.and_then(ClientVisibleUpstreamError::error_type) {
+            body["error"]["status"] = Value::String(kind.into());
+        }
+        if let Some(code) = code {
+            body["error"]["details"] = serde_json::json!([{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":code}]);
+        }
+        if let Some(delay) = error.retry_after() {
+            let detail = serde_json::json!({"@type":"type.googleapis.com/google.rpc.RetryInfo","retryDelay":format!("{}.{:09}s", delay.as_secs(), delay.subsec_nanos())});
+            let details = body["error"].as_object_mut().and_then(|error| {
+                error
+                    .entry("details")
+                    .or_insert_with(|| serde_json::json!([]))
+                    .as_array_mut()
+            });
+            if let Some(details) = details {
+                details.push(detail);
+            }
+        }
+        body
+    } else {
+        serde_json::json!({"error":{"message":message,"type":detail.and_then(ClientVisibleUpstreamError::error_type).unwrap_or("upstream_error"),"code":code}})
+    };
+    // 下游尚未提交时按健康合同返回 502，已提交时由 Core 交付原生终止帧
+    let (http_status, http_body) = if account_access_failure {
+        let body = if native {
+            serde_json::json!({"error":{"code":502,"status":"UNAVAILABLE","message":message}})
+        } else {
+            serde_json::json!({"error":{"type":"server_error","code":"upstream_unavailable","message":message}})
+        };
+        (502, body.to_string())
+    } else {
+        (status, body.to_string())
+    };
+    let mut response = ClientVisibleUpstreamResponse::new(
+        http_status,
+        Some(b"application/json".to_vec()),
+        http_body.into(),
+    );
+    if let Some(delay) = error.retry_after() {
+        let seconds = delay
+            .as_secs()
+            .saturating_add(u64::from(delay.subsec_nanos() != 0));
+        response = response.with_headers(vec![gateway_core::event::ProviderResponseHeader::new(
+            "retry-after",
+            seconds.to_string().into(),
+        )]);
+    }
+    let error = error.with_client_visible_upstream_response(response);
+    if native
+        && (!account_access_failure || client_output_started)
+        && let Ok(wire) = gateway_core::event::ProtocolWireEvent::json(
+            gateway_protocol::genai::GENAI_PROTOCOL,
+            None,
+            body,
+        )
+    {
+        return error
+            .with_atomic_client_events(vec![gateway_core::event::ProviderEvent::wire(wire)]);
+    }
+    error
 }
 
 fn google_error_detail<'a>(error: &'a Value, kind: &str) -> Option<&'a Value> {
@@ -344,42 +635,9 @@ fn google_error_detail<'a>(error: &'a Value, kind: &str) -> Option<&'a Value> {
 
 const MAX_QUOTA_RESET_COOLDOWN: Duration = Duration::from_secs(300);
 
-fn retry_info(body: &str) -> Option<Duration> {
-    let document: Value = serde_json::from_str(body).ok()?;
-    let error = google_error(&document)?;
-    if let Some(delay) = google_error_detail(error, "type.googleapis.com/google.rpc.RetryInfo")
-        .and_then(|detail| detail.get("retryDelay"))
-        .and_then(Value::as_str)
-        .and_then(parse_google_seconds)
-    {
-        return Some(delay);
-    }
-    let metadata = google_error_detail(error, "type.googleapis.com/google.rpc.ErrorInfo")
-        .and_then(|detail| detail.get("metadata"))?;
-    if let Some(delay) = metadata
-        .get("quotaResetDelay")
-        .and_then(Value::as_str)
-        .and_then(parse_go_duration)
-    {
-        return Some(delay.min(MAX_QUOTA_RESET_COOLDOWN));
-    }
-    if let Some(ts) = metadata
-        .get("quotaResetTimeStamp")
-        .and_then(Value::as_str)
-        .and_then(|raw| chrono::DateTime::parse_from_rfc3339(raw).ok())
-    {
-        let until: SystemTime = ts.into();
-        if let Ok(delay) = until.duration_since(SystemTime::now())
-            && !delay.is_zero()
-        {
-            return Some(delay.min(MAX_QUOTA_RESET_COOLDOWN));
-        }
-    }
-    None
-}
-
-fn parse_google_seconds(raw: &str) -> Option<Duration> {
-    let delay = raw.strip_suffix('s')?;
+fn retry_info(failure: &Value) -> Option<Duration> {
+    let detail = google_error_detail(failure, "type.googleapis.com/google.rpc.RetryInfo")?;
+    let delay = detail.get("retryDelay")?.as_str()?.strip_suffix('s')?;
     let (seconds, fraction) = delay.split_once('.').unwrap_or((delay, ""));
     if seconds.is_empty()
         || !seconds.bytes().all(|byte| byte.is_ascii_digit())
@@ -397,6 +655,45 @@ fn parse_google_seconds(raw: &str) -> Option<Duration> {
             .checked_mul(10_u32.pow(9 - u32::try_from(fraction.len()).ok()?))?
     };
     Some(Duration::new(seconds.parse().ok()?, nanos))
+}
+
+fn legacy_quota_delay(failure: &Value) -> Option<Duration> {
+    let detail = google_error_detail(failure, "type.googleapis.com/google.rpc.ErrorInfo")?;
+    let metadata = &detail["metadata"];
+    let delay = metadata["quotaResetDelay"]
+        .as_str()
+        .and_then(parse_go_duration)
+        .filter(|delay| !delay.is_zero())
+        .or_else(|| {
+            metadata["quotaResetTimeStamp"]
+                .as_str()
+                .and_then(|value| chrono::DateTime::parse_from_rfc3339(value).ok())
+                .and_then(|reset| {
+                    SystemTime::from(reset)
+                        .duration_since(SystemTime::now())
+                        .ok()
+                })
+                .filter(|delay| !delay.is_zero())
+        })?;
+    Some(delay.min(MAX_QUOTA_RESET_COOLDOWN))
+}
+
+/// Cloud Code 在 ErrorInfo 中给出 RFC3339 重置时刻或带时分秒单位的延迟
+fn quota_reset_after(info: &Value) -> Option<Duration> {
+    let metadata = &info["metadata"];
+    let reset = metadata["quotaResetTimeStamp"]
+        .as_str()
+        .and_then(|value| chrono::DateTime::parse_from_rfc3339(value).ok())
+        .map(|reset| {
+            SystemTime::from(reset)
+                .duration_since(SystemTime::now())
+                .unwrap_or_default()
+        });
+    reset.max(
+        metadata["quotaResetDelay"]
+            .as_str()
+            .and_then(parse_go_duration),
+    )
 }
 
 fn parse_go_duration(raw: &str) -> Option<Duration> {
@@ -445,8 +742,7 @@ fn parse_go_duration(raw: &str) -> Option<Duration> {
     }
     let secs = u64::try_from(total_nanos / 1_000_000_000).ok()?;
     let nanos = u32::try_from(total_nanos % 1_000_000_000).ok()?;
-    let duration = Duration::new(secs, nanos);
-    (!duration.is_zero()).then_some(duration)
+    Some(Duration::new(secs, nanos))
 }
 
 pub(super) fn parse_retry_after_header(
@@ -476,10 +772,6 @@ pub(super) async fn successful(
         return Ok(response);
     }
     let (has_retry_after_header, retry_after) = parse_retry_after_header(response.headers());
-    let mut error = sent(status_kind(status)).with_status(status.as_u16());
-    if let Some(delay) = retry_after {
-        error = error.with_retry_after(delay);
-    }
     let mut body = Vec::new();
     let mut truncated = false;
     let read = tokio::time::timeout(Duration::from_secs(10), async {
@@ -495,30 +787,23 @@ pub(super) async fn successful(
     })
     .await;
     let body_complete = matches!(read, Ok(Ok(()))) && !truncated;
+    let complete = body_complete && std::str::from_utf8(&body).is_ok();
+    let text = String::from_utf8_lossy(&body);
+    let mut error = parse_body_error(
+        Some(status.as_u16()),
+        if truncated { "" } else { &text },
+        token,
+        retry_after,
+        complete,
+        !has_retry_after_header,
+    );
     match read {
         Ok(Ok(())) => {}
         Ok(Err(source)) => error = error.with_source(source.without_url()),
         Err(source) => error = error.with_source(source),
     }
-    let strict_utf8 = if body_complete {
-        std::str::from_utf8(&body).ok()
-    } else {
-        None
-    };
-    let text = String::from_utf8_lossy(&body).into_owned();
     if truncated {
         return Err(error.redact_sensitive_context(&text));
     }
-    let redacted = !token.is_empty() && text.contains(token);
-    let error = attach_body(error, &text, token, strict_utf8.is_some());
-    if !has_retry_after_header
-        && !redacted
-        && strict_utf8.is_some_and(|raw| matches_exact_bare_generic_429(&error, raw))
-    {
-        Err(error
-            .with_retry_prohibited()
-            .with_refusal_origin("upstream_bare_429"))
-    } else {
-        Err(error)
-    }
+    Err(error)
 }

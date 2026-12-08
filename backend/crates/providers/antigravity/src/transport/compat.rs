@@ -59,10 +59,8 @@ pub(crate) fn should_force_upstream_sse(
                     return false;
                 }
             }
-            "toolConfig" | "tool_config" => {
-                if requests_streaming_tool_args(raw_section) {
-                    return false;
-                }
+            "toolConfig" | "tool_config" if requests_streaming_tool_args(raw_section) => {
+                return false;
             }
             _ => {}
         }

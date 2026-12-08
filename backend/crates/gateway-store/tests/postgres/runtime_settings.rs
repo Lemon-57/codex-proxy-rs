@@ -22,6 +22,7 @@ pub(super) fn settings_with_margin(refresh_margin_seconds: u64) -> RuntimeSettin
             ("grok-latest".to_owned(), "grok-4.5".to_owned()),
         ]),
         values: gateway_admin::model::settings::RuntimeSettingsValues {
+            provider_settings: Default::default(),
             openai_websocket_pool: Default::default(),
             openai_request_settings: Default::default(),
             codex_privacy_policy: Default::default(),
@@ -218,6 +219,48 @@ fn runtime_settings_require_model_when_warmup_is_enabled() {
         }
     };
     assert!(settings.validate().is_err());
+}
+
+#[tokio::test]
+async fn provider_settings_replace_only_submitted_providers() {
+    use gateway_core::provider_ports::ProviderRuntimePolicyPort;
+    let Some(database) = TestDatabase::create("provider_settings").await else {
+        return;
+    };
+    let repository = PgRuntimeSettingsRepository::new(database.pool.clone());
+    let provider = gateway_core::routing::ProviderKind::new("antigravity").unwrap();
+    assert!(
+        repository
+            .load_provider_settings(&provider)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let settings = serde_json::from_value(serde_json::json!({"backgroundRefresh": false})).unwrap();
+    let mut update = settings_with_margin(3600);
+    update
+        .values
+        .provider_settings
+        .insert(provider.clone(), settings);
+    repository.update_runtime_settings(update).await.unwrap();
+    repository
+        .update_runtime_settings(settings_with_margin(7200))
+        .await
+        .unwrap();
+    let saved = repository.load_runtime_settings().await.unwrap();
+    assert_eq!(
+        saved.values.provider_settings[&provider].expose_to_provider()["backgroundRefresh"],
+        false
+    );
+    assert_eq!(
+        repository
+            .load_provider_settings(&provider)
+            .await
+            .unwrap()
+            .as_ref(),
+        saved.values.provider_settings.get(&provider)
+    );
+    database.close().await;
 }
 
 #[tokio::test]

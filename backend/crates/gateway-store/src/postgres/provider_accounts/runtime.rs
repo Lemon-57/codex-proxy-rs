@@ -13,6 +13,40 @@ use gateway_core::{
 
 use super::ProviderAccountSummary;
 
+pub(crate) fn account_directory_projection(
+    account: &ProviderAccountSummary,
+    now: SystemTime,
+    runtime: &gateway_admin::model::accounts::AccountRuntimeSnapshot,
+) -> (
+    AccountStatusProjection,
+    Vec<gateway_core::provider_ports::ProviderScopedCooldown>,
+) {
+    let models = runtime
+        .model_cooldowns
+        .get(&account.id)
+        .into_iter()
+        .flatten()
+        .filter(|cooldown| {
+            cooldown.credential_revision().get() == account.credential_revision.get()
+                && cooldown.until() > now
+        })
+        .cloned()
+        .collect::<Vec<_>>();
+    let mut projection =
+        account_status_projection(account, now, runtime.cooldown.get(&account.id).copied());
+    // 目录汇总展示部分模型受限，不将其写入整账号 cooldown 或用于其他模型的调度
+    if !models.is_empty()
+        && matches!(
+            projection.status,
+            gateway_core::account::AccountStatus::Normal
+                | gateway_core::account::AccountStatus::QuotaPaused
+        )
+    {
+        projection.status = gateway_core::account::AccountStatus::RateLimited;
+    }
+    (projection, models)
+}
+
 #[must_use]
 pub(crate) fn account_status_projection(
     account: &ProviderAccountSummary,
@@ -80,7 +114,7 @@ pub(crate) async fn load_account_statuses<'e, E: sqlx::Executor<'e, Database = s
     use super::rows::{account_status_facts_from_row, get};
     let rows = sqlx::query(
         "select id, provider_kind, plan_type, enabled, quota_paused, concurrency_limit, credential_revision, quota_observed_at, credential_state, access_token_expires_at,
-                quota_access_state, quota_evidence, quota_access_observed_at, quota_reset_at, quota_limit_window_minutes,
+                quota_access_state, quota_evidence, quota_access_observed_at, quota_reset_at, quota_exhaustion_deadline, quota_limit_window_minutes,
                 last_error_reason, last_error_message
          from provider_accounts",
     )

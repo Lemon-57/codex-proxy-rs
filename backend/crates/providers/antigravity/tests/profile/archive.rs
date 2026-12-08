@@ -2,7 +2,7 @@
 
 use crate::profile::archive::{RemoteZip, download};
 use sha2::{Digest, Sha512};
-use std::io::Read;
+use std::io::{Read, Seek, Write};
 use wiremock::{Mock, MockServer, Request, ResponseTemplate, matchers::any};
 
 pub(super) async fn serve(body: Vec<u8>, fault: &'static str) -> MockServer {
@@ -103,14 +103,30 @@ async fn complete_download_requires_the_manifest_digest() {
     let server = serve(body.to_vec(), "").await;
     let client = reqwest::Client::new();
     let digest = hex::encode(Sha512::digest(body));
-    let file = download(&client, &server.uri(), Some(&digest))
+    let root = tempfile::tempdir().unwrap();
+    let artifact_dir = root.path().join("antigravity");
+    let file = download(&client, &server.uri(), Some(&digest), &artifact_dir)
         .await
         .unwrap();
     assert_eq!(file.metadata().unwrap().len(), body.len() as u64);
+    drop(file);
+    assert_eq!(std::fs::read_dir(&artifact_dir).unwrap().count(), 0);
+    let blocked = root.path().join("file");
+    std::fs::write(&blocked, b"").unwrap();
     assert!(
-        download(&client, &server.uri(), Some(&"0".repeat(128)))
+        download(&client, &server.uri(), Some(&digest), &blocked)
             .await
             .is_err()
+    );
+    assert!(
+        download(
+            &client,
+            &server.uri(),
+            Some(&"0".repeat(128)),
+            &artifact_dir
+        )
+        .await
+        .is_err()
     );
 }
 
@@ -121,4 +137,46 @@ fn cancelled_parser_stops_reading_its_temporary_file() {
     assert_eq!(file.read(&mut [0]).unwrap(), 0);
     drop(guard);
     assert!(file.read(&mut [0]).is_err());
+    assert!(file.rewind().is_err());
+}
+
+#[tokio::test]
+async fn large_zip_member_uses_bounded_ranges_and_streaming_inspection() {
+    let size = 16 * 1024 * 1024 + 5;
+    let mut writer = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    writer
+        .start_file(
+            "binary",
+            zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Stored),
+        )
+        .unwrap();
+    writer.write_all(&vec![37; size]).unwrap();
+    let server = serve(writer.finish().unwrap().into_inner(), "").await;
+    let client = reqwest::Client::new();
+    let zip = RemoteZip::open(&client, server.uri()).await.unwrap();
+    let count = zip
+        .inspect("binary", size as u64, |reader| {
+            std::io::copy(reader, &mut std::io::sink())
+                .map_err(|e| crate::profile::archive::invalid().with_source(e))
+        })
+        .await
+        .unwrap();
+    assert_eq!(count, size as u64);
+    let requests = server.received_requests().await.unwrap();
+    let ranges: Vec<_> = requests
+        .iter()
+        .filter_map(|request| request.headers.get("range"))
+        .collect();
+    assert_eq!(ranges.len(), 3);
+    for range in ranges {
+        let (start, end) = range
+            .to_str()
+            .unwrap()
+            .strip_prefix("bytes=")
+            .unwrap()
+            .split_once('-')
+            .unwrap();
+        assert!(end.parse::<u64>().unwrap() - start.parse::<u64>().unwrap() < 16 * 1024 * 1024);
+    }
 }

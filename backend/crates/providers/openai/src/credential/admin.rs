@@ -282,7 +282,7 @@ pub struct PreparedCodexCredentialRotation {
     refresh_guards: Option<ProviderRefreshGuards>,
 }
 
-struct ProviderRefreshGuards {
+pub(crate) struct ProviderRefreshGuards {
     _capacity: Box<dyn ProviderLeaseGuard>,
     _account: Box<dyn ProviderLeaseGuard>,
 }
@@ -864,14 +864,60 @@ impl CodexCredentialAdminService {
         self
     }
 
+    /// 调用方必须在取得租约后重新读取凭据，并让租约覆盖交换与提交
+    pub(crate) async fn acquire_refresh_guards(
+        &self,
+        account: &ProviderAccount,
+    ) -> Result<ProviderRefreshGuards, CodexCredentialAdminError> {
+        let account_id = account.id();
+        let expected_revision = account.revision();
+        let policy = self
+            .runtime_policy
+            .load_refresh_policy()
+            .await
+            .map_err(|_| CodexCredentialAdminError::RefreshUnavailable)?;
+        let capacity_guard = match self
+            .leases
+            .try_acquire(ProviderLeaseRequest::RefreshCapacity(
+                ProviderRefreshCapacityRequest::new(policy.concurrency()),
+            ))
+            .await
+            .map_err(|_| CodexCredentialAdminError::RefreshUnavailable)?
+        {
+            ProviderLeaseAcquisition::Acquired(guard) => guard,
+            ProviderLeaseAcquisition::Busy { .. } => {
+                return Err(CodexCredentialAdminError::RefreshLeaseUnavailable);
+            }
+        };
+        let account_guard = match self
+            .leases
+            .try_acquire(ProviderLeaseRequest::Refresh(
+                ProviderRefreshLeaseRequest::new(account_id.clone(), expected_revision),
+            ))
+            .await
+            .map_err(|_| CodexCredentialAdminError::RefreshUnavailable)?
+        {
+            ProviderLeaseAcquisition::Acquired(guard) => guard,
+            ProviderLeaseAcquisition::Busy { .. } => {
+                return Err(CodexCredentialAdminError::RefreshLeaseUnavailable);
+            }
+        };
+        Ok(ProviderRefreshGuards {
+            _capacity: capacity_guard,
+            _account: account_guard,
+        })
+    }
+
     /// 刷新已保存的 RT；成功轮换由 App 在同一 revision/audit 事务中提交
     pub(crate) async fn manual_refresh(
         &self,
         current: LoadedCredential,
+        guards: ProviderRefreshGuards,
         repository: &CodexCredentialRepository,
     ) -> Result<PreparedCodexCredentialRotation, CodexCredentialAdminError> {
         self.refresh_existing(
             current,
+            guards,
             ExistingRefresh::Stored(repository),
             RtProfilePolicy::MatchWorkspaceAndPlan,
         )
@@ -881,6 +927,7 @@ impl CodexCredentialAdminService {
     pub(crate) async fn replace_refresh_token(
         &self,
         current: LoadedCredential,
+        guards: ProviderRefreshGuards,
         provided: &str,
         profile_policy: RtProfilePolicy,
     ) -> Result<PreparedCodexCredentialRotation, CodexCredentialAdminError> {
@@ -897,6 +944,7 @@ impl CodexCredentialAdminService {
         }
         self.refresh_existing(
             current,
+            guards,
             ExistingRefresh::Replacement(provided),
             profile_policy,
         )
@@ -906,11 +954,11 @@ impl CodexCredentialAdminService {
     async fn refresh_existing(
         &self,
         current: LoadedCredential,
+        guards: ProviderRefreshGuards,
         source: ExistingRefresh<'_>,
         profile_policy: RtProfilePolicy,
     ) -> Result<PreparedCodexCredentialRotation, CodexCredentialAdminError> {
         let account_id = current.account.id().clone();
-        let expected_revision = current.account.revision();
         if current.account.provider().as_str() != PROVIDER_NAME {
             return Err(CodexCredentialAdminError::NotFound);
         }
@@ -945,37 +993,6 @@ impl CodexCredentialAdminService {
             )
         } else {
             None
-        };
-        let policy = self
-            .runtime_policy
-            .load_refresh_policy()
-            .await
-            .map_err(|_| CodexCredentialAdminError::RefreshUnavailable)?;
-        let capacity_guard = match self
-            .leases
-            .try_acquire(ProviderLeaseRequest::RefreshCapacity(
-                ProviderRefreshCapacityRequest::new(policy.concurrency()),
-            ))
-            .await
-            .map_err(|_| CodexCredentialAdminError::RefreshUnavailable)?
-        {
-            ProviderLeaseAcquisition::Acquired(guard) => guard,
-            ProviderLeaseAcquisition::Busy { .. } => {
-                return Err(CodexCredentialAdminError::RefreshLeaseUnavailable);
-            }
-        };
-        let account_guard = match self
-            .leases
-            .try_acquire(ProviderLeaseRequest::Refresh(
-                ProviderRefreshLeaseRequest::new(account_id.clone(), expected_revision),
-            ))
-            .await
-            .map_err(|_| CodexCredentialAdminError::RefreshUnavailable)?
-        {
-            ProviderLeaseAcquisition::Acquired(guard) => guard,
-            ProviderLeaseAcquisition::Busy { .. } => {
-                return Err(CodexCredentialAdminError::RefreshLeaseUnavailable);
-            }
         };
         let tokens = match source {
             ExistingRefresh::Stored(repository) => {
@@ -1078,10 +1095,7 @@ impl CodexCredentialAdminService {
         prepared.credential = prepared
             .credential
             .with_native_refresh_plan(native_refresh_plan);
-        prepared.refresh_guards = Some(ProviderRefreshGuards {
-            _capacity: capacity_guard,
-            _account: account_guard,
-        });
+        prepared.refresh_guards = Some(guards);
         Ok(prepared)
     }
 

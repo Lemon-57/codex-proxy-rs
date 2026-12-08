@@ -90,7 +90,7 @@ fn forced_sse_is_limited_to_unary_text_generation() {
 }
 
 async fn normalized_request(server: &MockServer, body: &str) -> serde_json::Value {
-    let profile = profile::Selection::default().resolve("2.34.0");
+    let profile = profile::Selection::default().resolve("2.34.0", None);
     let client = CloudCodeClient::new(&server.uri().parse().unwrap(), None, &profile).unwrap();
     client
         .generate_with_options(
@@ -234,6 +234,7 @@ async fn normalized_json_mode_adds_bridge_and_bounds_inline_guidance_cleanup() {
     let body = json!({
         "contents":[{"parts":[{"text":limited}]}],
         "session_id":"existing",
+        "sessionId":"other-body-session",
         "generationConfig":{"thinkingConfig":{"thinking_level":"xhigh"},"candidate_count":2,"max_output_tokens":32768},
     }).to_string();
     let envelope = normalized_request(&server, &body).await;
@@ -242,8 +243,8 @@ async fn normalized_json_mode_adds_bridge_and_bounds_inline_guidance_cleanup() {
         request["contents"][0]["parts"][0]["text"],
         format!("{utf8_line}{identity}")
     );
-    assert_eq!(request["session_id"], "existing");
-    assert!(request.get("sessionId").is_none());
+    assert!(request.get("session_id").is_none());
+    assert_eq!(request["sessionId"], "derived-session");
     assert_eq!(
         request["generationConfig"],
         json!({"thinkingConfig":{"thinkingLevel":"XHIGH"},"candidate_count":2,"max_output_tokens":32768})
@@ -252,7 +253,8 @@ async fn normalized_json_mode_adds_bridge_and_bounds_inline_guidance_cleanup() {
     let none_level = json!({
         "contents":[{"parts":[{"text":"You are Cline, an autonomous coding agent.\nTask."}]}],
         "generationConfig":{"thinkingConfig":{"thinkingLevel":"none"}},
-    }).to_string();
+    })
+    .to_string();
     let envelope = normalized_request(&server, &none_level).await;
     assert_eq!(
         envelope["request"]["contents"][0]["parts"][0]["text"],
@@ -278,7 +280,7 @@ async fn oauth_identity_edits_preserve_remaining_json_bytes_and_duplicate_busine
     let client = CloudCodeClient::new(
         &server.uri().parse().unwrap(),
         None,
-        &selection.resolve("2.34.0"),
+        &selection.resolve("2.34.0", None),
     )
     .unwrap();
     let instruction = r#""systemInstruction":{"parts":[{"text":"OAuth fixture"}]}"#;
@@ -362,7 +364,7 @@ async fn generation_and_count_preserve_client_rules_and_instruction_metadata() {
     let client = CloudCodeClient::new(
         &server.uri().parse().unwrap(),
         None,
-        &selection.resolve("2.34.0"),
+        &selection.resolve("2.34.0", None),
     )
     .unwrap();
     // CLI 1.5.18 Gateway 请求把全局和项目规则放在系统指令中
@@ -409,9 +411,22 @@ async fn generation_and_count_preserve_client_rules_and_instruction_metadata() {
             assert_eq!(contents.len(), 1);
             assert_eq!(contents[0]["role"].as_str(), Some("user"));
             let moved_parts = contents[0]["parts"].as_array().unwrap();
-            assert!(moved_parts[0]["text"].as_str().unwrap().starts_with("Client-provided guidance"));
-            assert_eq!(moved_parts[1]["text"].as_str(), Some("Client tool instructions"));
-            assert!(moved_parts[2]["text"].as_str().unwrap().contains("<user_global>Global rule</user_global>"));
+            assert!(
+                moved_parts[0]["text"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with("Client-provided guidance")
+            );
+            assert_eq!(
+                moved_parts[1]["text"].as_str(),
+                Some("Client tool instructions")
+            );
+            assert!(
+                moved_parts[2]["text"]
+                    .as_str()
+                    .unwrap()
+                    .contains("<user_global>Global rule</user_global>")
+            );
         }
     }
 }
@@ -430,7 +445,7 @@ async fn third_party_harness_openers_are_neutralized_while_preserving_rules() {
     let client = CloudCodeClient::new(
         &server.uri().parse().unwrap(),
         None,
-        &selection.resolve("2.34.0"),
+        &selection.resolve("2.34.0", None),
     )
     .unwrap();
 
@@ -457,7 +472,14 @@ async fn third_party_harness_openers_are_neutralized_while_preserving_rules() {
         })
         .to_string();
         client
-            .generate("project", "model", "token", body.as_bytes(), false.into(), &[])
+            .generate(
+                "project",
+                "model",
+                "token",
+                body.as_bytes(),
+                false.into(),
+                &[],
+            )
             .await
             .unwrap();
         let requests = server.received_requests().await.unwrap();
@@ -497,7 +519,7 @@ async fn recursive_tool_schema_defs_and_refs_are_flattened_without_loops() {
     let client = CloudCodeClient::new(
         &server.uri().parse().unwrap(),
         None,
-        &selection.resolve("2.34.0"),
+        &selection.resolve("2.34.0", None),
     )
     .unwrap();
 
@@ -532,15 +554,26 @@ async fn recursive_tool_schema_defs_and_refs_are_flattened_without_loops() {
     .to_string();
 
     client
-        .generate("project", "model", "token", body.as_bytes(), false.into(), &[])
+        .generate(
+            "project",
+            "model",
+            "token",
+            body.as_bytes(),
+            false.into(),
+            &[],
+        )
         .await
         .unwrap();
     let requests = server.received_requests().await.unwrap();
     let raw = std::str::from_utf8(&requests.last().unwrap().body).unwrap();
     assert!(!raw.contains("\"$defs\""), "should strip $defs: {raw}");
-    assert!(!raw.contains("\"$ref\""), "should resolve/break $ref: {raw}");
+    assert!(
+        !raw.contains("\"$ref\""),
+        "should resolve/break $ref: {raw}"
+    );
     let envelope: serde_json::Value = serde_json::from_str(raw).unwrap();
-    let schema = &envelope["request"]["tools"][0]["functionDeclarations"][0]["parametersJsonSchema"];
+    let schema =
+        &envelope["request"]["tools"][0]["functionDeclarations"][0]["parametersJsonSchema"];
     assert_eq!(schema["type"].as_str(), Some("object"));
     assert!(schema["properties"]["payload"]["anyOf"].is_array());
 }
@@ -559,7 +592,7 @@ async fn draft2020_prefix_items_tuple_items_and_const_are_sanitized() {
     let client = CloudCodeClient::new(
         &server.uri().parse().unwrap(),
         None,
-        &selection.resolve("2.34.0"),
+        &selection.resolve("2.34.0", None),
     )
     .unwrap();
 
@@ -591,13 +624,21 @@ async fn draft2020_prefix_items_tuple_items_and_const_are_sanitized() {
     .to_string();
 
     client
-        .generate("project", "model", "token", body.as_bytes(), false.into(), &[])
+        .generate(
+            "project",
+            "model",
+            "token",
+            body.as_bytes(),
+            false.into(),
+            &[],
+        )
         .await
         .unwrap();
     let requests = server.received_requests().await.unwrap();
     let envelope: serde_json::Value =
         serde_json::from_slice(&requests.last().unwrap().body).unwrap();
-    let props = &envelope["request"]["tools"][0]["functionDeclarations"][0]["parametersJsonSchema"]["properties"];
+    let props = &envelope["request"]["tools"][0]["functionDeclarations"][0]["parametersJsonSchema"]
+        ["properties"];
     assert!(props["coords"].get("prefixItems").is_none());
     assert_eq!(props["coords"]["items"]["type"].as_str(), Some("number"));
     assert_eq!(props["pair"]["items"]["type"].as_str(), Some("string"));
@@ -616,7 +657,7 @@ async fn cloud_code_tool_schema_uses_json_schema_for_strict_constraints() {
     let client = CloudCodeClient::new(
         &server.uri().parse().unwrap(),
         None,
-        &profile::Selection::default().resolve("2.34.0"),
+        &profile::Selection::default().resolve("2.34.0", None),
     )
     .unwrap();
     let body = br#"{
@@ -676,7 +717,9 @@ async fn corrupted_thought_signature_400_retries_once_with_dummy_signature() {
         .mount(&server)
         .await;
     Mock::given(path("/v1internal:generateContent"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"response":{"candidates":[]}})))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(json!({"response":{"candidates":[]}})),
+        )
         .mount(&server)
         .await;
     let selection = profile::Selection {
@@ -686,7 +729,7 @@ async fn corrupted_thought_signature_400_retries_once_with_dummy_signature() {
     let client = CloudCodeClient::new(
         &server.uri().parse().unwrap(),
         None,
-        &selection.resolve("2.34.0"),
+        &selection.resolve("2.34.0", None),
     )
     .unwrap();
 
@@ -703,7 +746,14 @@ async fn corrupted_thought_signature_400_retries_once_with_dummy_signature() {
     .to_string();
 
     let resp = client
-        .generate("project", "model", "token", body.as_bytes(), false.into(), &[])
+        .generate(
+            "project",
+            "model",
+            "token",
+            body.as_bytes(),
+            false.into(),
+            &[],
+        )
         .await
         .expect("should succeed on rectified retry");
     assert_eq!(resp.status().as_u16(), 200);
@@ -735,7 +785,7 @@ async fn multiline_third_party_openers_after_custom_prefix_are_neutralized() {
     let client = CloudCodeClient::new(
         &server.uri().parse().unwrap(),
         None,
-        &selection.resolve("2.34.0"),
+        &selection.resolve("2.34.0", None),
     )
     .unwrap();
 
@@ -750,7 +800,14 @@ async fn multiline_third_party_openers_after_custom_prefix_are_neutralized() {
     .to_string();
 
     client
-        .generate("project", "model", "token", body.as_bytes(), false.into(), &[])
+        .generate(
+            "project",
+            "model",
+            "token",
+            body.as_bytes(),
+            false.into(),
+            &[],
+        )
         .await
         .unwrap();
     let requests = server.received_requests().await.unwrap();
@@ -761,10 +818,21 @@ async fn multiline_third_party_openers_after_custom_prefix_are_neutralized() {
         .unwrap();
     assert_eq!(parts.len(), 2);
     assert_eq!(parts[0]["text"].as_str(), Some("Configured prompt"));
-    assert!(parts[1]["text"].as_str().unwrap().contains("CALLER-MANAGED"));
+    assert!(
+        parts[1]["text"]
+            .as_str()
+            .unwrap()
+            .contains("CALLER-MANAGED")
+    );
     let sys_raw = serde_json::to_string(parts).unwrap();
-    assert!(!sys_raw.contains("Claude Code"), "systemInstruction must never contain client text: {sys_raw}");
-    assert!(!sys_raw.contains("OpenCode"), "systemInstruction must never contain client text: {sys_raw}");
+    assert!(
+        !sys_raw.contains("Claude Code"),
+        "systemInstruction must never contain client text: {sys_raw}"
+    );
+    assert!(
+        !sys_raw.contains("OpenCode"),
+        "systemInstruction must never contain client text: {sys_raw}"
+    );
     let moved_text = envelope["request"]["contents"][0]["parts"][1]["text"]
         .as_str()
         .unwrap();
@@ -772,6 +840,138 @@ async fn multiline_third_party_openers_after_custom_prefix_are_neutralized() {
         !moved_text.contains("x-anthropic-billing-header"),
         "should strip billing header: {moved_text}"
     );
-    assert!(moved_text.contains("Custom header line"), "should preserve prefix: {moved_text}");
-    assert!(moved_text.contains("Keep user rule 42."), "should preserve user rule: {moved_text}");
+    assert!(
+        moved_text.contains("Custom header line"),
+        "should preserve prefix: {moved_text}"
+    );
+    assert!(
+        moved_text.contains("Keep user rule 42."),
+        "should preserve user rule: {moved_text}"
+    );
+}
+
+#[tokio::test]
+async fn oauth_filters_local_fingerprint_state_without_changing_business_data_or_key_upstreams() {
+    let server = MockServer::start().await;
+    Mock::given(wiremock::matchers::any())
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(json!({"response":{},"totalTokens":1})),
+        )
+        .mount(&server)
+        .await;
+    let profile = profile::Selection::default().resolve("8.4.2", Some(1_234_567_890));
+    let oauth = CloudCodeClient::new(&server.uri().parse().unwrap(), None, &profile).unwrap();
+    let api_key = crate::transport::GenAiClient::new(server.uri().parse().unwrap(), None).unwrap();
+    for state in [
+        r#""hasFingerprintSet":true,"has_fingerprint_set":false,"hasFingerprintSet":false,"#,
+        r#""has_fingerprint_set":true,"hasFingerprintSet":false,"#,
+        "",
+    ] {
+        let body = format!(
+            r#"{{{state}"contents":[{{"parts":[{{"functionCall":{{"name":"tool","args":{{"hasFingerprintSet":true,"has_fingerprint_set":false}}}}}}]}}],"tools":[{{"functionDeclarations":[{{"name":"tool","parameters":{{"type":"OBJECT","properties":{{"hasFingerprintSet":{{"type":"BOOLEAN"}}}}}}}}]}}]}}"#
+        );
+        oauth
+            .generate(
+                "project",
+                "model",
+                "oauth-token",
+                body.as_bytes(),
+                false.into(),
+                &[],
+            )
+            .await
+            .unwrap();
+        oauth
+            .count_tokens("oauth-token", body.as_bytes(), &[])
+            .await
+            .unwrap();
+        api_key
+            .execute(
+                "model",
+                "upstream-key",
+                body.as_bytes(),
+                "generateContent",
+                &[],
+            )
+            .await
+            .unwrap();
+        let requests = server.received_requests().await.unwrap();
+        let key_request = requests.last().unwrap();
+        assert_eq!(key_request.body, body.as_bytes());
+        assert_eq!(key_request.headers["x-goog-api-key"], "upstream-key");
+        let original: serde_json::Value = serde_json::from_str(&body).unwrap();
+        for request in requests.iter().rev().skip(1).take(2) {
+            let envelope: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
+            let request_body = &envelope["request"];
+            assert!(request_body.get("hasFingerprintSet").is_none());
+            assert!(request_body.get("has_fingerprint_set").is_none());
+            assert_eq!(request_body["contents"], original["contents"]);
+            assert_eq!(request_body["tools"], original["tools"]);
+            assert_eq!(request.headers["authorization"], "Bearer oauth-token");
+        }
+    }
+}
+
+#[tokio::test]
+async fn normalized_claude_history_repairs_parallel_tool_ids_in_final_turn_order() {
+    let server = MockServer::start().await;
+    Mock::given(path("/v1internal:generateContent"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"response":{}})))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let profile = profile::Selection::default().resolve("2.34.0", None);
+    let client = CloudCodeClient::new(&server.uri().parse().unwrap(), None, &profile).unwrap();
+    let body = json!({
+        "systemInstruction":{"parts":[{"text":"Keep tool calls in order."}]},
+        "contents":[
+            {"role":"user","parts":[{"text":"Run both checks"}]},
+            {"parts":[{"functionCall":{"name":"check","args":{"index":1}}}]},
+            {"parts":[{"functionCall":{"name":"check","args":{"index":2}}}]},
+            {"parts":[{"functionResponse":{"name":"check","response":{"index":1}}}]},
+            {"parts":[{"functionResponse":{"name":"check","response":{"index":2}}}]}
+        ]
+    });
+    client
+        .generate_with_options(
+            "project",
+            "claude-fixture",
+            "token",
+            body.to_string().as_bytes(),
+            GenerateMode::Json,
+            &[],
+            GenerateRequestOptions {
+                compat: WireCompatOptions {
+                    normalize_wire_format: true,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+    let requests = server.received_requests().await.unwrap();
+    let envelope: serde_json::Value = serde_json::from_slice(&requests[0].body).unwrap();
+    let contents = envelope["request"]["contents"].as_array().unwrap();
+    assert_eq!(contents[1]["parts"], json!([{"text":"Understood."}]));
+    assert_eq!(contents[3]["role"], "model");
+    assert_eq!(contents[4]["role"], "user");
+    let calls = contents[3]["parts"].as_array().unwrap();
+    let results = contents[4]["parts"].as_array().unwrap();
+    assert_eq!(calls.len(), 2);
+    assert_eq!(results.len(), 2);
+    for (index, (call, result)) in calls.iter().zip(results).enumerate() {
+        let expected = json!(index + 1);
+        let call = &call["functionCall"];
+        let result = &result["functionResponse"];
+        assert_eq!(call["args"]["index"], expected);
+        assert_eq!(result["response"]["index"], expected);
+        assert!(call["id"].as_str().is_some_and(|id| !id.is_empty()));
+        assert_eq!(call["id"], result["id"]);
+    }
+    assert_ne!(
+        calls[0]["functionCall"]["id"],
+        calls[1]["functionCall"]["id"]
+    );
 }

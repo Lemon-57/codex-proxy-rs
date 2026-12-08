@@ -369,23 +369,25 @@ async fn classified_capacity_error_without_special_code_returns_retryable_websoc
 
 #[tokio::test]
 async fn final_failure_headers_take_precedence_over_observed_opening_headers() {
-    let provider = upstream_failure(403, b"", vec![header("x-oai-request-id", b"req_final")])
-        .with_status(502)
-        .with_upstream_request_id(OpaqueUpstreamValue::new("req_stale_fact"));
-    let error = initial_error(
-        EngineError::Provider(provider),
-        vec![
-            header("x-request-id", b"req_old_opening"),
-            header("x-codex-turn-state", b"old-turn-state"),
-        ],
-    )
-    .await;
-    assert_eq!(error["status"], 403);
-    assert_eq!(error["headers"]["x-oai-request-id"], "req_final");
-    assert!(error["headers"].get("x-request-id").is_none());
-    assert!(!error.to_string().contains("req_old_opening"));
-    assert!(!error.to_string().contains("req_stale_fact"));
-    assert!(!error.to_string().contains("old-turn-state"));
+    for name in ["x-oai-request-id", "x-openai-request-id", "x-ms-request-id"] {
+        let provider = upstream_failure(403, b"", vec![header(name, b"req_final")])
+            .with_status(502)
+            .with_upstream_request_id(OpaqueUpstreamValue::new("req_stale_fact"));
+        let error = initial_error(
+            EngineError::Provider(provider),
+            vec![
+                header("x-request-id", b"req_old_opening"),
+                header("x-codex-turn-state", b"old-turn-state"),
+            ],
+        )
+        .await;
+        assert_eq!(error["status"], 403);
+        assert_eq!(error["headers"][name], "req_final");
+        assert!(error["headers"].get("x-request-id").is_none());
+        assert!(!error.to_string().contains("req_old_opening"));
+        assert!(!error.to_string().contains("req_stale_fact"));
+        assert!(!error.to_string().contains("old-turn-state"));
+    }
 }
 
 #[tokio::test]
@@ -398,6 +400,8 @@ async fn provider_failure_facts_survive_without_a_complete_http_response() {
         vec![
             header("x-request-id", b"req_old"),
             header("x-oai-request-id", b"req_old_alias"),
+            header("x-openai-request-id", b"req_old_openai"),
+            header("x-ms-request-id", b"req_old_ms"),
             header("x-codex-turn-state", b"observed-turn-state"),
         ],
     )
@@ -409,9 +413,11 @@ async fn provider_failure_facts_survive_without_a_complete_http_response() {
         "observed-turn-state"
     );
     assert!(error["headers"].get("x-oai-request-id").is_none());
+    assert!(error["headers"].get("x-openai-request-id").is_none());
+    assert!(error["headers"].get("x-ms-request-id").is_none());
     assert_eq!(
         error["error"]["message"],
-        "Upstream service is unavailable."
+        "Communication with the upstream service failed."
     );
 }
 
@@ -511,6 +517,8 @@ async fn opening_ids_stay_in_metadata_but_do_not_identify_initial_failures() {
             vec![
                 header("x-request-id", b"req_old_opening"),
                 header("x-oai-request-id", b"req_observed"),
+                header("x-openai-request-id", b"req_observed_openai"),
+                header("x-ms-request-id", b"req_observed_ms"),
                 header("x-codex-turn-state", b"observed-turn-state"),
                 header("x-future-header", b"future-value"),
             ],
@@ -525,6 +533,8 @@ async fn opening_ids_stay_in_metadata_but_do_not_identify_initial_failures() {
                 "headers": {
                     "x-request-id": "req_old_opening",
                     "x-oai-request-id": "req_observed",
+                    "x-openai-request-id": "req_observed_openai",
+                    "x-ms-request-id": "req_observed_ms",
                     "x-codex-turn-state": "observed-turn-state",
                     "x-future-header": "future-value",
                 },
@@ -544,6 +554,46 @@ async fn opening_ids_stay_in_metadata_but_do_not_identify_initial_failures() {
             })
         );
         assert_no_duplicate_failure(&mut socket).await;
+        socket.close(None).await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn metadata_prefers_readable_upstream_aliases_before_the_model_id() {
+    let cases: &[(&str, &[u8], Option<&str>)] = &[
+        ("x-oai-request-id", b"req_oai", Some("req_oai")),
+        ("X-OpenAI-Request-ID", b"req_openai", Some("req_openai")),
+        ("x-ms-request-id", b"req_ms", Some("req_ms")),
+        ("x-ms-request-id", b" \t ", None),
+        ("x-ms-request-id", b"\xc3\xa9", None),
+    ];
+    for (name, value, expected) in cases {
+        let trace = Arc::new(AtomicFailureTrace {
+            initial_errors: Mutex::new(VecDeque::from([EngineError::Deadline])),
+            ..AtomicFailureTrace::default()
+        });
+        let (mut socket, _server) = connect(
+            Arc::clone(&trace),
+            vec![header("x-request-id", b"\xff"), header(name, value)],
+        )
+        .await;
+        send_request(&mut socket).await;
+        let metadata = next_event(&mut socket).await;
+        assert_eq!(metadata["type"], "response.metadata");
+        let model_id = trace.prepared_request_id.lock().unwrap().clone().unwrap();
+        assert_eq!(
+            metadata["headers"]["x-request-id"],
+            expected.unwrap_or(&model_id)
+        );
+        assert_eq!(
+            metadata["headers"][name.to_ascii_lowercase()].as_str(),
+            *expected
+        );
+        let error = next_event(&mut socket).await;
+        assert_eq!(error["type"], "error");
+        assert_eq!(error["headers"]["x-request-id"], "req_ws_atomic");
+        assert_eq!(error["headers"]["x-gateway-request-id"], "req_ws_atomic");
+        assert!(error["headers"].get(name.to_ascii_lowercase()).is_none());
         socket.close(None).await.unwrap();
     }
 }
@@ -746,13 +796,38 @@ async fn initial_continuation_recovery_delivers_the_official_client_replay_signa
 }
 
 #[tokio::test]
-async fn locally_exhausted_account_pool_sends_one_official_usage_limit_error() {
-    let provider = ProviderError::new(
+async fn account_selection_errors_distinguish_quota_from_websocket_requirements() {
+    let exhausted = ProviderError::new(
         ProviderErrorKind::AccountPoolQuotaExhausted,
         UpstreamSendState::NotSent,
     );
-    let error = initial_error(EngineError::Provider(provider), Vec::new()).await;
-    assert_eq!(error["status"], 429);
-    assert_eq!(error["error"]["type"], "usage_limit_reached");
-    assert_eq!(error["error"]["code"], "usage_limit_reached");
+    let incompatible = ProviderError::new(
+        ProviderErrorKind::NoEligibleAccount,
+        UpstreamSendState::NotSent,
+    )
+    .with_client_visible_upstream_error(ClientVisibleUpstreamError::new(
+        "This request requires an upstream WebSocket.",
+        Some("websocket_account_unavailable".to_owned()),
+        None,
+    ));
+    for (provider, status, kind, code) in [
+        (exhausted, 429, "usage_limit_reached", "usage_limit_reached"),
+        (
+            incompatible,
+            503,
+            "server_error",
+            "websocket_account_unavailable",
+        ),
+    ] {
+        let error = initial_error(EngineError::Provider(provider), Vec::new()).await;
+        assert_eq!(error["status"], status);
+        assert_eq!(error["error"]["type"], kind);
+        assert_eq!(error["error"]["code"], code);
+        if status == 503 {
+            assert_eq!(
+                error["error"]["message"],
+                "This request requires an upstream WebSocket."
+            );
+        }
+    }
 }

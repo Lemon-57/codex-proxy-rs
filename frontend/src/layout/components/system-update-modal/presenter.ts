@@ -11,6 +11,7 @@ interface SystemUpdatePresentationInput {
   updating: boolean
   updateError: string
   needRestart: boolean
+  pendingVersion: string
   hasUpdate: boolean
   updateStreaming: boolean
   updateStreamError: string
@@ -26,9 +27,6 @@ export function resolveSystemUpdatePresentation(input: SystemUpdatePresentationI
       : input.updateStreamError
         ? t('systemUpdate.logs.disconnectedState')
         : t('systemUpdate.logs.waiting'),
-    restartButtonLabel: input.restarting
-      ? t('systemUpdate.status.restarting')
-      : t('systemUpdate.actions.restart'),
   }
 }
 
@@ -77,7 +75,9 @@ function resolveStatus(input: SystemUpdatePresentationInput) {
   if (input.needRestart || input.hasUpdate || input.updateInfo) {
     return {
       label: input.needRestart
-        ? t('systemUpdate.status.restartRequired')
+        ? input.pendingVersion
+          ? t('systemUpdate.status.pendingVersion', { version: input.pendingVersion })
+          : t('systemUpdate.status.restartRequired')
         : input.hasUpdate
           ? t('systemUpdate.status.available')
           : t('systemUpdate.status.upToDate'),

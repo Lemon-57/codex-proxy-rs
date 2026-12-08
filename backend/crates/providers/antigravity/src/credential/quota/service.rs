@@ -3,20 +3,29 @@
 use super::document::Document;
 use crate::{
     credential::catalog::CatalogService,
-    credential::{CredentialService, oauth::error},
-    transport::{CloudCodeClient, account::validation_challenge_from_error, sent},
+    credential::{Authentication, CredentialService, oauth::error},
+    transport::{
+        AccountRejection, CloudCodeClient,
+        account::validation_challenge_from_error,
+        account_rejection,
+        health::{AccountHealthFailure, HealthMarkGate, clear_health, mark_health},
+        sent,
+    },
 };
 use futures::{StreamExt, stream};
 use gateway_admin::{
-    model::provider_credentials::{AuthorizationVerificationOutcome, ProviderQuota},
+    model::provider_credentials::{
+        AuthorizationVerification, AuthorizationVerificationOutcome, ProviderQuota,
+    },
     ports::provider::{ProviderAdminError, ProviderAdminErrorKind as Kind},
 };
 use gateway_core::{
     account::{
-        AccountQuotaSignals, OpaqueProviderData, ProviderAccount, ProviderAccountId,
-        ProviderAccountStore, QuotaObservation, QuotaWriteOutcome,
+        AccountErrorReason, AccountQuotaSignals, OpaqueProviderData, ProviderAccount,
+        ProviderAccountId, ProviderAccountStore, QuotaMergeBase, QuotaObservation,
+        QuotaWriteOutcome, UpstreamConnection,
     },
-    error::ProviderErrorKind,
+    error::{ProviderError, ProviderErrorKind},
     lifecycle::CancellationToken,
     routing::ProviderKind,
     task::{ScheduledTask, WorkerCycleContext, WorkerTaskError},
@@ -29,6 +38,11 @@ use std::{
     },
     time::{Duration, SystemTime},
 };
+
+enum Observation<'a> {
+    Full(&'a Document),
+    Rejected { model: &'a str, until: SystemTime },
+}
 
 pub(crate) struct CandidateQuota {
     pub(crate) exhausted: bool,
@@ -44,7 +58,7 @@ pub(crate) struct QuotaService {
     catalog: Arc<CatalogService>,
     origin: url::Url,
     cursor: AtomicUsize,
-    health_mark_gate: crate::transport::health::HealthMarkGate,
+    health_mark_gate: HealthMarkGate,
 }
 
 impl QuotaService {
@@ -57,7 +71,10 @@ impl QuotaService {
     > {
         let authorized: BTreeMap<_, _> = accounts
             .iter()
-            .filter(|a| a.provider_kind == self.kind && a.authentication_kind == "oauth")
+            .filter(|a| {
+                a.provider_kind == self.kind
+                    && Authentication::is_direct_account_kind(&a.authentication_kind)
+            })
             .map(|a| (a.id.as_str(), a))
             .collect();
         let ids = authorized
@@ -135,15 +152,12 @@ impl QuotaService {
         }
     }
 
-    pub(crate) fn with_health_mark_gate(
-        mut self,
-        gate: crate::transport::health::HealthMarkGate,
-    ) -> Self {
+    pub(crate) fn with_health_mark_gate(mut self, gate: HealthMarkGate) -> Self {
         self.health_mark_gate = gate;
         self
     }
 
-    pub(crate) fn health_mark_gate(&self) -> &crate::transport::health::HealthMarkGate {
+    pub(crate) fn health_mark_gate(&self) -> &HealthMarkGate {
         &self.health_mark_gate
     }
 
@@ -224,14 +238,21 @@ impl QuotaService {
             .map_err(upstream)?;
         // 用查询开始时间隔离交错返回的旧结果，失败不覆盖已有快照
         let observed_at = SystemTime::now();
-        let required = async |challenge: gateway_admin::model::provider_credentials::AuthorizationVerification| {
+        let required = async |challenge: AuthorizationVerification| {
             if verify {
-                let health = crate::transport::health::AccountHealthFailure::validation(
-                    challenge.message.as_deref(), Some(&challenge.url), &material.tokens(),
+                let health = AccountHealthFailure::validation(
+                    challenge.message.as_deref(),
+                    Some(&challenge.url),
+                    &material.tokens(),
                 );
-                crate::transport::health::mark_health(
-                    self.accounts.as_ref(), &self.health_mark_gate, &current.account, health, observed_at,
-                ).await;
+                mark_health(
+                    self.accounts.as_ref(),
+                    &self.health_mark_gate,
+                    &current.account,
+                    health,
+                    observed_at,
+                )
+                .await;
             }
             AuthorizationVerificationOutcome::Required(challenge)
         };
@@ -240,94 +261,105 @@ impl QuotaService {
             .await
         {
             Ok(info) => info,
-            Err(err) => {
-                if verify && let Some(challenge) = validation_challenge_from_error(&err) {
+            Err(failure) => {
+                if verify && let Some(challenge) = validation_challenge_from_error(&failure) {
                     return Ok(required(challenge).await);
                 }
-                return Err(upstream(err));
+                self.record_query_failure(&current.account, &failure, observed_at, false)
+                    .await;
+                return Err(upstream(failure));
             }
         };
-        if verify && let Some(challenge) = info.validation_challenge() {
+        let has_project = !info.project.trim().is_empty();
+        if (verify || !has_project)
+            && let Some(challenge) = info.validation_challenge()
+        {
             return Ok(required(challenge).await);
         }
-        if info.project.trim().is_empty() {
-            if let Some(challenge) = info.validation_challenge() {
-                return Ok(required(challenge).await);
-            }
+        if !has_project {
             return Err(upstream(sent(ProviderErrorKind::Protocol)));
         }
-        let (catalog, summary) = match tokio::try_join!(
+        let (catalog, summary) = tokio::join!(
             client.catalog_for_project(&material.access_token, info.project.clone()),
             client.quota_summary(&material.access_token, &info.project),
-        ) {
-            Ok(pair) => pair,
-            Err(err) => {
-                if let Some(challenge) =
-                    validation_challenge_from_error(&err).or_else(|| info.validation_challenge())
-                {
+        );
+        let challenge = catalog
+            .as_ref()
+            .err()
+            .into_iter()
+            .chain(summary.as_ref().err())
+            .find_map(validation_challenge_from_error)
+            .or_else(|| {
+                if catalog.is_err() || summary.is_err() {
+                    info.validation_challenge()
+                } else {
+                    None
+                }
+            });
+        let records_challenge = verify && challenge.is_some();
+        let catalog = match catalog {
+            Ok(catalog) => catalog,
+            Err(failure) => {
+                self.record_query_failure(
+                    &current.account,
+                    &failure,
+                    observed_at,
+                    records_challenge,
+                )
+                .await;
+                if let Some(challenge) = challenge {
                     return Ok(required(challenge).await);
                 }
-                return Err(upstream(err));
+                return Err(upstream(failure));
             }
         };
-        let (tier, plan_description) = match info.paid_tier {
-            Some(paid) => (Some(paid.tier), paid.description),
-            None => (info.current_tier, None),
+        let doc = match summary {
+            Ok(summary) => Document::from_upstream(info, &catalog, summary)
+                .map_err(|e| error(Kind::Unavailable).with_source(e)),
+            Err(failure) => {
+                self.record_query_failure(
+                    &current.account,
+                    &failure,
+                    observed_at,
+                    records_challenge,
+                )
+                .await;
+                Err(upstream(failure))
+            }
         };
-        let doc = Document {
-            tier,
-            plan_description,
-            bucket_models: super::document::bucket_models(&summary, &catalog),
-            summary,
-            models: catalog
-                .models
-                .iter()
-                .map(|(id, model)| {
-                    Ok((
-                        id.clone(),
-                        model
-                            .quota()?
-                            .unwrap_or(crate::transport::account::ModelQuota {
-                                remaining_fraction: None,
-                                reset_time: None,
-                            }),
-                    ))
-                })
-                .collect::<Result<_, serde_json::Error>>()
-                .map_err(|e| error(Kind::Unavailable).with_source(e))?,
+        let doc = match doc {
+            Ok(doc) => doc,
+            Err(failure) => {
+                // 额度缺失或格式异常时，已确认的模型目录仍可用于路由
+                if let Err(error) = self
+                    .catalog
+                    .publish(
+                        &current.account,
+                        current.account.plan_type().map(str::to_owned),
+                        catalog,
+                        observed_at,
+                    )
+                    .await
+                {
+                    tracing::warn!(account_id = %id, catalog_error = ?error.kind(), "保存 Antigravity 模型目录失败");
+                }
+                if let Some(challenge) = challenge {
+                    return Ok(required(challenge).await);
+                }
+                return Err(failure);
+            }
         };
         let plan = doc.plan_type();
-        let quota = serde_json::to_value(&doc).map_err(|e| error(Kind::Internal).with_source(e))?;
-        let observation = QuotaObservation {
-            quota_pause: None,
-            // 后台自动巡检仍校验账号保持启用且连接未变；显式管理刷新/授权验证允许在停用或适配器临时暂停期间落库套餐与额度
-            expected_connection: require_enabled_connection
-                .then(|| gateway_core::account::UpstreamConnection::for_account(&current.account)),
-            account_id: id.clone(),
-            expected_revision: current.account.revision(),
-            quota: OpaqueProviderData::new(
-                quota
-                    .as_object()
-                    .cloned()
-                    .ok_or_else(|| error(Kind::Internal))?,
-            ),
-            plan_type: plan.clone(),
+        // 后台巡检校验连接与启用状态，显式管理操作可为停用账号保存套餐和额度
+        let expected_connection =
+            require_enabled_connection.then(|| UpstreamConnection::for_account(&current.account));
+        self.merge_observation(
+            &current.account,
             observed_at,
-            state: doc.access_with_credits(
-                doc.access(observed_at),
-                current.account.auto_use_quota_credits(),
-                observed_at,
-            ),
-        };
-        if self
-            .accounts
-            .compare_and_swap_quota(observation)
-            .await
-            .map_err(unavailable)?
-            == QuotaWriteOutcome::Conflict
-        {
-            return Err(error(Kind::Conflict));
-        }
+            Observation::Full(&doc),
+            expected_connection,
+        )
+        .await?;
         // 套餐与目录来自同次查询，保存当前套餐的目录避免新套餐短暂失去路由资格
         self.catalog
             .publish(
@@ -338,18 +370,156 @@ impl QuotaService {
             )
             .await?;
         if verify
-            && current.account.last_error_reason()
-                == Some(gateway_core::account::AccountErrorReason::AccountUnverified)
+            && current.account.last_error_reason() == Some(AccountErrorReason::AccountUnverified)
         {
-            crate::transport::health::clear_health(
+            clear_health(
                 self.accounts.as_ref(),
                 &current.account,
-                gateway_core::account::AccountErrorReason::AccountUnverified,
+                AccountErrorReason::AccountUnverified,
                 observed_at,
             )
             .await;
         }
         Ok(AuthorizationVerificationOutcome::Verified)
+    }
+
+    pub(crate) async fn record_group_rejection(
+        &self,
+        account: &ProviderAccount,
+        model: &str,
+        at: SystemTime,
+        until: SystemTime,
+    ) -> Result<bool, ProviderAdminError> {
+        self.merge_observation(
+            account,
+            at,
+            Observation::Rejected { model, until },
+            Some(UpstreamConnection::for_account(account)),
+        )
+        .await
+    }
+
+    async fn merge_observation(
+        &self,
+        account: &ProviderAccount,
+        at: SystemTime,
+        update: Observation<'_>,
+        expected_connection: Option<UpstreamConnection>,
+    ) -> Result<bool, ProviderAdminError> {
+        // 跨节点并发拒绝以及在途全量刷新都基于同一版本重算，到达顺序不决定哪个组丢失
+        for _ in 0..4 {
+            let existing = self
+                .accounts
+                .get_quotas(std::slice::from_ref(account.id()))
+                .await
+                .map_err(unavailable)?
+                .into_iter()
+                .find(|o| &o.account_id == account.id());
+            let base = existing.as_ref().map(|o| o.observed_at);
+            let previous = existing
+                .as_ref()
+                .filter(|o| o.expected_revision == account.revision())
+                .and_then(|o| parse(o).ok());
+            let sampled = previous
+                .as_ref()
+                .zip(base)
+                .map(|(doc, v)| doc.sampled_at(v));
+            let mut doc = match update {
+                Observation::Full(fresh) => {
+                    if sampled.is_some_and(|s| s > at) {
+                        return Err(error(Kind::Conflict));
+                    }
+                    let mut doc = fresh.clone();
+                    if let Some(previous) = previous {
+                        doc.retain_newer_denials(&previous, at);
+                    }
+                    doc
+                }
+                Observation::Rejected { model, until } => {
+                    let Some(mut doc) = previous else {
+                        return Ok(false);
+                    };
+                    if sampled.is_some_and(|s| s > at) {
+                        return Ok(true);
+                    }
+                    if !doc.record_rejection(model, at, until) {
+                        return Ok(false);
+                    }
+                    doc.sampled_at = sampled;
+                    doc
+                }
+            };
+            // PostgreSQL 的时间列以微秒存储，每次合并都需要不同的版本
+            let version = base.map_or(at, |last| at.max(last + Duration::from_micros(1)));
+            if matches!(update, Observation::Full(_)) && version != at {
+                doc.sampled_at = Some(at);
+            }
+            let state = doc.account_state(version, version, account.auto_use_quota_credits());
+            let quota =
+                serde_json::to_value(&doc).map_err(|e| error(Kind::Internal).with_source(e))?;
+            let observation = QuotaObservation {
+                merge_base: Some(QuotaMergeBase { observed_at: base }),
+                quota_pause: None,
+                expected_connection: expected_connection.clone(),
+                account_id: account.id().clone(),
+                expected_revision: account.revision(),
+                quota: OpaqueProviderData::new(
+                    quota
+                        .as_object()
+                        .cloned()
+                        .ok_or_else(|| error(Kind::Internal))?,
+                ),
+                plan_type: doc.plan_type(),
+                observed_at: version,
+                state,
+            };
+            if self
+                .accounts
+                .compare_and_swap_quota(observation)
+                .await
+                .map_err(unavailable)?
+                == QuotaWriteOutcome::Updated
+            {
+                return Ok(true);
+            }
+        }
+        Err(error(Kind::Conflict))
+    }
+
+    async fn record_query_failure(
+        &self,
+        account: &ProviderAccount,
+        failure: &ProviderError,
+        observed_at: SystemTime,
+        records_challenge: bool,
+    ) {
+        // 验证入口优先保存带链接的健康标记，其他结构化拒绝也经过同一开关
+        let (reason, message) = match account_rejection(failure) {
+            Some(AccountRejection::VerificationRequired) if records_challenge => return,
+            Some(AccountRejection::VerificationRequired) => (
+                AccountErrorReason::AccountUnverified,
+                "Google 要求验证账号，完成验证后恢复账号状态",
+            ),
+            Some(AccountRejection::Banned) => {
+                (AccountErrorReason::AccountBanned, "Google 已停用账号")
+            }
+            None => {
+                super::super::record_account_failure(self.accounts.as_ref(), account, failure)
+                    .await;
+                return;
+            }
+        };
+        mark_health(
+            self.accounts.as_ref(),
+            &self.health_mark_gate,
+            account,
+            AccountHealthFailure {
+                reason,
+                message: message.into(),
+            },
+            observed_at,
+        )
+        .await;
     }
 
     pub(crate) async fn scheduling(
@@ -396,6 +566,21 @@ impl QuotaService {
         &self,
         cancel: &CancellationToken,
     ) -> Result<(), WorkerTaskError> {
+        cancel
+            .run_until_cancelled(self.refresh_due_accounts())
+            .await
+            .unwrap_or(Ok(()))
+    }
+
+    async fn refresh_due_accounts(&self) -> Result<(), WorkerTaskError> {
+        if !self
+            .credentials
+            .background_refresh_enabled()
+            .await
+            .map_err(|e| WorkerTaskError::safe("读取 Antigravity 查询模式失败").with_source(e))?
+        {
+            return Ok(());
+        }
         let accounts = self
             .accounts
             .list_for_provider(&self.kind)
@@ -415,10 +600,15 @@ impl QuotaService {
         let stale_before = now - interval;
         let mut due = Vec::new();
         let mut stale = Vec::new();
-        for account in accounts
-            .iter()
-            .filter(|a| a.enabled() && a.authentication_kind() == "oauth")
-        {
+        for account in accounts.iter().filter(|a| {
+            a.enabled()
+                && a.authentication_kind() == "oauth"
+                && !matches!(
+                    a.credential_state(),
+                    gateway_core::account::CredentialState::Invalid
+                        | gateway_core::account::CredentialState::Banned
+                )
+        }) {
             let snapshot = observations
                 .remove(account.id())
                 .filter(|s| s.credential_revision == account.revision());
@@ -453,13 +643,7 @@ impl QuotaService {
         due.rotate_left(offset);
         due.truncate(32);
         let mut results = stream::iter(due)
-            .map(|id| async move {
-                tokio::select! {
-                    biased;
-                    _ = cancel.cancelled() => Ok(()),
-                    result = self.refresh_background(&id) => result,
-                }
-            })
+            .map(|id| async move { self.refresh_background(&id).await })
             .buffer_unordered(4);
         while let Some(result) = results.next().await {
             if let Err(e) = result
@@ -483,8 +667,8 @@ fn parse(observation: &QuotaObservation) -> Result<Document, ProviderAdminError>
 fn unavailable(e: gateway_core::error::StoreError) -> ProviderAdminError {
     error(Kind::Unavailable).with_source(e)
 }
-fn upstream(e: gateway_core::error::ProviderError) -> ProviderAdminError {
-    if e.kind() == gateway_core::error::ProviderErrorKind::Unauthorized {
+fn upstream(e: ProviderError) -> ProviderAdminError {
+    if e.kind() == ProviderErrorKind::Unauthorized {
         error(Kind::CredentialRefreshRequired).with_source(e)
     } else {
         error(Kind::Unavailable)

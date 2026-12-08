@@ -2,6 +2,7 @@
 
 mod concurrency_defaults;
 pub use concurrency_defaults::{AccountConcurrencyDefaults, ProviderAccountConcurrencyDefaults};
+pub mod duty;
 mod egress;
 pub use egress::{EgressGroup, EgressMember};
 mod error;
@@ -14,11 +15,11 @@ pub(crate) use location::validate_country;
 pub use location::{InvalidRequestLocation, RequestLocation};
 mod model;
 mod model_access;
-mod notifications;
 pub use model_access::{
     AccountModelAccess, AccountModelAccessMode, InvalidAccountModelAccess,
     MAX_ACCOUNT_ACCESS_MODELS,
 };
+mod notifications;
 pub use notifications::AccountStateNotifications;
 mod quota_settings;
 pub use quota_settings::{
