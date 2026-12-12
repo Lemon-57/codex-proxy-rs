@@ -1,6 +1,6 @@
 //! 验证 Antigravity 健康复查的计划与探测结果
 
-#[path = "../src/antigravity_health_recheck/mod.rs"]
+#[path = "../src/antigravity_health_recheck.rs"]
 #[allow(dead_code)]
 mod implementation;
 use gateway_admin::model::accounts::{
