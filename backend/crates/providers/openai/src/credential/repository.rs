@@ -18,7 +18,9 @@ use thiserror::Error;
 
 use super::codec::{CodexCredentialCodec, CodexCredentialDataError, CodexRuntimeCredential};
 use super::token_client::TokenPair;
-use super::types::{CodexCookie, CodexCredentialData, CodexOAuthSecret, parse_access_token_expiration};
+use super::types::{
+    CodexCookie, CodexCredentialData, CodexOAuthSecret, parse_access_token_expiration,
+};
 
 const PROVIDER_NAME: &str = "openai";
 

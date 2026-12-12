@@ -172,7 +172,11 @@ impl RedisProviderRefusalGuardRepository {
     }
 
     fn global_index_key(&self, provider: &ProviderKind) -> String {
-        format!("{}:refusal-guard:{}:idx:global", self.namespace, provider.as_str())
+        format!(
+            "{}:refusal-guard:{}:idx:global",
+            self.namespace,
+            provider.as_str()
+        )
     }
 
     fn tenant_index_key(&self, provider: &ProviderKind, tenant_hash: &str) -> String {
@@ -209,7 +213,9 @@ impl ProviderRefusalGuardPort for RedisProviderRefusalGuardRepository {
     ) -> BoxFuture<'a, Result<RefusalGuardDecision, ProviderStoreError>> {
         Box::pin(async move {
             let mut connection = self.connection.clone();
-            let lease_ms = u64::try_from(probe_lease.as_millis()).unwrap_or(30_000).max(1_000);
+            let lease_ms = u64::try_from(probe_lease.as_millis())
+                .unwrap_or(30_000)
+                .max(1_000);
             let reply = redis::Script::new(CHECK_OR_PROBE_SCRIPT)
                 .key(self.state_key(provider_kind, content_hmac))
                 .arg(now_millis())
@@ -270,7 +276,9 @@ impl ProviderRefusalGuardPort for RedisProviderRefusalGuardRepository {
             let reply = invocation
                 .invoke_async::<Vec<String>>(&mut connection)
                 .await
-                .map_err(|source| crate::provider_unavailable("record refusal guard bare 429", source))?;
+                .map_err(|source| {
+                    crate::provider_unavailable("record refusal guard bare 429", source)
+                })?;
             if reply.len() < 3 {
                 return Err(ProviderStoreError::new(
                     ProviderStoreErrorKind::InvalidData,

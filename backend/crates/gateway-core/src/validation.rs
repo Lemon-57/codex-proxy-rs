@@ -124,7 +124,9 @@ pub enum RoutingError {
         model: String,
     },
     /// 显式请求的 maxOutputTokens 超出全部候选账号声明的模型输出上限
-    #[error("requested maxOutputTokens ({requested}) exceeds model `{model}` maximum limit ({max_allowed})")]
+    #[error(
+        "requested maxOutputTokens ({requested}) exceeds model `{model}` maximum limit ({max_allowed})"
+    )]
     MaxOutputTokensExceeded {
         /// 请求的模型名称
         model: String,

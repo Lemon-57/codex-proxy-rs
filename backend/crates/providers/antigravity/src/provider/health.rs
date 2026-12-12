@@ -16,12 +16,12 @@ const MAX_ACCOUNTS_PER_MODEL: usize = 128;
 
 static NEXT_SEND_SEQ: AtomicU64 = AtomicU64::new(1);
 
-pub(super) fn next_send_seq() -> u64 {
+pub(crate) fn next_send_seq() -> u64 {
     NEXT_SEND_SEQ.fetch_add(1, Ordering::Relaxed)
 }
 
 #[derive(Default)]
-pub(super) struct HealthEvidence {
+pub(crate) struct HealthEvidence {
     models: BTreeMap<[u8; 32], ModelEvidence>,
     next_prune_at: Option<Instant>,
 }
@@ -46,7 +46,7 @@ impl ModelEvidence {
 }
 
 impl HealthEvidence {
-    pub(super) fn success(
+    pub(crate) fn success(
         &mut self,
         model: &str,
         account: &ProviderAccountId,
@@ -70,7 +70,7 @@ impl HealthEvidence {
         }
     }
 
-    pub(super) fn strike(
+    pub(crate) fn strike(
         &mut self,
         model: &str,
         account: &ProviderAccountId,

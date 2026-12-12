@@ -231,6 +231,10 @@ fn sdk_settings_contract_matches_host_declarations() {
     let mut replacement_fields = Vec::new();
     for (path, names) in [
         (
+            "../gateway-core/src/account/concurrency_defaults.rs",
+            &["ProviderAccountConcurrencyDefaults"][..],
+        ),
+        (
             "../gateway-core/src/account/error_protection.rs",
             &[
                 "AccountErrorProtection",
@@ -395,6 +399,7 @@ fn sdk_settings_contract_matches_host_declarations() {
         pub type RotationStrategy = String;
         pub type AccountAffinity = String;
         pub type PricingOverrides = BTreeMap<String, BTreeMap<String, ModelPriceOverride>>;
+        pub type AccountConcurrencyDefaults = BTreeMap<String, ProviderAccountConcurrencyDefaults>;
         #(#types)*
         #(#operations)*
         impl From<RuntimeSettings> for ReplaceRuntimeSettings {

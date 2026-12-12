@@ -7,7 +7,7 @@ mod chat_replay;
 mod count;
 mod execution;
 mod feedback;
-mod health;
+pub(crate) mod health;
 pub(crate) mod pacing;
 pub(crate) mod refusal_guard;
 mod selection;

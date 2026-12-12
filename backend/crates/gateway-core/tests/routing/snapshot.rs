@@ -1925,7 +1925,12 @@ fn max_output_tokens_exceeded_returns_dedicated_invalid_request_routing_error() 
     };
     assert!(mapped.to_string().contains("65537"));
     assert!(mapped.to_string().contains("65536"));
-    let _ = snapshot.plan(&model, &op, snapshot.all_account_scope(), &Default::default());
+    let _ = snapshot.plan(
+        &model,
+        &op,
+        snapshot.all_account_scope(),
+        &Default::default(),
+    );
 }
 
 #[test]

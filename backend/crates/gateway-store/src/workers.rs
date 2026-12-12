@@ -486,8 +486,7 @@ impl RequestAnalyticsCycle {
                 && started.elapsed() < Duration::from_secs(2)
             {
                 let grown = (batch_size + (batch_size / 2).max(1)).min(1_000);
-                self.batch_size
-                    .store(grown, Ordering::Relaxed);
+                self.batch_size.store(grown, Ordering::Relaxed);
             }
             if idle {
                 return Ok(total);

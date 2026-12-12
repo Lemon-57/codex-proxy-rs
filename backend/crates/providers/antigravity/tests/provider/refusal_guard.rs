@@ -188,20 +188,14 @@ async fn finish_reason_followed_by_in_stream_error_never_clears_guard_and_diag_r
         "data: {\"error\":{\"code\":429,\"message\":\"Resource has been exhausted (e.g. check quota).\",\"status\":\"RESOURCE_EXHAUSTED\"}}\n\n"
     );
     Mock::given(method("POST"))
-        .respond_with(
-            ResponseTemplate::new(200)
-                .set_body_raw(bad_sse, "text/event-stream"),
-        )
+        .respond_with(ResponseTemplate::new(200).set_body_raw(bad_sse, "text/event-stream"))
         .up_to_n_times(1)
         .mount(&upstream)
         .await;
     // 3) Next probe succeeds cleanly through normal EOF -> clears guard once.
     let ok_sse = "data: {\"response\":{\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"ok\"}]},\"finishReason\":\"STOP\"}]}}\n\n";
     Mock::given(method("POST"))
-        .respond_with(
-            ResponseTemplate::new(200)
-                .set_body_raw(ok_sse, "text/event-stream"),
-        )
+        .respond_with(ResponseTemplate::new(200).set_body_raw(ok_sse, "text/event-stream"))
         .up_to_n_times(1)
         .mount(&upstream)
         .await;
@@ -229,7 +223,10 @@ async fn finish_reason_followed_by_in_stream_error_never_clears_guard_and_diag_r
     tokio::time::sleep(Duration::from_millis(50)).await;
     let diags = guard.diagnostics.lock().unwrap().clone();
     assert_eq!(diags.len(), 1);
-    assert!(!diags[0].contains(secret_prompt), "diagnostic must never contain user plaintext");
+    assert!(
+        !diags[0].contains(secret_prompt),
+        "diagnostic must never contain user plaintext"
+    );
     assert!(diags[0].contains("\"event\":\"upstream_bare_429\""));
 
     // Call 2: Probe receives finishReason followed by in-stream error -> MUST NOT clear guard!
@@ -251,7 +248,10 @@ async fn finish_reason_followed_by_in_stream_error_never_clears_guard_and_diag_r
         }
     }
     drop(stream2);
-    assert!(saw_err2, "finishReason followed by in-stream error must surface error");
+    assert!(
+        saw_err2,
+        "finishReason followed by in-stream error must surface error"
+    );
     assert_eq!(
         *guard.clears.lock().unwrap(),
         0,
@@ -638,7 +638,13 @@ fn redacted_diagnostic_drops_unsafe_tokens_and_defaults_when_absent() {
     assert_eq!(value["part_hist"], json!({"other": 1, "text": 1}));
     assert_eq!(
         value["generation_config_keys"],
-        json!(["_unknown", "max_output_tokens", "response_json_schema", "response_mime_type", "thinking_config"])
+        json!([
+            "_unknown",
+            "max_output_tokens",
+            "response_json_schema",
+            "response_mime_type",
+            "thinking_config"
+        ])
     );
     assert_eq!(value["has_system_instruction"], false);
     assert_eq!(value["system_size_bucket"], "0");

@@ -105,7 +105,11 @@ fn within(
             .is_some_and(|at| now.saturating_duration_since(*at) < window)
 }
 
-fn note(map: &Mutex<BTreeMap<ProviderAccountId, Instant>>, account: &ProviderAccountId, now: Instant) {
+fn note(
+    map: &Mutex<BTreeMap<ProviderAccountId, Instant>>,
+    account: &ProviderAccountId,
+    now: Instant,
+) {
     let mut guard = lock(map);
     guard.insert(account.clone(), now);
     prune_stale(&mut guard, now);
@@ -209,7 +213,10 @@ impl AccountPacer {
         })
     }
 
-    fn account_gate(&self, account: &ProviderAccountId) -> Arc<tokio::sync::Mutex<Option<Instant>>> {
+    fn account_gate(
+        &self,
+        account: &ProviderAccountId,
+    ) -> Arc<tokio::sync::Mutex<Option<Instant>>> {
         let now = Instant::now();
         let mut gates = lock(&self.gates);
         if gates.len() > PACER_PRUNE_THRESHOLD {

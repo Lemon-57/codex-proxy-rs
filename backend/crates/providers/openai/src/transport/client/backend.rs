@@ -345,7 +345,7 @@ pub enum CodexClientError {
         /// 上游透传的 `set-cookie` 列表
         set_cookie_headers: Vec<String>,
         /// 上游错误响应携带的限流头
-        rate_limit_headers: Vec<(String, String)>,
+        rate_limit_headers: Box<[(String, String)]>,
         /// 实际收到该上游响应的 transport
         transport: CodexBackendTransport,
         /// 错误响应前已经确认的 transport 与 HTTP 阶段事实
@@ -1201,7 +1201,7 @@ pub(in crate::transport) async fn http_json_upstream_error(
         retry_after_seconds,
         diagnostics: Box::new(diagnostics),
         set_cookie_headers,
-        rate_limit_headers,
+        rate_limit_headers: rate_limit_headers.into_boxed_slice(),
         transport: CodexBackendTransport::HttpJson,
         transport_metrics: Box::new(transport_metrics),
         send_phase: CodexUpstreamSendPhase::AfterPayload,
@@ -1294,7 +1294,7 @@ pub(in crate::transport) fn websocket_exchange_error_to_client_error(
                 retry_after_seconds: upstream.retry_after_seconds,
                 diagnostics: Box::new(upstream.diagnostics),
                 set_cookie_headers: upstream.set_cookie_headers,
-                rate_limit_headers: Vec::new(),
+                rate_limit_headers: Box::default(),
                 transport: CodexBackendTransport::WebSocket,
                 transport_metrics: Box::default(),
                 send_phase: upstream.send_phase,

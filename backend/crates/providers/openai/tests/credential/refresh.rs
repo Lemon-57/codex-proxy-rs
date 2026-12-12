@@ -1342,7 +1342,10 @@ async fn no_exp_oauth_401_pins_first_deadline_and_does_not_extend_window() {
         .duration_since(SystemTime::UNIX_EPOCH)
         .unwrap()
         .as_millis();
-    let t1_ms = t1.duration_since(SystemTime::UNIX_EPOCH).unwrap().as_millis();
+    let t1_ms = t1
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .unwrap()
+        .as_millis();
     assert_eq!(pinned_ms, t1_ms, "first 401 must pin expiry to its instant");
 
     // 重复 401（稍晚 t2）绝不延长截止窗

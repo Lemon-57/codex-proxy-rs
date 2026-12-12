@@ -411,7 +411,10 @@ fn sanitize_draft2020_schema_keywords(node: &mut serde_json::Value) -> bool {
             if let Some(const_val) = map.remove("const") {
                 changed = true;
                 if !map.contains_key("enum") {
-                    map.insert("enum".to_owned(), serde_json::Value::Array(vec![const_val.clone()]));
+                    map.insert(
+                        "enum".to_owned(),
+                        serde_json::Value::Array(vec![const_val.clone()]),
+                    );
                 } else if let (Some(c_str), Some(serde_json::Value::Array(existing))) =
                     (const_val.as_str(), map.get_mut("enum"))
                 {
@@ -425,7 +428,10 @@ fn sanitize_draft2020_schema_keywords(node: &mut serde_json::Value) -> bool {
                         serde_json::Value::Bool(_) => "boolean",
                         _ => "string",
                     };
-                    map.insert("type".to_owned(), serde_json::Value::String(inferred.to_owned()));
+                    map.insert(
+                        "type".to_owned(),
+                        serde_json::Value::String(inferred.to_owned()),
+                    );
                 }
             }
             for (_, value) in map.iter_mut() {
@@ -536,7 +542,10 @@ fn resolve_schema_refs(
                         && !map.contains_key("anyOf")
                         && !map.contains_key("oneOf")
                     {
-                        map.insert("type".to_owned(), serde_json::Value::String("object".to_owned()));
+                        map.insert(
+                            "type".to_owned(),
+                            serde_json::Value::String("object".to_owned()),
+                        );
                     }
                     return true;
                 }

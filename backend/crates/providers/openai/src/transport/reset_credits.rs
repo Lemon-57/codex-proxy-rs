@@ -194,7 +194,7 @@ fn upstream_error(
         retry_after_seconds,
         diagnostics: Box::new(diagnostics),
         set_cookie_headers: Vec::new(),
-        rate_limit_headers: Vec::new(),
+        rate_limit_headers: Box::default(),
         transport: CodexBackendTransport::HttpJson,
         transport_metrics: Box::<CodexTransportMetrics>::default(),
         send_phase: CodexUpstreamSendPhase::AfterPayload,

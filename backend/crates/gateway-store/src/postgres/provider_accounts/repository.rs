@@ -1148,7 +1148,9 @@ async fn update_provider_account_scheduling_ends_in_transaction(
     .bind(account_id)
     .fetch_one(&mut **transaction)
     .await
-    .map_err(|source| postgres_unavailable("check provider account after deadline write", source))?;
+    .map_err(|source| {
+        postgres_unavailable("check provider account after deadline write", source)
+    })?;
     if exists {
         Err(StoreError::Conflict {
             source: None,

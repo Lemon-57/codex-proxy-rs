@@ -5,6 +5,7 @@ mod chat_completions;
 mod error;
 mod genai;
 mod group_permissions;
+mod headers;
 mod messages;
 mod middleware;
 mod models;

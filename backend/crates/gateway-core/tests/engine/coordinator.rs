@@ -7744,7 +7744,8 @@ fn larger_rotation_budget_reaches_a_healthy_account_after_four_failures() {
 }
 
 #[test]
-fn retry_prohibited_rate_limit_stops_at_first_attempt_even_with_spare_account_and_rotation_budget() {
+fn retry_prohibited_rate_limit_stops_at_first_attempt_even_with_spare_account_and_rotation_budget()
+{
     let operation = generate_operation();
     let route_plan = plan_with_policy(
         &operation,

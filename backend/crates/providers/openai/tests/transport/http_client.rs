@@ -158,7 +158,7 @@ async fn inline_audio_should_reach_codex_and_preserve_streamed_text_and_reported
         assert_eq!(body["model"], model);
         assert_eq!(body["input"][0]["role"], "user");
         assert_eq!(body["input"][0]["content"], input["content"]);
-}
+    }
 }
 
 #[test]

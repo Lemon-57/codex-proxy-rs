@@ -919,9 +919,9 @@ mod errors {
                         && expected_kind == Kind::Invalid
                         && code != "refresh_token_reused"
                     {
-                    2
-                } else {
-                    1
+                        2
+                    } else {
+                        1
                     },
                 )
                 .mount(&server)

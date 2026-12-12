@@ -231,4 +231,3 @@ async fn outbound_headers_strip_internal_and_fingerprint_headers_before_google()
     }
     assert_eq!(headers.get("x-custom-biz").unwrap(), "keep-me");
 }
-

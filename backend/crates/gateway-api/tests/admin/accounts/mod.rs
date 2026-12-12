@@ -506,7 +506,7 @@ fn single_update_should_accept_optional_unicode_and_multiline_notes() {
         json!(null),
         json!(""),
         json!("团队备用\n第二行\t说明"),
-        json!("备".repeat(500)),
+        json!("备".repeat(2000)),
     ] {
         let request: UpdateAccountRequest = serde_json::from_value(json!({
             "accountId": "acct_notes", "enabled": true, "concurrencyLimit": null,
@@ -522,7 +522,7 @@ fn single_update_should_reject_oversized_notes_and_control_characters() {
     use gateway_api::admin::accounts::UpdateAccountRequest;
     use serde_json::json;
     for notes in [
-        "备".repeat(501),
+        "备".repeat(2001),
         "备注\0".to_owned(),
         "备注\u{001b}".to_owned(),
     ] {
@@ -1146,7 +1146,7 @@ mod import_settings {
             ("name", json!("名".repeat(171))),
             ("name", json!("名\n称")),
             ("name", json!("名称\u{0000}")),
-            ("notes", json!("备".repeat(501))),
+            ("notes", json!("备".repeat(2001))),
             ("notes", json!("备注\u{0000}")),
             ("notes", json!("备注\u{001b}")),
         ] {
@@ -1175,7 +1175,7 @@ mod import_settings {
             json!(null),
             json!(""),
             json!("团队备用\n下月续费\t"),
-            json!("备".repeat(500)),
+            json!("备".repeat(2000)),
         ] {
             let settings = json!({"enabled": true, "concurrencyLimit": null, "weight": 1, "groupIds": [], "notes": notes});
             let import: AccountImportRequest = serde_json::from_value(

@@ -17,11 +17,13 @@ pub type RotationStrategy = String;
 pub type AccountAffinity = String;
 pub type PricingOverrides = BTreeMap<String, BTreeMap<String, ModelPriceOverride>>;
 pub type AccountConcurrencyDefaults = BTreeMap<String, ProviderAccountConcurrencyDefaults>;
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ProviderAccountConcurrencyDefaults {
+    /// 平台级默认并发；`None` 继承全局默认，`Some(0)` 显式不限
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default: Option<u32>,
+    /// 套餐级默认并发；键为小写规范化套餐标识，`0` 显式不限
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub plans: BTreeMap<String, u32>,
 }

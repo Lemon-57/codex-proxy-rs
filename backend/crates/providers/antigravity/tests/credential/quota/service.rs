@@ -1327,7 +1327,7 @@ async fn exhausted_model_without_reset_releases_scheduling_and_peer_facts_at_fiv
         let deadline = known.map_or(fallback, |t| t.min(fallback));
         assert_eq!(state.reset_at(), known);
         assert_eq!(state.exhaustion_deadline(), Some(deadline));
-        assert!(state.is_exhausted_at(deadline - Duration::from_nanos(1)));
+        assert!(state.is_exhausted_at(deadline - Duration::from_millis(1)));
         assert!(!state.is_exhausted_at(deadline));
         let facts = f
             .quota

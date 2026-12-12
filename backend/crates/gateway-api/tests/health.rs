@@ -86,7 +86,6 @@ async fn healthz_should_treat_request_analytics_worker_lag_as_non_fatal() {
     assert_eq!(response.status(), StatusCode::NO_CONTENT);
 }
 
-
 #[tokio::test]
 async fn healthz_should_reject_critical_worker_failure() {
     let worker_health = StaticWorkerHealth(vec![worker_snapshot(

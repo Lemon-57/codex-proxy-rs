@@ -13,7 +13,7 @@ fn upstream_error_formatting_should_redact_body() {
         retry_after_seconds: None,
         diagnostics: Box::default(),
         set_cookie_headers: vec!["session=secret".to_owned()],
-        rate_limit_headers: Vec::new(),
+        rate_limit_headers: Box::default(),
         transport: CodexBackendTransport::HttpSse,
         transport_metrics: Box::default(),
         send_phase: CodexUpstreamSendPhase::AfterPayload,

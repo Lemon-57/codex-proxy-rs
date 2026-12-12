@@ -268,12 +268,14 @@ impl PgRequestAnalyticsRepository {
         .await
         .map_err(|error| postgres_unavailable("check remaining expired analytics facts", error))?;
         if !remaining_facts {
-            sqlx::query("delete from request_analytics_15m where bucket_start >= $1 and bucket_start < $2")
-                .bind(hour_start)
-                .bind(hour_end)
-                .execute(&mut **tx)
-                .await
-                .map_err(|error| postgres_unavailable("purge expired 15m analytics buckets", error))?;
+            sqlx::query(
+                "delete from request_analytics_15m where bucket_start >= $1 and bucket_start < $2",
+            )
+            .bind(hour_start)
+            .bind(hour_end)
+            .execute(&mut **tx)
+            .await
+            .map_err(|error| postgres_unavailable("purge expired 15m analytics buckets", error))?;
             sqlx::query("delete from request_analytics_1h where bucket_start = $1 and collection <> 'usage_contribution'")
                 .bind(hour_start)
                 .execute(&mut **tx)

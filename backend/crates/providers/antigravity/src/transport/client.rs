@@ -17,7 +17,9 @@ use gateway_core::engine::middleware::MiddlewareHeader;
 // Desktop 独立搜索使用固定任务指令，常规生成与计数使用账号画像
 static SEARCH_INSTRUCTION: std::sync::LazyLock<Result<&RawValue, serde_json::Error>> =
     std::sync::LazyLock::new(|| {
-        serde_json::from_str(r#"{"parts":[{"text":"Search the web for the query and return a concise answer grounded in the sources."}]}"#)
+        serde_json::from_str(
+            r#"{"parts":[{"text":"Search the web for the query and return a concise answer grounded in the sources."}]}"#,
+        )
     });
 
 const GENERATION_TIMEOUT: Duration = Duration::from_secs(600);

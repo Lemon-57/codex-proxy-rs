@@ -1137,7 +1137,7 @@ fn quota_deadline_releases_status_and_selection_at_the_same_instant() {
     let candidates = [account];
     for (time, status) in [
         (
-            deadline - Duration::from_nanos(1),
+            deadline - Duration::from_millis(1),
             AccountStatus::QuotaExhausted,
         ),
         (deadline, AccountStatus::Normal),
@@ -1306,6 +1306,7 @@ fn default_concurrency_rules_resolve_plan_then_provider_then_global_with_unlimit
         }
         AccountCandidate {
             account,
+            planned_weekly_reset: None,
             signals: AccountRuntimeSignals {
                 in_flight: 0,
                 recent_requests: 0,

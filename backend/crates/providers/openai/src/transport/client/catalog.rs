@@ -156,7 +156,7 @@ impl CodexBackendClient {
                 client_response: None,
                 diagnostics: Box::new(diagnostics),
                 set_cookie_headers,
-                rate_limit_headers: Vec::new(),
+                rate_limit_headers: Box::default(),
                 transport: CodexBackendTransport::HttpSse,
                 transport_metrics: Box::default(),
                 send_phase: CodexUpstreamSendPhase::AfterPayload,

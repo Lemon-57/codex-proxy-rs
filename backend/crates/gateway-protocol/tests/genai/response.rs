@@ -126,7 +126,9 @@ fn blocked_prompt_with_only_empty_placeholder_candidate_finishes_blocked() {
     // -> finish() 返回 Blocked（安全阻断收口），而非“不完整流”
     let mut observation = GenerateContentObservation::default();
     observation.observe(&json!({"promptFeedback":{"blockReason":"SAFETY"}}));
-    observation.observe(&json!({"candidates":[{"index":0,"content":{"role":"model","parts":[{"text":""}]}}]}));
+    observation.observe(
+        &json!({"candidates":[{"index":0,"content":{"role":"model","parts":[{"text":""}]}}]}),
+    );
     assert_eq!(observation.finish(), Some(GenerationFinish::Blocked));
 }
 

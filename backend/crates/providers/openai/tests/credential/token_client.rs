@@ -617,12 +617,7 @@ async fn deactivated_account_should_be_classified_as_banned() {
     for status in [401, 403] {
         let body = r#"{"error":{"code":"access_denied","message":"account has been deactivated"}}"#;
         let failure = refresh_failure(status, body).await;
-        assert_transport_failure(
-            &failure,
-            status,
-            Some("account has been deactivated"),
-            body,
-        );
+        assert_transport_failure(&failure, status, Some("account has been deactivated"), body);
     }
 }
 

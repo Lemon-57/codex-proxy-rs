@@ -809,7 +809,6 @@ async fn opaque_client_headers_should_not_change_local_client_observation() {
         captured.protocol_context,
         Some(json!({
             "opaque_request_headers": [
-                ["x-stainless-runtime", STANDARD.encode(b"node")],
                 ["origin", STANDARD.encode(b"https://synthetic.invalid")]
             ]
         }))

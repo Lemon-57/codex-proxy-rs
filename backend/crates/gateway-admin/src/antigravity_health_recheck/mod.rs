@@ -17,7 +17,8 @@ use gateway_core::{
     },
 };
 
-use crate::{
+use crate::antigravity_recheck_dependencies::{
+    AccountsService,
     model::{
         AdminError, AdminErrorKind,
         accounts::{
@@ -26,10 +27,9 @@ use crate::{
         },
     },
     ports::store::{AccountStore, SettingsStore},
-    use_case::accounts::AccountsService,
 };
 
-const TICK: Duration = Duration::from_secs(30);
+pub(crate) const TICK: Duration = Duration::from_secs(30);
 const LEASE_TTL: Duration = Duration::from_secs(180);
 
 pub(crate) struct AntigravityHealthRecheckTask {
@@ -40,28 +40,31 @@ pub(crate) struct AntigravityHealthRecheckTask {
 }
 
 #[derive(Default)]
-struct RecheckSchedule {
+pub(crate) struct RecheckSchedule {
     first_cycle_ran_at: Option<SystemTime>,
-    entries: BTreeMap<ProviderAccountId, ScheduledRecheck>,
+    pub(crate) entries: BTreeMap<ProviderAccountId, ScheduledRecheck>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ProbeOutcome {
+pub(crate) enum ProbeOutcome {
     Succeeded,
     Failed,
     Skipped,
 }
 
 #[derive(Clone, Copy)]
-struct ScheduledRecheck {
+pub(crate) struct ScheduledRecheck {
     reason: AccountErrorReason,
     marked_at: SystemTime,
-    due_at: SystemTime,
-    attempt: usize,
+    pub(crate) due_at: SystemTime,
+    pub(crate) attempt: usize,
 }
 
 impl ScheduledRecheck {
-    fn new(candidate: &AntigravityHealthRecheckCandidate, first_cycle_ran_at: SystemTime) -> Self {
+    pub(crate) fn new(
+        candidate: &AntigravityHealthRecheckCandidate,
+        first_cycle_ran_at: SystemTime,
+    ) -> Self {
         let since = candidate.marked_at.max(first_cycle_ran_at);
         Self {
             reason: candidate.reason,
@@ -71,7 +74,7 @@ impl ScheduledRecheck {
         }
     }
 
-    fn postpone(&mut self, now: SystemTime) {
+    pub(crate) fn postpone(&mut self, now: SystemTime) {
         self.attempt = self.attempt.saturating_add(1);
         self.due_at = now + probe_delay(self.reason, self.attempt);
     }
@@ -224,11 +227,11 @@ impl AntigravityHealthRecheckTask {
 }
 
 impl RecheckSchedule {
-    fn begin_cycle(&mut self, now: SystemTime) -> SystemTime {
+    pub(crate) fn begin_cycle(&mut self, now: SystemTime) -> SystemTime {
         *self.first_cycle_ran_at.get_or_insert(now)
     }
 
-    fn due_candidates(
+    pub(crate) fn due_candidates(
         &mut self,
         candidates: Vec<AntigravityHealthRecheckCandidate>,
         first_cycle_ran_at: SystemTime,
@@ -261,7 +264,7 @@ impl RecheckSchedule {
             .collect()
     }
 
-    fn record_probe(
+    pub(crate) fn record_probe(
         &mut self,
         candidate: &AntigravityHealthRecheckCandidate,
         outcome: ProbeOutcome,
@@ -325,9 +328,9 @@ impl ScheduledTask for AntigravityHealthRecheckTask {
     }
 }
 
-fn recheck_model(
+pub(crate) fn recheck_model(
     candidate: &AntigravityHealthRecheckCandidate,
-    catalog: &[crate::model::provider_credentials::ProviderModel],
+    catalog: &[crate::antigravity_recheck_dependencies::model::provider_credentials::ProviderModel],
 ) -> Option<UpstreamModelId> {
     recorded_model(candidate)
         .filter(|recorded| catalog.iter().any(|model| &model.id == recorded))
@@ -346,7 +349,7 @@ fn recorded_model(candidate: &AntigravityHealthRecheckCandidate) -> Option<Upstr
     UpstreamModelId::new(model.to_owned()).ok()
 }
 
-async fn drain_probe(mut events: AccountConnectionTestEventStream) -> bool {
+pub(crate) async fn drain_probe(mut events: AccountConnectionTestEventStream) -> bool {
     let mut completed = false;
     while let Some(event) = events.next().await {
         match event {
@@ -357,6 +360,3 @@ async fn drain_probe(mut events: AccountConnectionTestEventStream) -> bool {
     }
     completed
 }
-
-#[cfg(test)]
-mod tests;

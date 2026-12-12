@@ -45,7 +45,6 @@ use super::egress::{EgressAssignment, EgressPlanner};
 use super::eligibility::{CodexSelectionModel, NativeProtocol};
 use super::quota::CodexCredentialQuotaService;
 use super::recovery_feedback::RecoveryFeedback;
-use super::refresh::refresh_recovery_deadline;
 use super::repository::{CodexCredentialRepository, CookieDataUpdate, CredentialRepositoryError};
 use super::scheduling_projection::{SchedulingProjectionCache, SchedulingProjectionKey};
 use super::types::{

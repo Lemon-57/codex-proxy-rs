@@ -33,8 +33,7 @@ use crate::{
     transport::health::classify_generation,
 };
 
-#[path = "../../src/provider/health.rs"]
-mod evidence;
+use crate::provider::health as evidence;
 
 #[test]
 fn h3_confirmation_expires_and_requires_post_strike_model_success_when_accounts_disagree() {

@@ -779,9 +779,12 @@ fn downstream_client_headers_should_remain_opaque_without_losing_session_semanti
             let context = openai_protocol_context(&decoded);
             assert_eq!(context["session_id"], canonical.unwrap_or("alias-session"));
             let entries = context["opaque_request_headers"].as_array().unwrap();
+            assert!(
+                entries
+                    .iter()
+                    .all(|entry| !entry[0].as_str().unwrap().starts_with("x-stainless-"))
+            );
             for name in [
-                "x-stainless-runtime",
-                "x-stainless-future-field",
                 "origin",
                 "referer",
                 "sec-ch-ua",

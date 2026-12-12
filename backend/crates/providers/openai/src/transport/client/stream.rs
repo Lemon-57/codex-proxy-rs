@@ -227,7 +227,7 @@ impl CodexBackendClient {
                 retry_after_seconds,
                 diagnostics: Box::new(diagnostics),
                 set_cookie_headers,
-                rate_limit_headers,
+                rate_limit_headers: rate_limit_headers.into_boxed_slice(),
                 transport: CodexBackendTransport::HttpSse,
                 transport_metrics: Box::new(CodexTransportMetrics {
                     upstream_headers_ms: Some(upstream_headers_ms),

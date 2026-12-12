@@ -122,8 +122,14 @@ async fn bidirectional_rank_no_downgrade() {
     .await
     .expect("write banned");
     for (state, reason) in [
-        (CredentialState::Invalid, AccountErrorReason::CredentialInvalid),
-        (CredentialState::Expired, AccountErrorReason::CredentialExpired),
+        (
+            CredentialState::Invalid,
+            AccountErrorReason::CredentialInvalid,
+        ),
+        (
+            CredentialState::Expired,
+            AccountErrorReason::CredentialExpired,
+        ),
     ] {
         let rejected = repo
             .apply_state_change(AccountStateChange {
@@ -135,7 +141,10 @@ async fn bidirectional_rank_no_downgrade() {
                 message: None,
             })
             .await;
-        assert!(rejected.is_err(), "banned must reject downgrade to {state:?}");
+        assert!(
+            rejected.is_err(),
+            "banned must reject downgrade to {state:?}"
+        );
         let kept = read_state(&database.pool, "acct_banned").await;
         assert_eq!(kept.state, "banned");
         assert_eq!(kept.reason.as_deref(), Some("account_banned"));
@@ -260,7 +269,9 @@ async fn banned_survives_automatic_refresh_commit() {
     assert_eq!(after.reason.as_deref(), Some("account_banned"));
     assert_eq!(after.revision, 2);
     assert!(
-        read_credential_marker(&database.pool, "acct_banned_commit").await.contains("rt-rotated"),
+        read_credential_marker(&database.pool, "acct_banned_commit")
+            .await
+            .contains("rt-rotated"),
         "rotated refresh token must be persisted"
     );
 
@@ -330,7 +341,9 @@ async fn commit_no_new_at_preserves_shrunk_expiry() {
         "access_token_expires_at must stay at the 401-shrunk instant, not extended by old snapshot"
     );
     assert!(
-        read_credential_marker(&database.pool, "acct_shrink").await.contains("rt-rotated"),
+        read_credential_marker(&database.pool, "acct_shrink")
+            .await
+            .contains("rt-rotated"),
         "rotated RT persisted"
     );
     // 两小时恢复窗未耗尽 -> Deferred；若已耗尽则 WindowExhausted，两者均不应恢复为干净 Ready

@@ -1881,9 +1881,8 @@ impl RuntimeSnapshot {
                                     .any(|adapter| adapter.accounts.contains(id))
                                 && candidate_scope.allows(id)
                             {
-                                exceeded_max_limit = Some(
-                                    exceeded_max_limit.map_or(limit, |prev| prev.max(limit)),
-                                );
+                                exceeded_max_limit =
+                                    Some(exceeded_max_limit.map_or(limit, |prev| prev.max(limit)));
                                 Some(id)
                             } else {
                                 None
@@ -1895,10 +1894,11 @@ impl RuntimeSnapshot {
                         narrowed.exclude_accounts(excluded.cloned());
                         if !narrowed.allows_provider_model(provider, upstream_model.as_str()) {
                             if let Some(max_limit) = exceeded_max_limit {
-                                max_output_tokens_exceeded = Some(match max_output_tokens_exceeded {
-                                    Some((req, prev)) => (req, prev.max(max_limit)),
-                                    None => (requested, max_limit),
-                                });
+                                max_output_tokens_exceeded =
+                                    Some(match max_output_tokens_exceeded {
+                                        Some((req, prev)) => (req, prev.max(max_limit)),
+                                        None => (requested, max_limit),
+                                    });
                             }
                             continue;
                         }

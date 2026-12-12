@@ -727,10 +727,7 @@ impl DefaultAccountsService {
                     }
                     if let Some(limit) = trigger.weekly_trigger() {
                         observe_weekly_recovery(&mut record.state, &quota, limit);
-                        weekly_exhausted = record
-                            .state
-                            .awaiting_weekly_recovery_since
-                            .is_none()
+                        weekly_exhausted = record.state.awaiting_weekly_recovery_since.is_none()
                             && weekly_remaining(&quota)
                                 .is_some_and(|remaining| trigger.eligible(remaining, limit));
                     } else {

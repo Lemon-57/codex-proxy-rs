@@ -1,10 +1,10 @@
 //! 按能力提供 Provider 所需的存储端口
 
 use super::{
-    OAuthPendingFlowPort, ProviderArtifactProfileCachePort, ProviderCatalogCachePort,
-    ProviderCooldownPort, ProviderCredentialStatePort, ProviderLeasePort,
-    NoopProviderRefusalGuardPort, ProviderRefusalGuardPort, ProviderRuntimePolicyPort,
-    ProviderSessionAffinityPort, ProviderSessionExclusionPort,
+    NoopProviderRefusalGuardPort, OAuthPendingFlowPort, ProviderArtifactProfileCachePort,
+    ProviderCatalogCachePort, ProviderCooldownPort, ProviderCredentialStatePort, ProviderLeasePort,
+    ProviderRefusalGuardPort, ProviderRuntimePolicyPort, ProviderSessionAffinityPort,
+    ProviderSessionExclusionPort,
 };
 use crate::account::{AccountFeedbackStats, ProviderAccountStore};
 use std::{fmt, sync::Arc};

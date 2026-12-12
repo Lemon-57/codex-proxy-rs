@@ -283,7 +283,11 @@ fn optional_scopes_may_be_omitted_while_cloud_platform_remains_required() {
     let mut token: oauth::TokenResponse = serde_json::from_value(ok_response).unwrap();
     let (scopes, rt) = token.resolve_grant(&required, None).unwrap();
     assert_eq!(rt, "refresh");
-    assert!(scopes.iter().any(|s| s == "https://www.googleapis.com/auth/cloud-platform"));
+    assert!(
+        scopes
+            .iter()
+            .any(|s| s == "https://www.googleapis.com/auth/cloud-platform")
+    );
 
     let missing_core = json!({
         "access_token": "access",
@@ -294,7 +298,10 @@ fn optional_scopes_may_be_omitted_while_cloud_platform_remains_required() {
     });
     let mut token: oauth::TokenResponse = serde_json::from_value(missing_core).unwrap();
     let err = token.resolve_grant(&required, None).unwrap_err();
-    assert_eq!(err.kind(), gateway_admin::ports::provider::ProviderAdminErrorKind::Invalid);
+    assert_eq!(
+        err.kind(),
+        gateway_admin::ports::provider::ProviderAdminErrorKind::Invalid
+    );
     assert!(
         err.public_message()
             .is_some_and(|m| m.contains("https://www.googleapis.com/auth/cloud-platform")),

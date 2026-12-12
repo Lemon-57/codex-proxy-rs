@@ -14,7 +14,9 @@ use super::{candidate, candidate_with_concurrency, context};
 fn scheduling_deadline_should_block_normal_and_preferred_selection_at_or_after_cutoff() {
     let mut deadline_candidate = candidate("acct_deadline", 0, None);
     let deadline = context(RotationStrategy::Smart).now + Duration::from_secs(1);
-    deadline_candidate.account = deadline_candidate.account.with_scheduling_ends_at(Some(deadline));
+    deadline_candidate.account = deadline_candidate
+        .account
+        .with_scheduling_ends_at(Some(deadline));
     let mut before = context(RotationStrategy::Smart);
     before.now = deadline - Duration::from_secs(1);
     assert!(
@@ -24,7 +26,11 @@ fn scheduling_deadline_should_block_normal_and_preferred_selection_at_or_after_c
     );
     let mut at = context(RotationStrategy::Smart);
     at.now = deadline;
-    assert!(AccountSelector.select(&[deadline_candidate.clone()], &at).is_none());
+    assert!(
+        AccountSelector
+            .select(&[deadline_candidate.clone()], &at)
+            .is_none()
+    );
     at.preferred_account = Some(deadline_candidate.account.id().clone());
     assert!(AccountSelector.select(&[deadline_candidate], &at).is_none());
 }

@@ -925,7 +925,8 @@ async fn native_generation_and_counts_cannot_select_another_protocol_with_the_sa
 }
 
 #[tokio::test]
-async fn chat_completions_with_session_and_prompt_cache_key_reuses_bound_account_without_session_bound_error() {
+async fn chat_completions_with_session_and_prompt_cache_key_reuses_bound_account_without_session_bound_error()
+ {
     let server = MockServer::start().await;
     let store = Arc::new(MemoryAccountStore::default());
     create_account(&store, "acct_provider_contract").await;
@@ -1005,7 +1006,10 @@ async fn chat_completions_with_session_and_prompt_cache_key_reuses_bound_account
     }
     let requests = server.received_requests().await.unwrap();
     assert_eq!(requests.len(), 4);
-    let first_auth = requests[0].headers["authorization"].to_str().unwrap().to_owned();
+    let first_auth = requests[0].headers["authorization"]
+        .to_str()
+        .unwrap()
+        .to_owned();
     for req in &requests[1..] {
         assert_eq!(
             req.headers["authorization"].to_str().unwrap(),

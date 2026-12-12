@@ -292,6 +292,9 @@ async fn planned_weekly_reset_reads_future_unconditional_automation_only() {
                     revision: 0,
                     next_run_at: now,
                     state: ResetCreditAutomationState {
+                        inherits_default: false,
+                        next_quota_check_at: None,
+                        quota_refresh: None,
                         next_discovery_at: now,
                         credits: vec![PlannedResetCredit {
                             id: "credit_test".to_owned(),
@@ -998,9 +1001,8 @@ async fn state_change_for_connection_rejects_stale_outbound_proxy_binding() {
     let repository = PgProviderAccountRepository::new(database.pool.clone());
     let account_id = ProviderAccountId::new("acct_state_proxy_guard").unwrap();
     let mut fixture = account(account_id.as_str(), "user-proxy-guard");
-    fixture.outbound_proxy = Some(
-        gateway_core::account::OutboundProxy::parse("http://127.0.0.1:24001").unwrap(),
-    );
+    fixture.outbound_proxy =
+        Some(gateway_core::account::OutboundProxy::parse("http://127.0.0.1:24001").unwrap());
     repository
         .insert_provider_account(fixture)
         .await
@@ -2596,7 +2598,11 @@ async fn scheduling_deadline_cas_rejects_expired_extension_but_allows_clear_and_
     };
     let past = whole_second(Utc::now() - TimeDelta::hours(1));
     store
-        .batch_update_accounts(update(Some(Some(past)), Some(None)), Default::default(), &context)
+        .batch_update_accounts(
+            update(Some(Some(past)), Some(None)),
+            Default::default(),
+            &context,
+        )
         .await
         .expect("initial past deadline");
     let stored = repository
@@ -2611,7 +2617,11 @@ async fn scheduling_deadline_cas_rejects_expired_extension_but_allows_clear_and_
     // 实际截止已是过去，旧值 CAS 匹配也必须拒绝延长，而不是因 CAS 不匹配偶然失败
     let extension = past + TimeDelta::hours(2);
     let error = store
-        .batch_update_accounts(update(Some(Some(extension)), Some(Some(past))), Default::default(), &context)
+        .batch_update_accounts(
+            update(Some(Some(extension)), Some(Some(past))),
+            Default::default(),
+            &context,
+        )
         .await
         .expect_err("expired deadline cannot be extended");
     assert_eq!(
@@ -2621,7 +2631,10 @@ async fn scheduling_deadline_cas_rejects_expired_extension_but_allows_clear_and_
     // 独立场景：实际截止匹配旧值时 CAS 不匹配同样拒绝
     let mismatch = store
         .batch_update_accounts(
-            update(Some(Some(extension)), Some(Some(past + TimeDelta::seconds(1)))),
+            update(
+                Some(Some(extension)),
+                Some(Some(past + TimeDelta::seconds(1))),
+            ),
             Default::default(),
             &context,
         )
@@ -2633,17 +2646,23 @@ async fn scheduling_deadline_cas_rejects_expired_extension_but_allows_clear_and_
     );
     // 清空只要求 CAS 匹配，不受过期延长保护影响
     store
-        .batch_update_accounts(update(Some(None), Some(Some(past))), Default::default(), &context)
+        .batch_update_accounts(
+            update(Some(None), Some(Some(past))),
+            Default::default(),
+            &context,
+        )
         .await
         .expect("clear deadline");
-    assert!(repository
-        .load_provider_account("acct_deadline")
-        .await
-        .unwrap()
-        .unwrap()
-        .summary
-        .scheduling_ends_at
-        .is_none());
+    assert!(
+        repository
+            .load_provider_account("acct_deadline")
+            .await
+            .unwrap()
+            .unwrap()
+            .summary
+            .scheduling_ends_at
+            .is_none()
+    );
     database.close().await;
 }
 
@@ -4671,9 +4690,22 @@ async fn antigravity_health_guarded_clear_preserves_class_revision_and_newer_err
             .await
             .unwrap();
         let admin = admin_account_store(&database.pool);
-        assert_eq!(admin.antigravity_health_recheck_candidates().await.unwrap().len(), 1);
+        assert_eq!(
+            admin
+                .antigravity_health_recheck_candidates()
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
         repository.set_enabled(&id, false).await.unwrap();
-        assert!(admin.antigravity_health_recheck_candidates().await.unwrap().is_empty());
+        assert!(
+            admin
+                .antigravity_health_recheck_candidates()
+                .await
+                .unwrap()
+                .is_empty()
+        );
         let page = admin
             .list_accounts(
                 AccountListQuery {
@@ -4694,7 +4726,10 @@ async fn antigravity_health_guarded_clear_preserves_class_revision_and_newer_err
         assert_eq!(page.total, 1);
         assert_eq!(page.summary.error, 1);
         assert_eq!(page.items[0].projection.error_reason, Some(reason));
-        assert_eq!(page.items[0].projection.error_message.as_deref(), Some("health failure"));
+        assert_eq!(
+            page.items[0].projection.error_message.as_deref(),
+            Some("health failure")
+        );
         assert!(!page.items[0].account.enabled);
         repository.set_enabled(&id, true).await.unwrap();
         assert!(

@@ -1,5 +1,17 @@
-use super::*;
-use gateway_core::account::CredentialRevision;
+//! 验证 Antigravity 健康复查的计划与探测结果
+
+#[path = "../src/antigravity_health_recheck/mod.rs"]
+#[allow(dead_code)]
+mod implementation;
+use gateway_admin::model::accounts::{
+    AccountConnectionTestEvent, AntigravityHealthRecheckCandidate,
+};
+use gateway_core::{
+    account::{AccountErrorReason, CredentialRevision, ProviderAccountId},
+    routing::UpstreamModelId,
+};
+use implementation::*;
+use std::time::{Duration, SystemTime};
 
 fn candidate(
     reason: AccountErrorReason,
@@ -47,7 +59,7 @@ fn initial_delay_and_failed_probe_backoff_follow_the_health_class() {
 
 #[test]
 fn reported_h3_model_is_used_only_for_the_h3_class() {
-    use crate::model::provider_credentials::ProviderModel;
+    use gateway_admin::model::provider_credentials::ProviderModel;
     let mut item = candidate(AccountErrorReason::UpstreamNotFound, SystemTime::UNIX_EPOCH);
     item.message = Some(
         "Google 404 NOT_FOUND (models/gemini-example): Requested entity was not found.".into(),
