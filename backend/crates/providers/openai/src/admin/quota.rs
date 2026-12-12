@@ -179,10 +179,22 @@ pub(super) fn history_window(
         .expose_to_provider()
         .expose_to_provider()
         .get("rateLimitHeaders")?;
-    let headers: Vec<(String, String)> = serde::Deserialize::deserialize(headers).ok()?;
-    let parsed = gateway_protocol::openai::events::parse_rate_limit_headers(&headers)?;
+    let parsed = history_rate_limits(headers)?;
     let window = crate::credential::observed_quota_window(&parsed, key)?;
     Some((window, parsed.plan_type))
+}
+
+fn history_rate_limits(
+    headers: &Value,
+) -> Option<gateway_protocol::openai::events::ParsedRateLimits> {
+    let headers: Vec<(String, String)> = serde::Deserialize::deserialize(headers).ok()?;
+    gateway_protocol::openai::events::parse_rate_limit_headers(&headers)
+}
+
+pub(super) fn response_used_quota_credits(headers: &Value) -> bool {
+    history_rate_limits(headers)
+        .as_ref()
+        .is_some_and(crate::credential::response_used_quota_credits)
 }
 
 pub(super) fn history_reading(

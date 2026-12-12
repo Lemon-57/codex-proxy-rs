@@ -190,7 +190,7 @@ async fn hydration_keeps_members_in_all_account_reads_and_when_routing_is_off() 
         .unwrap();
     assert_eq!(refresh[0].account.egress(), core.egress());
     assert_eq!(
-        repository.list_for_provider(&kind).await.unwrap()[0].egress(),
+        repository.list_for_provider(&kind, false).await.unwrap()[0].egress(),
         core.egress()
     );
     let plugin =

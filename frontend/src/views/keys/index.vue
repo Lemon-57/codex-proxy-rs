@@ -257,7 +257,7 @@ watch([showFormModal, showBatchEdit], ([editor, batch]) => {
           <ZPagination
             v-bind="apiKeyPagination"
             :disabled="loading"
-            @current-change="handlePageChange"
+            @update:current-page="handlePageChange"
             @size-change="handlePageSizeChange"
           />
         </div>
@@ -281,7 +281,6 @@ watch([showFormModal, showBatchEdit], ([editor, batch]) => {
     <ApiKeyCreatedModal
       v-model="showCreatedKeyModal"
       :created-key="createdKey"
-      @copy="copyToClipboard"
       @import-client="importCreatedKey"
       @closed="clearCreatedKey"
     />

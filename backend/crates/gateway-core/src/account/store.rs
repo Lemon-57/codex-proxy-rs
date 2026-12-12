@@ -1,5 +1,7 @@
 //! Provider 账号持久化端口
 
+use std::{collections::BTreeMap, time::SystemTime};
+
 use async_trait::async_trait;
 use futures::future::BoxFuture;
 
@@ -32,6 +34,13 @@ pub struct AccountCatalogObservation {
     pub plan: Option<String>,
     pub etag: Option<String>,
     pub observed_at: std::time::SystemTime,
+}
+
+/// 存储提交会话数据后返回的真实版本与写回时的套餐匹配结果
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SessionDataRevision {
+    pub revision: CredentialRevision,
+    pub same_plan: bool,
 }
 
 /// 批量恢复时每份不同的正文只传输、解析一次
@@ -202,10 +211,27 @@ pub trait ProviderAccountStore: Send + Sync {
         update: CredentialCasUpdate,
     ) -> Result<CredentialCasOutcome, StoreError>;
 
+    /// 仅写回同一凭据的会话数据，不改账号资料和续期计划；同套餐的已确认目录随 CAS 结转
+    async fn compare_and_swap_session_data(
+        &self,
+        _account: &ProviderAccount,
+        _credential: PlaintextCredential,
+    ) -> Result<Option<SessionDataRevision>, StoreError> {
+        Err(StoreError::new(crate::error::StoreErrorKind::Unavailable))
+    }
+
     async fn get_quotas(
         &self,
         accounts: &[ProviderAccountId],
     ) -> Result<Vec<QuotaObservation>, StoreError>;
+
+    /// 查询账号近期已知的计划用卡时间，仅作为额度排序参考
+    async fn planned_weekly_resets(
+        &self,
+        _accounts: &[ProviderAccountId],
+    ) -> Result<BTreeMap<ProviderAccountId, SystemTime>, StoreError> {
+        Ok(BTreeMap::new())
+    }
 
     /// 仅查询快照版本，列表缓存校验不物化额度正文
     async fn get_quota_versions(

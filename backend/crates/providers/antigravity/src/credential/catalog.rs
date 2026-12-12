@@ -489,7 +489,7 @@ impl CatalogService {
             .collect();
         let mut due = self
             .accounts
-            .list_for_provider(&self.kind)
+            .list_for_provider(&self.kind, false)
             .await
             .map_err(|e| WorkerTaskError::safe("读取 Antigravity 账号失败").with_source(e))?;
         due.retain(|account| {

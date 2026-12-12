@@ -340,13 +340,13 @@ print(completion.choices[0].message.content)
 | 字段 | 支持与映射 |
 | --- | --- |
 | `messages[].role` | `system`、`developer`、`user`、`assistant`、`tool`，保持顺序；assistant 文本历史转为 `output_text` |
-| `messages[].content` | 字符串或内容块数组。所有角色的 `text`、`input_text`、`output_text` 块均将显式 `"text": null` 按空字符串处理。缺少 `text` 或传入其他非字符串值时返回 `400`。user 和 tool 可包含图片、文件与音频，assistant 支持文本与拒绝内容 |
+| `messages[].content` | 字符串或内容块数组。所有角色的 `text`、`input_text`、`output_text` 块均将显式 `"text": null` 按空字符串处理。缺少 `text` 或传入其他非字符串值时返回 `400`。user 和 tool 可包含图片、文件与音频，assistant 支持文本与拒绝内容。tool 返回的字符串若是只含文本块和内联 Base64 图片块的 JSON 数组，且至少有一张图片，按内容块处理 |
 | `system`、`developer`、`assistant` 的空正文 | 正文缺省、为 `null` 或 `""` 时省略。数组中移除没有附加信息的空文本块，保留空白字符和带缓存断点的块。数组为空时仍转换 assistant 的工具调用和拒绝内容。全部消息均为空占位时返回 `400` |
 | `image_url` 内容块 | HTTP(S) URL 或非空 `data:image/...;base64,...`，保留 `detail`，网关不代取图片 |
 | `file` 内容块 | `file.file_id`、`file.file_data`、`file.file_url` 至少提供一种，保留可选 `filename`；URL 和非 PDF 文件为网关的 Responses 扩展，实际支持由上游判断 |
 | `input_audio` 内容块 | Chat 的 `data` 和 `format` 转为 Responses `audio_url` data URL；原生音频引用与 `input_text`、`input_image`、`input_file` 内容块也可携带 |
 | `messages[].refusal`、assistant 的 `refusal` 内容块 | 保留 assistant 拒绝历史，各角色消息的 `refusal: ""` 按缺省处理 |
-| `messages[].tool_calls`、`messages[].tool_call_id` | function 和 custom 调用保留 ID、参数或输入字符串，空调用列表按缺省处理。tool 必须携带正文，显式空 ID 返回 `400`，其他角色忽略空 ID。Responses 将紧随 assistant 工具调用的结果按 ID 配对，每个调用只接收一次结果。ID 缺省或为 `null` 时，具名结果作为独立输出，匿名结果按调用顺序配对。需要配对的结果找不到调用时省略，若最终没有输入则返回 `400` |
+| `messages[].tool_calls`、`messages[].tool_call_id` | function 和 custom 调用保留 ID、参数或输入字符串，空调用列表按缺省处理。tool 必须携带正文，显式空 ID 返回 `400`，其他角色忽略空 ID。Responses 按显式 ID 匹配尚未收到结果的调用，允许中间插入其他消息。多个未完成调用共用 ID 时省略歧义结果。ID 缺省或为 `null` 时，具名结果作为独立输出，匿名结果只按紧邻批次的调用顺序配对。需要配对的结果找不到调用时省略，若最终没有输入则返回 `400` |
 | `messages[].name`、`messages[].namespace` | Responses 将 tool 消息的非空字符串名称和命名空间随结果携带。Messages 和 GenAI 仍要求调用 ID 并匹配历史，不支持无 ID 的独立输出。其他角色的名称和命名空间作为辅助信息忽略 |
 | `tools` | 展开 function/custom 定义，保留 schema 及原生工具对象。custom 的 `format.grammar` 展开为 Responses 的 `format.syntax` 和 `format.definition`。function 的 `parameters: null` 按省略处理，`strict` 省略或为 `null` 时使用 `false` |
 | `tool_choice`、`parallel_tool_calls` | 展开指定 function/custom 和 `allowed_tools` 选择；原生选择与并行布尔值交给上游 |
@@ -365,10 +365,7 @@ print(completion.choices[0].message.content)
 `seed`、`frequency_penalty`、`presence_penalty`、`logit_bias` 和 `prediction` 没有对应的 Responses 控制语义，接受后忽略，不保证生效。
 消息的 `reasoning_content` 和 `reasoning` 作为辅助历史忽略，不转为用户正文
 
-Chat 发往 Codex/OAuth 时，包含 `[A-Za-z0-9_-]` 以外字符的工具名称转换为无冲突别名，
-工具声明、选择和历史使用同一映射，JSON 与 SSE 响应还原客户端名称。
-历史调用 ID 超过 64 字符时，调用和对应结果使用同一短 ID；名称与 ID 映射仅限当前请求，
-工具参数和结果正文保持原值
+Chat 发往 OpenAI Responses 上游时，超过 64 字符的历史调用 ID 在调用和对应结果中使用同一短 ID。含 `[A-Za-z0-9_-]` 以外字符的工具名在声明、选择和历史中使用同一无冲突别名，JSON 与 SSE 响应还原客户端名称。两种映射均限于当前请求
 
 `n`、`store`、`background`、`modalities` 和 `functions` 可省略或为 `null`。非空值仅接受 `n: 1`、`store: false`、`background: false`、`modalities: ["text"]` 和 `functions: []`。
 网关拒绝 `function_call`、`function` 消息角色、音频输出和无法映射的内容类型。
@@ -485,7 +482,7 @@ multipart 的 `image` 和 `image[]` 上传按出现顺序组成 `images` 数组�
 
 | 表单字段 | JSON 类型 |
 | --- | --- |
-| `n`、`output_compression`、`partial_images` | JSON 数字，不经浮点数中转 |
+| `n`、`output_compression`、`partial_images`、`frame_count`、`frame_duration_ms` | JSON 数字，不经浮点数中转 |
 | `stream` | JSON 布尔值 `true` 或 `false`；转换不增加流式响应支持 |
 | 其余文本字段，包括未知字段 | 字符串，保留字段名、空白与原值 |
 
@@ -581,25 +578,28 @@ Responses 明确换号时清理 `traceparent`、`tracestate`、`sentry-trace`、
 `x-openai-fedramp`，同时清理正文、`client_metadata`、turn metadata 中的同名字段及
 `ws_request_header_*` 副本。同账号及归属未知时保留原值，业务输入和工具结果保持原始内容
 
-会话、线程及父子线程引用在出站时按本次安装身份稳定映射。UUIDv7 输入保留原始毫秒时间戳和版本，
-随机部分按安装身份改写；其他标识映射为 UUIDv4 形状，不补造创建时间。
+Responses、Images 和 Search 的会话、线程及父子线程引用在出站时按 Client Key 记录 ID 稳定映射。UUIDv7 输入保留原始毫秒时间戳和版本，
+随机部分按 Client Key 改写；其他标识映射为 UUIDv4 形状，不补造创建时间。
 官方格式的窗口 ID 保留 `{映射后的 thread_id}:{原窗口序号}` 结构，`context_window_id` 作为独立标识处理；
 非官方格式的窗口 ID 按普通标识映射。
-默认使用账号安装身份；Key 配置种子时，每个 Key × 账号组合拥有独立的安装身份，换账号会改变映射。
+同一 Client Key 内的原始标识在换号、安装种子或画像变化后保持相同映射；不同 Client Key 使用独立的会话域。
+安装身份仍按选中账号和 Key 安装种子生成，用于账号身份字段。无 Client Key 的后台请求按账号安装身份映射会话标识。
 HTTP 请求头、正文 metadata、WS 副本及已识别的 Desktop 自动 Git 上下文使用一致映射，UUIDv7 的创建时间仍可见。
 轮次及父子轮次引用保留客户端原值，包括输入项的 `internal_chat_message_metadata_passthrough.turn_id`、
 请求 metadata 中的 `turn_id`、`parent_turn_id`、`root_turn_id`，以及 `x-client-turn-id`、
 Images 的 `x-codex-image-turn-id` 和 Desktop 自动 Git 上下文的 `clientUserMessageId`。
-输入项元数据保持不变。Search 的会话 `id` 按同一安装身份域映射，只替换该值的原始字节，其余正文保持不变。
-`prompt_cache_key` 同样按安装身份映射，保留同一身份内的缓存共享关系；未提供时不补造。
+输入项元数据保持不变。Search 的会话 `id` 按同一 Client Key 域映射，只替换该值的原始字节，其余正文保持不变。
+`prompt_cache_key` 同样按 Client Key 映射，保留客户端显式设置的缓存共享关系；未提供时不补造。
+同一会话换号并提交完整历史时，上游可复用仍有效的匹配前缀缓存，实际命中以返回用量为准。
 官方 Guardian 缓存键中的 UUID 与本次父线程或分类来源线程匹配时，保留 `guardian:` 或
 `guardian-v2:` 前缀并映射同一线程 UUID。其他缓存键按整个值映射。
 受信任插件可读取原始请求，自行生成身份并在 `outbound` 改写完整请求与关联字段；宿主不重新派生或补回业务字段，
 实际选号与计费归属保持不变，详见 [SDK 出站请求准备](../backend/crates/gateway-plugin/sdk/docs/capabilities.md#上游出站准备)。
 续接 response ID、历史 item/call ID、业务正文和未知扩展不参与映射，
-该处理减少显式追踪标识的跨账号复用，不保证会话内容或业务 metadata 无法关联
+上游可以通过稳定标识关联同一 Client Key 下跨账号的会话；原生 response ID、连接和账号状态仍遵守各自续接归属
 
-`x-codex-turn-metadata` 请求头与 `client_metadata` 内的同名字段分别按账号处理并转发。
+`x-codex-turn-metadata` 请求头与 `client_metadata` 内的同名字段分别处理并转发，
+其中安装身份按账号生成，会话关联标识遵循上述 Client Key 映射规则。
 WS 握手的轮次元数据头只随首次请求转发，后续帧在正文中携带本轮元数据。网关优先按当前帧识别普通对话和压缩请求。
 `x-codex-beta-features` 和 `x-responsesapi-include-timing-metrics` 按原始请求头透传
 
@@ -636,6 +636,9 @@ WebSocket 优先依据逐帧 `client_metadata.ws_request_header_x_openai_interna
 | `stream_options.include_usage` | 省略该成员，保留其他流式选项 |
 | `truncation`、`stop_sequences`、`prompt_cache_options` | 分别仅在值为 `"disabled"`、`[]`、`{}` 时省略；显式策略交给上游校验 |
 | 搜索工具声明与 `tool_choice` | `web_search_preview`、`web_search_preview_2025_03_11` 映射为 `web_search`，保留搜索选项；同样适用于 `additional_tools`、`tool_search_output` 和 `allowed_tools` 中的声明 |
+| `access_programs` | 正式生成请求未携带此字段，且选中 OAuth 账号的目标模型目录中 `available_access_programs.cyber` 包含 `standard` 时，补入 `{"cyber":"standard"}`；预热、目录未知或未声明支持时不补，显式字段（含 `null`）原样保留 |
+
+Cyber 默认值在选号后按实际上游模型解析，不使用其他账号或客户端别名的能力。此行为对齐 Codex 未开启 Daybreak 时的 OAuth 默认请求，无需额外客户端设置；API Key 上游不补入，网关不会自动选择 `daybreak_blue` 或 `daybreak_red`
 
 选定 Codex/OAuth 上游后，HTTP 和 WebSocket 按相同规则处理 `input` 中的回放条目，适用于所有 User-Agent。API Key 上游保留这些历史字段
 
@@ -2143,7 +2146,8 @@ OpenAI 授权码交换与令牌刷新请求的连接超时为 30 秒，单次上
 
 `sampledPercent` 是公式中的有效额度进度（百分点），不是时间进度或响应字段
 
-样本仅使用当前额度窗口内、账号加入后开始且截至观测时间已完整交付的请求，缓存命中不重复计入输入
+样本仅使用当前额度窗口内、账号加入后开始且截至观测时间已完整交付的请求，缓存命中不重复计入输入。
+请求记录含点数标记时，其 Token 和等价费用仍计入账号用量，订阅周期累计和预测样本的用量均排除该笔消耗。响应中的额度读数仍可用于采样
 
 重置或套餐变化后重新积累有效进度，中途加入的账号可在新基线后采样。单条历史读数的重置时间偏移不会截断已记录用量。疑似跨周期且仍待确认时，接口保留来源用量并暂停估算，详见[额度预测架构](architecture.md#额度预测)
 
@@ -2576,8 +2580,10 @@ HTTP 返回 `429`，`error.code` 为 `key_daily_budget_exceeded` 或 `key_weekly
 | 条件 | OAuth 账号查询行为 |
 | --- | --- |
 | 首次授权或导入创建账号 | 无论开关状态，保存后均异步查询初始额度和目录 |
-| `true` | 后台按平台周期刷新。周期额度查询跳过停用、凭据无效或已封禁的账号 |
-| `false` | 后台停止周期查询。重新授权、更新已有账号以及读取目录时不自动补查；需要新数据时手动刷新额度或目录 |
+| `true`（定时刷新） | 后台按需刷新。周期额度查询跳过停用、凭据无效或已封禁的账号 |
+| `false`（零主动探测） | 后台停止周期查询。重新授权、更新已有账号以及读取目录时不自动补查，需要新数据时手动刷新额度或目录 |
+
+「定时刷新」会在有用量的窗口重置 2 分钟后安排复查。即使其他组仍可用、期间没有新请求，也会复查。整号耗尽时按账号恢复时间复查。账号页自动读取已保存的额度，实际用量以上游查询结果为准
 
 该开关不影响 OAuth 凭据续期、GenAI API Key 账号的目录刷新或模型调度。OAuth 账号按上游额度分组调度，同组模型共享 5 小时、周等窗口。任一窗口耗尽即暂停该组，所有组都耗尽时账号显示「配额耗尽」，首个组恢复后账号可重新参与调度。上游未提供期限时等待 5 分钟
 
@@ -2610,7 +2616,7 @@ HTTP 返回 `429`，`error.code` 为 `key_daily_budget_exceeded` 或 `key_weekly
 0% 或缺少活跃证据时允许一次轻量预热，不通过倒计时差值判断活跃，也不额外回查额度。
 因此已激活但显示 0% 的账号也可能收到预热请求。
 不存在的本地时刻跳过，重复时刻只执行较早一次；执行进度跨重启保留，时钟回拨不补跑已领取时刻之前的时段。
-预热每轮采用当前 OpenAI 全局客户端身份，不使用单个 Key 的覆盖。
+预热每轮采用当前 OpenAI 全局客户端画像，不使用单个 Key 的覆盖；安装身份按[请求头与身份](#请求头与身份)使用账号持久化值。
 只有收到响应成功终态才记为预热成功；预热不计入客户端业务用量
 
 ### 请求位置
@@ -2879,6 +2885,9 @@ Chat Completions 和 Responses 通过原生 OpenAI Provider 选号时，缺少�
 任一项大于 `0` 时，只比较所选窗口的加权重置分，严格优先最高分，不混入其他评分维度，也不轮换近似同分账号。
 设为 `{"fiveHour":0,"weekly":1,"monthly":0}` 即可优先周重置更早的账号；只有一项非零时，调大该系数不会改变排序。
 缺失或已过期的所选窗口不加分，不回退到未启用窗口。同分时依次比较并发占用、上次使用时间和账号 ID。
+OpenAI OAuth 账号开启临期自动用卡且剩余周额度上限留空时，已知的未来用卡计划可把周窗口的排序时间提前。
+额度调度比较周窗口时，取自然重置和计划用卡中较早的时间；全零配置也会将该时间纳入最早窗口比较。
+到达计划时间或确认用卡后，该计划退出排序。用卡由[后台任务](#主动额度重置卡)独立执行。
 读取设置额外返回只读 `quotaResetWindowWeightsDefaults`，内容为上述全零对象，更新时不可提交该只读字段
 
 两种策略均在没有可用亲和时，于最高可用权重层内选择账号，继续遵守账号资格、额度和并发限制。
@@ -2906,10 +2915,16 @@ Token，范围 0～1000000、最多四位小数。`"0"` 表示免费，缺少整
 
 `bands` 可用键为 `standard`、`fast`、`ultrafast`、`flex`、`long_standard`、`long_fast`、`long_ultrafast`、`long_flex`、`image`。
 OpenAI 长上下文为输入超过 272000 Token，xAI 为输入达到 200000 Token；仍按 Provider 支持的
-模型与服务档位判断是否能估算。OpenAI 内置 Ultrafast 价目覆盖 `gpt-6-astra`、`gpt-6.1-sol`、
+模型与服务档位判断是否能估算。[GPT-6.3 Astra](https://developers.openai.com/api/docs/models/gpt-6.3-astra)
+内置标准和 Fast 的长短上下文价目，音频与视频帧按上游报告的输入用量计费，视频读取无额外调用费。
+OpenAI 内置 Ultrafast 价目覆盖 `gpt-6-astra`、`gpt-6.1-sol`、
 `gpt-6.2-astra` 和 `gpt-6.2-sol`，均按对应上下文标准价的 6 倍估算。
 xAI 不接受 `flex`、`long_flex`、`ultrafast`、`long_ultrafast`、`image`。图像端点的 `standard`
 用于文本输入，`image` 用于图像 Token；不能用文本输出单价替代图像输出单价。用量无法完整拆分时不估算
+
+OpenAI 内置单独收取缓存写入费的型号中，`cacheWrite` 表示 30 分钟写入单价，12 小时写入按其两倍计费。
+Responses 返回 `usage.input_tokens_details.cache_write_tokens_details` 时，按两种时长分别计算，
+明细展示加权单价。时长明细不完整或与写入总量不符时不估算，仅返回总量时按默认 30 分钟计费
 
 Antigravity 内置已登记 Gemini、Claude 和 GPT-OSS 模型的公开 API 参考价，思考档位共用对应基础模型单价；
 参考价用于本地费用估算，不代表订阅套餐的现金账单。`models.dev` 同步通过 Provider 明确登记的对应关系读取
@@ -2939,6 +2954,7 @@ JSON 或 SSE 完整结束后按最终累计用量保存一次费用快照
 返回 422；Provider、模型 ID、批量数量、倍率上限和不支持的档位等业务校验错误返回 400。
 定价页按当前选择的 Provider 预览和确认同步；来源没有该平台的价目时提示手动定价。
 models.dev 同步按各 Provider 声明的模型来源、音频输入计价条件和上下文阈值导入文本 Token 单价。
+音频输入价与对应档位文本输入价相同时，可共用输入单价；存在不同音频输入价时，仅允许明确声明可独立采用文本单价的平台导入。
 价格不完整或与声明不匹配的模型在 `skipped` 中返回 `provider/model`。确认会重新抓取价目；若与预览不同返回 400，
 需重新预览。来源不可用返回 502，已有价目保持不变。`preview` 必须原样提交，`models` 按 Provider
 指定 1～10000 个待同步模型；空选择或未登记的模型返回 400。同步只更新选中模型的来源层，未选中模型
@@ -3422,6 +3438,8 @@ Antigravity 的展示名取自请求时已观测到的 Google 套餐描述，快
 缺少 `metric`、选择其他卡片的指标或传入未知指标均返回 `400`
 
 ### 记录范围与统计口径
+
+管理端请求列表与首页最近请求的 `quotaCreditsUsed` 根据历史响应判断。OpenAI 成功推理的活动额度桶明确耗尽、禁止继续使用套餐且点数可用时标记为 `true`。预热、失败或缺少依据时为 `false`。该标记不提供单次扣点金额
 
 OpenAI 推理强度优先取 `input` 中最后一条 `type: "configuration_update"` 项的 `reasoning.effort`，
 原生续接未再次更新时沿用已关联响应的配置，否则取请求顶层 `reasoning.effort`。

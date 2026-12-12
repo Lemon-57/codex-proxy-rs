@@ -775,11 +775,12 @@ const OFFICIAL_FIXTURE: &[u8] =
 
 #[tokio::test]
 async fn replay_compatibility_should_remove_only_reasoning_status_on_both_transports() {
+    let call_id = format!("call_{}", "x".repeat(102));
     let input = json!([
         {"type":"message","role":"user","status":"completed","content":[{"type":"input_text","text":"hello"}]},
         {"type":"reasoning","id":"rs_replay","status":"completed","summary":[],"content":[],"encrypted_content":"test-cipher","extension":{"status":"keep","content":[1]}},
-        {"type":"function_call","call_id":"call_replay","name":"echo","arguments":"{}","status":"completed"},
-        {"type":"function_call_output","call_id":"call_replay","output":{"status":"keep","content":[1]},"status":"completed"},
+        {"type":"function_call","call_id":call_id,"name":"echo","arguments":"{}","status":"completed"},
+        {"type":"function_call_output","call_id":call_id,"output":{"status":"keep","content":[1]},"status":"completed"},
         {"type":"tool_search_output","call_id":"call_search","status":"completed","tools":[]},
         {"type":"reasoning","status":"in_progress","summary":[],"encrypted_content":"second-test-cipher"},
         {"type":"future_item","status":"keep","content":[1]},
@@ -1008,7 +1009,7 @@ async fn capture_downstream_with_settings(
     } else {
         create_account(&store, "acct_provider_contract").await;
     }
-    let operation = Operation::Generate(GenerateRequest::from_protocol_payload(
+    let mut generate = GenerateRequest::from_protocol_payload(
         ProtocolPayload::json_object("openai", original.as_object().unwrap().clone())
             .unwrap()
             .with_context(Map::from_iter([
@@ -1018,7 +1019,25 @@ async fn capture_downstream_with_settings(
                     json!(if lite { "true" } else { "false" }),
                 ),
             ])),
-    ));
+    );
+    if original.get("generate") == Some(&Value::Bool(false)) {
+        // 此夹具未装配会话身份服务，预热需要已有会话才能建立池化连接
+        generate = generate.with_provider_session_state(
+            ProviderSessionState::new(
+                "openai",
+                json!({
+                    "account_id":"acct_provider_contract",
+                    "conversation_id":"capture-prewarm",
+                    "continuation_scope":"persisted"
+                })
+                .as_object()
+                .unwrap()
+                .clone(),
+            )
+            .unwrap(),
+        );
+    }
+    let operation = Operation::Generate(generate);
     let provider = if let Some(catalog) = catalog {
         seed_account_catalog(&store, "acct_provider_contract", u8::from(api_key), catalog).await;
         provider_with_catalog_and_base_url(&store, base_url).await
@@ -6468,7 +6487,7 @@ async fn runtime_routing_headers_override_request_identity_and_clear_when_unset(
 const KEY_INSTALLATION_SEED: &str = "3b11bc82-c666-417d-b9ff-2a34fd040385";
 
 #[tokio::test]
-async fn installation_seed_scopes_http_identity_and_cache_by_key_and_account() {
+async fn installation_seed_scopes_account_identity_while_cache_follows_client_key() {
     let store = Arc::new(MemoryAccountStore::default());
     create_account(&store, "acct_scope_same").await;
     create_account(&store, "acct_scope_new").await;
@@ -6606,17 +6625,14 @@ async fn installation_seed_scopes_http_identity_and_cache_by_key_and_account() {
             .len(),
         6
     );
-    assert_eq!(bodies[0]["prompt_cache_key"], bodies[7]["prompt_cache_key"]);
-    assert_eq!(bodies[1]["prompt_cache_key"], bodies[5]["prompt_cache_key"]);
-    assert_eq!(bodies[1]["prompt_cache_key"], bodies[8]["prompt_cache_key"]);
-    assert_eq!(
-        [0, 1, 2, 3, 4, 6]
-            .map(|i| bodies[i]["prompt_cache_key"].as_str().unwrap())
-            .into_iter()
-            .collect::<BTreeSet<_>>()
-            .len(),
-        6
-    );
+    for index in [1, 2, 5, 6, 7, 8] {
+        assert_eq!(
+            bodies[0]["prompt_cache_key"],
+            bodies[index]["prompt_cache_key"]
+        );
+    }
+    assert_eq!(bodies[3]["prompt_cache_key"], bodies[4]["prompt_cache_key"]);
+    assert_ne!(bodies[0]["prompt_cache_key"], bodies[3]["prompt_cache_key"]);
 }
 
 #[tokio::test]
@@ -11028,6 +11044,7 @@ async fn successful_http_sse_rate_limit_event_persists_structured_exhaustion() {
     let reset_at = 1_900_000_000_u64;
     let rate_limit_event = json!({
         "type": "codex.rate_limits",
+        "credits": {"has_credits": true, "unlimited": false},
         "rate_limits": {
             "allowed": false,
             "limit_reached": true,
@@ -11069,9 +11086,17 @@ async fn successful_http_sse_rate_limit_event_persists_structured_exhaustion() {
         )
         .await
         .expect("prepare provider stream");
+    let mut response_metadata = None;
     while let Some(event) = stream.next().await {
-        event.expect("successful upstream response");
+        let event = event.expect("successful upstream response");
+        if let Some(metadata) = event
+            .response_observation()
+            .and_then(|o| o.provider_metadata())
+        {
+            response_metadata = Some(serde_json::from_str::<Value>(metadata.as_json()).unwrap());
+        }
     }
+    assert_eq!(response_metadata.unwrap()["quotaCreditsUsed"], true);
 
     let account = store
         .account(account_id)

@@ -47,6 +47,6 @@ pub use store::{
     AccountCatalogObservation, AccountCatalogOmissions, AutomaticRefreshCommit,
     AutomaticRefreshOutcome, DeferAccountRefresh, OAuthAccessTokenRejected,
     OAuthAccessTokenRejectedOutcome, ProviderAccountStore, QuotaWarmupState,
-    QuotaWarmupStateUpdate, RecentRequestStore, StoredAccountCatalog,
+    QuotaWarmupStateUpdate, RecentRequestStore, SessionDataRevision, StoredAccountCatalog,
 };
 pub use upstream::*;

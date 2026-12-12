@@ -147,7 +147,7 @@ impl ScheduledTask for XaiQuotaCatalogTask {
         Box::pin(async move {
             let cancellation = context.cancellation();
             let Some(accounts) = cancellation
-                .run_until_cancelled(self.accounts.list_for_provider(&self.provider_kind))
+                .run_until_cancelled(self.accounts.list_for_provider(&self.provider_kind, true))
                 .await
             else {
                 return Ok(());

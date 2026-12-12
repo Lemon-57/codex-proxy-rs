@@ -156,7 +156,7 @@ impl CodexCredentialQuotaService {
     ) -> Result<CodexQuotaSyncSummary, CodexCredentialQuotaError> {
         let mut summary = CodexQuotaSyncSummary::default();
         let Some(accounts) = cancellation
-            .run_until_cancelled(self.repository.list_for_provider())
+            .run_until_cancelled(self.repository.list_for_provider(true))
             .await
         else {
             return Ok(summary);
