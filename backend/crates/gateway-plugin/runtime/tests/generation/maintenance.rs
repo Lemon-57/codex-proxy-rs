@@ -162,25 +162,11 @@ async fn start(
         core.snapshot_control(),
     );
     runtime.bind_resource_ports(&resources).unwrap();
-    let WorkerContribution::Registration(registration) = runtime
-        .maintenance_worker_with_account_changes(
-            core.snapshots(),
-            environment.store.account_state_notifications(),
-        )
-        .unwrap()
-    else {
-        panic!("maintenance registration")
-    };
-    let WorkerRunnable::Daemon { task, .. } = registration.runnable else {
-        panic!("maintenance daemon")
-    };
-    let stop = CancellationToken::new();
-    let cancellation = stop.clone();
-    let task = tokio::spawn(async move {
-        task.run(WorkerDaemonContext::new(cancellation))
-            .await
-            .unwrap();
-    });
+    let (stop, task) = run_maintenance_with_account_changes(
+        &runtime,
+        core.snapshots(),
+        environment.store.account_state_notifications(),
+    );
     (runtime, core, resources, stop, task)
 }
 
@@ -600,6 +586,75 @@ async fn resource_transactions_enforce_ownership_current_revision_and_idempotent
     environment.close().await;
 }
 
+fn run_maintenance(
+    runtime: &Arc<PluginRuntime>,
+    snapshots: RuntimeSnapshotHandle,
+) -> (CancellationToken, tokio::task::JoinHandle<()>) {
+    run_maintenance_with_account_changes(runtime, snapshots, Default::default())
+}
+
+fn run_maintenance_with_account_changes(
+    runtime: &Arc<PluginRuntime>,
+    snapshots: RuntimeSnapshotHandle,
+    account_changes: gateway_core::account::AccountStateNotifications,
+) -> (CancellationToken, tokio::task::JoinHandle<()>) {
+    let WorkerContribution::Registration(registration) = runtime
+        .maintenance_worker_with_account_changes(snapshots, account_changes)
+        .unwrap()
+    else {
+        panic!("maintenance worker registration")
+    };
+    let WorkerRunnable::Daemon { task, .. } = registration.runnable else {
+        panic!("maintenance daemon")
+    };
+    let stop = CancellationToken::new();
+    let running = tokio::spawn({
+        let stop = stop.clone();
+        async move { task.run(WorkerDaemonContext::new(stop)).await.unwrap() }
+    });
+    (stop, running)
+}
+
+#[tokio::test]
+async fn long_maintenance_budget_allows_a_managed_http_request() {
+    use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method};
+
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(204))
+        .mount(&server)
+        .await;
+    let (cache, store, runtime) =
+        super::setup_with_contributions(Contributions::from([crate::support::contribution(
+            Capability::Maintenance,
+            vec![Stage::Maintenance],
+            vec![],
+            vec![],
+        )]))
+        .await;
+    let runtime = Arc::new(runtime);
+    let markers = tempfile::tempdir().unwrap();
+    let marker = markers.path().join("http");
+    let mut instances = store.snapshot.lock().unwrap().clone();
+    instances.instances[0].configuration = json!({
+        "call_budgets_ms":{"maintenance":600_000},
+        "http_probe_methods":["plugin.reconcile"],
+        "http_probe_url":server.uri(),
+        "http_probe_body_bytes":0,
+        "http_probe_marker":marker,
+    });
+    let snapshots = RuntimeSnapshotHandle::default();
+    publish(&runtime, &snapshots, instances).await;
+    let (stop, running) = run_maintenance(&runtime, snapshots.clone());
+    let probe = wait_records(&marker, 1).await;
+    stop.cancel();
+    running.await.unwrap();
+    snapshots.suspend();
+    runtime.shutdown().await;
+    super::wait_until_empty(cache.path()).await;
+    assert_eq!(probe[0]["status"], 204);
+}
+
 #[tokio::test]
 async fn unrelated_publications_preserve_inflight_maintenance_and_replacement_waits_for_cancel() {
     let (cache, store, runtime) =
@@ -631,19 +686,7 @@ async fn unrelated_publications_preserve_inflight_maintenance_and_replacement_wa
         .collect();
     let snapshots = RuntimeSnapshotHandle::default();
     publish(&runtime, &snapshots, instances.clone()).await;
-    let WorkerContribution::Registration(registration) =
-        runtime.maintenance_worker(snapshots.clone()).unwrap()
-    else {
-        panic!("maintenance worker registration")
-    };
-    let WorkerRunnable::Daemon { task, .. } = registration.runnable else {
-        panic!("maintenance daemon")
-    };
-    let stop = CancellationToken::new();
-    let running = tokio::spawn({
-        let stop = stop.clone();
-        async move { task.run(WorkerDaemonContext::new(stop)).await.unwrap() }
-    });
+    let (stop, running) = run_maintenance(&runtime, snapshots.clone());
     let a = markers.path().join("a");
     let b = markers.path().join("b");
     assert_eq!(wait_records(&a, 1).await[0]["phase"], "start");

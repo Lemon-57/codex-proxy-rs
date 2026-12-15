@@ -3,6 +3,9 @@ import appearance from './appearance.json'
 import auth from './auth.json'
 import common from './common.json'
 import dashboard from './dashboard.json'
+import fleetReauth from './fleetReauth.json'
+import fleetSettings from './fleetSettings.json'
+import fleetTeams from './fleetTeams.json'
 import groups from './groups.json'
 import keys from './keys.json'
 import navigation from './navigation.json'
@@ -20,6 +23,9 @@ export default {
   ...auth,
   ...common,
   ...dashboard,
+  ...fleetReauth,
+  ...fleetSettings,
+  ...fleetTeams,
   ...groups,
   ...keys,
   ...navigation,

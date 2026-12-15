@@ -20,6 +20,7 @@ mod prompt_rewrite;
 pub mod provider;
 mod recent_request_persistence;
 pub mod response_control;
+mod retry;
 pub mod upstream_adapter;
 
 use crate::lifecycle::{Deadline, LeaseGuard};
@@ -43,7 +44,7 @@ use crate::account::{
 };
 use crate::engine::continuation::{ContinuationBinding, NativeContinuationPin};
 use crate::error::{
-    GatewayError, ProviderConnectionObservation, ProviderError, ProviderErrorKind, StoreError,
+    self, GatewayError, ProviderConnectionObservation, ProviderError, ProviderErrorKind, StoreError,
 };
 use crate::event::ProviderEvent;
 use crate::identity::ProviderKind;
@@ -728,7 +729,10 @@ impl AttemptContext {
     /// 原生响应可交付可替换前导事件；中间件可能改变其输出语义
     #[must_use]
     pub fn allows_replayable_prelude(&self) -> bool {
-        self.request.middleware.is_none()
+        self.request
+            .middleware
+            .as_ref()
+            .is_none_or(middleware::FrozenMiddlewarePlan::allows_replayable_prelude)
     }
 
     #[must_use]
@@ -832,6 +836,15 @@ impl AttemptContext {
     #[must_use]
     pub const fn request_id(&self) -> &ModelRequestId {
         self.request.request_id()
+    }
+
+    /// 使用入口记录的请求时间，避免跨尝试重建响应身份时发生漂移
+    #[must_use]
+    pub fn request_started_at(&self) -> SystemTime {
+        self.request
+            .lease_metadata
+            .as_ref()
+            .map_or_else(SystemTime::now, |metadata| metadata.started_at)
     }
 
     /// 返回隔离 Provider 会话与缓存身份的下游租户引用
@@ -1243,6 +1256,7 @@ pub struct ModelRequestFinalization {
     pub upstream_request_id: Option<String>,
     pub upstream_response_id: Option<String>,
     pub upstream_transport: Option<String>,
+    pub session_transport_recovery: Option<observation::SessionTransportRecovery>,
     pub http_version: Option<String>,
     pub websocket_pool: Option<String>,
     pub service_tier: Option<String>,

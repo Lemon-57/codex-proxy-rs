@@ -27,6 +27,7 @@ pub struct SettingsValues {
     pub(crate) key_queue_timeout_seconds: u32,
     pub(crate) account_queue_timeout_seconds: u32,
     pub(crate) switch_account_on_queue_failure: bool,
+    pub(crate) max_same_account_retries: u32,
     pub(crate) max_retry_after_seconds: u32,
     pub(crate) openai_guardian_reserved_concurrency: u32,
     pub(crate) openai_websocket_pool: crate::settings::OpenAiWebSocketPoolSettings,
@@ -37,7 +38,7 @@ pub struct SettingsValues {
     pub(crate) responses_max_decompressed_body_bytes: u64,
     pub(crate) smart_scheduling: crate::account::SmartSchedulingConfig,
     #[serde(default)]
-    pub(crate) quota_reset_window_weights: crate::account::ResetWindowWeights,
+    pub(crate) quota_reset_window_weights: crate::account::QuotaResetConfig,
     pub(crate) rotation_strategy: String,
     pub(crate) model_mappings: Arc<BTreeMap<String, String>>,
     pub(crate) min_codex_desktop_version: Option<String>,
@@ -104,6 +105,12 @@ impl SettingsValues {
         self
     }
 
+    #[must_use]
+    pub const fn with_max_same_account_retries(mut self, retries: u32) -> Self {
+        self.max_same_account_retries = retries;
+        self
+    }
+
     /// 网关接受的单次服务器建议等待上限，超过时交由既有换号或错误出口处理
     #[must_use]
     pub const fn with_max_retry_after_seconds(mut self, seconds: u32) -> Self {
@@ -159,7 +166,7 @@ impl SettingsValues {
     #[must_use]
     pub const fn with_quota_reset_window_weights(
         mut self,
-        weights: crate::account::ResetWindowWeights,
+        weights: crate::account::QuotaResetConfig,
     ) -> Self {
         self.quota_reset_window_weights = weights;
         self
@@ -264,6 +271,7 @@ impl SettingsValues {
             key_queue_timeout_seconds: 30,
             account_queue_timeout_seconds: 30,
             switch_account_on_queue_failure: false,
+            max_same_account_retries: 3,
             max_retry_after_seconds: 240,
             openai_guardian_reserved_concurrency: 0,
             openai_websocket_pool: Default::default(),
@@ -273,7 +281,7 @@ impl SettingsValues {
             session_affinity_ttl_hours: 24,
             responses_max_decompressed_body_bytes: 64 * 1024 * 1024,
             smart_scheduling: crate::account::SmartSchedulingConfig::default(),
-            quota_reset_window_weights: crate::account::ResetWindowWeights::default(),
+            quota_reset_window_weights: crate::account::QuotaResetConfig::default(),
             rotation_strategy: rotation_strategy.into(),
             model_mappings: Arc::new(model_mappings),
             min_codex_desktop_version,
@@ -298,12 +306,13 @@ impl SettingsValues {
     }
 }
 
-/// 请求排队与账号选择的数值约束；返回不合法的设置字段
+/// 请求排队、重试和账号选择的数值约束，返回不合法的设置字段
 pub fn validate_request_limits(
     max_waiting_per_key: u32,
     max_waiting_per_account: u32,
     key_timeout_seconds: u32,
     account_timeout_seconds: u32,
+    max_same_account_retries: u32,
     max_account_rotations: u32,
     affinity_ttl_hours: u32,
 ) -> Result<(), &'static str> {
@@ -319,7 +328,11 @@ pub fn validate_request_limits(
             "account_queue_timeout_seconds",
         ),
         (
-            max_account_rotations <= crate::account::MAX_ACCOUNT_ROTATIONS,
+            max_same_account_retries < super::MAX_REQUEST_ATTEMPTS,
+            "max_same_account_retries",
+        ),
+        (
+            max_account_rotations < super::MAX_REQUEST_ATTEMPTS,
             "max_account_rotations",
         ),
         (

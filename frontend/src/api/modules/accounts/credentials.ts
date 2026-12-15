@@ -103,6 +103,7 @@ interface AccountExportParam {
 }
 
 interface AccountExportResponse {
+  version: 1
   exportedAt: string
   fileName: string
   documents: unknown[]

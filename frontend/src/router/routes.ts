@@ -58,6 +58,25 @@ export const routes: RouteRecordRaw[] = [
         component: () => import('@/views/usage/index.vue'),
       },
       {
+        path: 'reauth',
+        name: 'fleet-reauth',
+        component: () => import('@/views/fleet-reauth/index.vue'),
+      },
+      {
+        path: 'teams',
+        name: 'fleet-teams',
+        component: () => import('@/views/fleet-teams/index.vue'),
+      },
+      {
+        path: 'free-pool',
+        redirect: '/accounts',
+      },
+      {
+        path: 'fleet-settings',
+        name: 'fleet-settings',
+        component: () => import('@/views/fleet-settings/index.vue'),
+      },
+      {
         path: 'plugins',
         children: [
           {

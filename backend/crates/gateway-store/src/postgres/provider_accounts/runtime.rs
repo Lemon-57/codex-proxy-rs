@@ -1,60 +1,20 @@
-//! 持久账号事实与可丢失冷却事实的统一状态投影
+//! 概览所需的账号状态与并发事实
 
-use std::{collections::BTreeMap, time::SystemTime};
+use gateway_admin::model::{Revision, observability::DashboardAccount};
 
-use futures::future::join_all;
-use gateway_core::{
-    account::{
-        AccountStatusFacts, AccountStatusProjection, ProviderAccountId,
-        resolve_provider_account_status,
-    },
-    provider_ports::ProviderCooldownPort,
-};
-
-use super::ProviderAccountSummary;
-
+// 账号列表和详情必须保留 Provider 感知投影：
+// Antigravity OAuth 已确认封禁在禁用后仍显示为错误，不能退化为普通禁用
 pub(crate) fn account_directory_projection(
-    account: &ProviderAccountSummary,
-    now: SystemTime,
+    account: &gateway_admin::model::accounts::AccountRecord,
     runtime: &gateway_admin::model::accounts::AccountRuntimeSnapshot,
+    now: std::time::SystemTime,
 ) -> (
-    AccountStatusProjection,
+    gateway_core::account::AccountStatusProjection,
     Vec<gateway_core::provider_ports::ProviderScopedCooldown>,
 ) {
-    let models = runtime
-        .model_cooldowns
-        .get(&account.id)
-        .into_iter()
-        .flatten()
-        .filter(|cooldown| {
-            cooldown.credential_revision().get() == account.credential_revision.get()
-                && cooldown.until() > now
-        })
-        .cloned()
-        .collect::<Vec<_>>();
-    let mut projection =
-        account_status_projection(account, now, runtime.cooldown.get(&account.id).copied());
-    // 目录汇总展示部分模型受限，不将其写入整账号 cooldown 或用于其他模型的调度
-    if !models.is_empty()
-        && matches!(
-            projection.status,
-            gateway_core::account::AccountStatus::Normal
-                | gateway_core::account::AccountStatus::QuotaPaused
-        )
-    {
-        projection.status = gateway_core::account::AccountStatus::RateLimited;
-    }
-    (projection, models)
-}
-
-#[must_use]
-pub(crate) fn account_status_projection(
-    account: &ProviderAccountSummary,
-    now: SystemTime,
-    cooldown: Option<gateway_core::account::AccountCooldown>,
-) -> AccountStatusProjection {
-    resolve_provider_account_status(
-        &AccountStatusFacts {
+    let cooldown = runtime.cooldown.get(&account.id).copied();
+    let mut projection = gateway_core::account::resolve_provider_account_status(
+        &gateway_core::account::AccountStatusFacts {
             quota_paused: account.quota_paused,
             enabled: account.enabled,
             credential_state: account.credential_state,
@@ -65,52 +25,38 @@ pub(crate) fn account_status_projection(
             last_error_message: account.last_error_message.clone(),
         },
         now,
-        &account.provider_kind,
+        account.provider_kind.as_str(),
         &account.authentication_kind,
-    )
-}
-
-/// 尽力读取账号当前有效的 429 冷却
-///
-/// 冷却属于可丢失的账号级运行时事实：端口不可用、单条读取失败或脏账号 ID
-/// 都视为没有冷却，不污染持久账号状态
-/// 凭据轮换不会解除上游对同一账号的限流
-pub(crate) async fn load_cooldown(
-    cooldowns: Option<&dyn ProviderCooldownPort>,
-    accounts: &[ProviderAccountStatus],
-    now: SystemTime,
-) -> BTreeMap<String, gateway_core::account::AccountCooldown> {
-    let Some(cooldowns) = cooldowns else {
-        return BTreeMap::new();
-    };
-    let mut result = BTreeMap::new();
-    for accounts in accounts.chunks(crate::redis::ACCOUNT_STATE_READ_CONCURRENCY) {
-        let reads = accounts.iter().map(|account| async move {
-            let account_id = ProviderAccountId::new(account.id.clone()).ok()?;
-            let cooldown = cooldowns.read(&account_id).await.ok().flatten()?;
-            cooldown
-                .scheduling_state()
-                .is_active(now)
-                .then(|| (account.id.clone(), cooldown.scheduling_state()))
-        });
-        result.extend(join_all(reads).await.into_iter().flatten());
+    );
+    let model_cooldowns = runtime
+        .model_cooldowns
+        .get(&account.id)
+        .map(|models| {
+            models
+                .iter()
+                .filter(|cooldown| {
+                    cooldown.credential_revision().get() == account.credential_revision.get()
+                        && cooldown.until() > now
+                })
+                .cloned()
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    if !model_cooldowns.is_empty()
+        && matches!(
+            projection.status,
+            gateway_core::account::AccountStatus::Normal
+                | gateway_core::account::AccountStatus::QuotaPaused
+        )
+    {
+        projection.status = gateway_core::account::AccountStatus::RateLimited;
     }
-    result
-}
-
-/// Dashboard 仅需状态事实、账号标识和并发覆盖，不读取身份资料与代理位置
-pub(crate) struct ProviderAccountStatus {
-    pub id: String,
-    pub provider_kind: String,
-    pub plan_type: Option<String>,
-    pub concurrency_limit: Option<gateway_core::account::AccountConcurrencyLimit>,
-    pub quota_version: Option<gateway_core::account::QuotaObservationVersion>,
-    pub facts: AccountStatusFacts,
+    (projection, model_cooldowns)
 }
 
 pub(crate) async fn load_account_statuses<'e, E: sqlx::Executor<'e, Database = sqlx::Postgres>>(
     executor: E,
-) -> crate::StoreResult<Vec<ProviderAccountStatus>> {
+) -> crate::StoreResult<Vec<DashboardAccount>> {
     use super::rows::{account_status_facts_from_row, get};
     let rows = sqlx::query(
         "select id, provider_kind, plan_type, enabled, quota_paused, concurrency_limit, credential_revision, quota_observed_at, credential_state, access_token_expires_at,
@@ -131,7 +77,10 @@ pub(crate) async fn load_account_statuses<'e, E: sqlx::Executor<'e, Database = s
                         .ok_or_else(|| super::invalid("invalid concurrency_limit"))
                 })
                 .transpose()?;
-            Ok(ProviderAccountStatus {
+            let revision = super::to_u64(get(row, "credential_revision")?)?;
+            Ok(DashboardAccount {
+                credential_revision: Revision::new(revision)
+                    .map_err(|_| super::invalid("invalid credential revision"))?,
                 quota_version: if concurrency_limit.is_none() {
                     super::quota_version_from_row(row)?
                 } else {

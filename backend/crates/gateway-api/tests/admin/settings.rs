@@ -97,11 +97,12 @@ fn update_body() -> Value {
         "keyQueueTimeoutSeconds": 30,
         "accountQueueTimeoutSeconds": 30,
         "switchAccountOnQueueFailure": false,
+        "maxSameAccountRetries": 3,
         "maxRetryAfterSeconds": 240,
         "responsesMaxDecompressedBodyBytes": 67108864,
         "rotationStrategy": "round_robin",
         "smartScheduling": gateway_core::account::SmartSchedulingConfig::default(),
-        "quotaResetWindowWeights": gateway_core::account::ResetWindowWeights::default(),
+        "quotaResetWindowWeights": gateway_core::account::QuotaResetConfig::default(),
         "minCodexDesktopVersion": "26.825.6671",
         "minCodexCliVersion": "0.40.0",
         "usageRetentionDays": 31,
@@ -210,19 +211,6 @@ async fn privacy_save_requires_provider_validation_and_preview_requires_admin_au
     assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
 }
 
-#[test]
-fn privacy_policy_is_required_and_rejects_unknown_contract_fields() {
-    let mut missing = update_body();
-    missing
-        .as_object_mut()
-        .unwrap()
-        .remove("codexPrivacyPolicy");
-    assert!(serde_json::from_value::<UpdateRuntimeSettingsRequest>(missing).is_err());
-    let mut unknown = update_body();
-    unknown["codexPrivacyPolicy"]["unknownField"] = json!(true);
-    assert!(serde_json::from_value::<UpdateRuntimeSettingsRequest>(unknown).is_err());
-}
-
 #[tokio::test]
 async fn error_protection_rules_round_trip_and_invalid_policy_does_not_replace_them() {
     let fixture = AdminTestFixture::new().await;
@@ -293,18 +281,31 @@ async fn error_protection_rules_round_trip_and_invalid_policy_does_not_replace_t
 
 #[test]
 fn prompt_rewrite_requires_names_and_prefixes_and_rejects_unknown_fields() {
-    let mut body = update_body();
-    for rule in [
-        json!({"name":"规则", "matchMode":"prefix", "pattern":"prefix", "replacement":"", "unknownField":["xai"]}),
-        json!({"name":"规则", "matchMode":"prefix", "pattern":"", "replacement":""}),
-        json!({"matchMode":"prefix", "pattern":"prefix", "replacement":""}),
-        json!({"name":"规则", "pattern":"prefix", "replacement":""}),
-        json!({"name":"规则", "matchMode":"unknown", "pattern":"prefix", "replacement":""}),
-        json!({"name":"", "matchMode":"prefix", "pattern":"prefix", "replacement":""}),
-        json!({"name":"  ", "matchMode":"prefix", "pattern":"prefix", "replacement":""}),
+    let mut baseline = update_body();
+    baseline["promptRewriteRules"] = json!([{
+        "name":"规则", "matchMode":"prefix", "pattern":"prefix", "replacement":""
+    }]);
+    serde_json::from_value::<UpdateRuntimeSettingsRequest>(baseline.clone()).unwrap();
+    for (field, value) in [
+        ("unknownField", Some(json!(true))),
+        ("pattern", Some(json!(""))),
+        ("name", None),
+        ("matchMode", None),
+        ("matchMode", Some(json!("unknown"))),
+        ("name", Some(json!(""))),
+        ("name", Some(json!("  "))),
     ] {
-        body["promptRewriteRules"] = json!([rule]);
-        assert!(serde_json::from_value::<UpdateRuntimeSettingsRequest>(body.clone()).is_err());
+        let mut body = baseline.clone();
+        let rule = &mut body["promptRewriteRules"][0];
+        if let Some(value) = value {
+            rule[field] = value;
+        } else {
+            rule.as_object_mut().unwrap().remove(field).unwrap();
+        }
+        assert!(
+            serde_json::from_value::<UpdateRuntimeSettingsRequest>(body).is_err(),
+            "{field}"
+        );
     }
 }
 
@@ -352,19 +353,6 @@ async fn prompt_rewrite_preview_uses_runtime_matching_and_rejects_invalid_rules(
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
 }
 
-#[test]
-fn error_protection_requires_an_explicit_policy_in_settings_replacement() {
-    let mut missing = update_body();
-    missing
-        .as_object_mut()
-        .unwrap()
-        .remove("accountErrorProtection");
-    assert!(serde_json::from_value::<UpdateRuntimeSettingsRequest>(missing).is_err());
-    let mut unknown = update_body();
-    unknown["accountErrorProtection"]["unknownField"] = json!(true);
-    assert!(serde_json::from_value::<UpdateRuntimeSettingsRequest>(unknown).is_err());
-}
-
 #[tokio::test]
 async fn scheduling_settings_round_trip_and_invalid_updates_leave_the_saved_value_intact() {
     let fixture = AdminTestFixture::new().await;
@@ -372,7 +360,7 @@ async fn scheduling_settings_round_trip_and_invalid_updates_leave_the_saved_valu
     let mut body = update_body();
     let custom = json!({"loadWeight": 2.0, "quotaWeight": 0.0, "healthWeight": 1.0, "latencyWeight": 0.5, "resetWeight": 1.2, "queueWeight": 2.3, "resetWindowWeights":{"fiveHour":0.0,"weekly":1.5,"monthly":0.0}});
     body["smartScheduling"] = custom.clone();
-    let windows = json!({"fiveHour":2.5,"weekly":0.0,"monthly":1.0});
+    let windows = json!({"fiveHour":0.0,"weekly":1.0,"monthly":0.0,"toleranceMinutes":30});
     body["quotaResetWindowWeights"] = windows.clone();
     let response = app(fixture.state())
         .oneshot(request(
@@ -386,6 +374,10 @@ async fn scheduling_settings_round_trip_and_invalid_updates_leave_the_saved_valu
     let response = response_json(response).await;
     assert_eq!(response["data"]["smartScheduling"], custom);
     assert_eq!(response["data"]["quotaResetWindowWeights"], windows);
+    assert_eq!(
+        response["data"]["quotaResetWindowWeightsDefaults"],
+        json!({"fiveHour":0.0,"weekly":0.0,"monthly":0.0,"toleranceMinutes":0})
+    );
     assert_eq!(
         response["data"]["smartSchedulingDefaults"],
         json!(gateway_core::account::SmartSchedulingConfig::default())
@@ -415,16 +407,29 @@ async fn scheduling_settings_round_trip_and_invalid_updates_leave_the_saved_valu
         json!({"fiveHour":0,"weekly":1,"monthly":10.1}),
         json!({"fiveHour":0,"weekly":1,"monthly":0,"daily":1}),
     ];
-    for windows in &invalid_windows {
+    let mut invalid_quota = vec![json!({"fiveHour":0,"weekly":1,"monthly":0})];
+    for mut windows in invalid_windows {
         let mut invalid = custom.clone();
         invalid["resetWindowWeights"] = windows.clone();
         invalid_values.push(invalid);
+        if windows.is_object() {
+            windows["toleranceMinutes"] = json!(30);
+        }
+        invalid_quota.push(windows);
+    }
+    let mut invalid_smart = custom.clone();
+    invalid_smart["resetWindowWeights"]["toleranceMinutes"] = json!(30);
+    invalid_values.push(invalid_smart);
+    for minutes in [json!(-1), json!(1.5), json!(1441), json!(null)] {
+        let mut invalid = windows.clone();
+        invalid["toleranceMinutes"] = minutes;
+        invalid_quota.push(invalid);
     }
     for (field, invalid) in invalid_values
         .into_iter()
         .map(|value| ("smartScheduling", value))
         .chain(
-            invalid_windows
+            invalid_quota
                 .into_iter()
                 .map(|value| ("quotaResetWindowWeights", value)),
         )
@@ -649,14 +654,6 @@ fn settings_service_contract_flattens_values_and_rejects_unknown_fields() {
     }
     wire["unexpected_setting"] = json!(true);
     assert!(serde_json::from_value::<ReplaceRuntimeSettings>(wire).is_err());
-}
-
-#[test]
-fn settings_request_should_reject_unknown_fields() {
-    let mut body = update_body();
-    body["unknownSetting"] = json!(true);
-
-    assert!(serde_json::from_value::<UpdateRuntimeSettingsRequest>(body).is_err());
 }
 
 #[tokio::test]
@@ -999,14 +996,24 @@ async fn settings_update_rejects_incomplete_and_unknown_fields_without_writing()
     fixture.auth.insert_session("valid-session");
     let app = app(fixture.state());
     let initial = fixture.settings.settings.lock().unwrap().clone();
-    let mut unknown = update_body();
-    unknown["unknownSetting"] = json!(true);
-    let mut incomplete = update_body();
-    incomplete
-        .as_object_mut()
-        .unwrap()
-        .remove("refreshMarginSeconds");
-    for body in [unknown, incomplete] {
+    let baseline = update_body();
+    serde_json::from_value::<UpdateRuntimeSettingsRequest>(baseline.clone()).unwrap();
+    let mut invalid = Vec::new();
+    for field in [
+        "refreshMarginSeconds",
+        "codexPrivacyPolicy",
+        "accountErrorProtection",
+    ] {
+        let mut missing = baseline.clone();
+        missing.as_object_mut().unwrap().remove(field).unwrap();
+        invalid.push(("missing", field, missing));
+    }
+    for field in ["", "/codexPrivacyPolicy", "/accountErrorProtection"] {
+        let mut unknown = baseline.clone();
+        unknown.pointer_mut(field).unwrap()["unknownField"] = json!(true);
+        invalid.push(("unknown", field, unknown));
+    }
+    for (case, field, body) in invalid {
         let response = app
             .clone()
             .oneshot(request(
@@ -1016,9 +1023,13 @@ async fn settings_update_rejects_incomplete_and_unknown_fields_without_writing()
             ))
             .await
             .unwrap();
-        assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(
+            response.status(),
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "{case} field at {field}"
+        );
+        assert_eq!(*fixture.settings.settings.lock().unwrap(), initial);
     }
-    assert_eq!(*fixture.settings.settings.lock().unwrap(), initial);
 }
 
 #[tokio::test]
@@ -1609,14 +1620,6 @@ async fn runtime_settings_reject_incomplete_and_stale_replacements() {
     let saved = response_json(response).await["data"].clone();
     assert_eq!(saved["resetCreditOnLowWeeklyQuota"], true);
     assert_eq!(
-        saved["openaiRequestSettings"]["oauthGuardianReviewModel"],
-        false
-    );
-    assert_eq!(
-        saved["openaiRequestSettings"]["requestCountry"],
-        body["openaiRequestSettings"]["requestCountry"]
-    );
-    assert_eq!(
         saved["openaiRequestSettings"],
         body["openaiRequestSettings"]
     );
@@ -1737,11 +1740,16 @@ async fn guardian_reservation_round_trips_and_rejects_invalid_values() {
 }
 
 #[tokio::test]
-async fn account_affinity_and_rotation_budget_round_trip_and_reject_invalid_values() {
+async fn account_affinity_and_retry_limits_round_trip_and_reject_invalid_values() {
     let fixture = AdminTestFixture::new().await;
     fixture.auth.insert_session("valid-session");
     let mut body = update_body();
-    for (mode, rotations, ttl) in [("relaxed", 0, 1), ("preferred", 3, 24), ("strict", 31, 720)] {
+    for (mode, rotations, retries, ttl) in [
+        ("relaxed", 0, 31, 1),
+        ("preferred", 3, 2, 24),
+        ("strict", 31, 0, 720),
+    ] {
+        body["maxSameAccountRetries"] = json!(retries);
         body["accountAffinity"] = json!(mode);
         body["maxAccountRotations"] = json!(rotations);
         body["sessionAffinityTtlHours"] = json!(ttl);
@@ -1756,6 +1764,7 @@ async fn account_affinity_and_rotation_budget_round_trip_and_reject_invalid_valu
         assert_eq!(response.status(), StatusCode::OK);
         let response = response_json(response).await;
         assert_eq!(response["data"]["accountAffinity"], mode);
+        assert_eq!(response["data"]["maxSameAccountRetries"], retries);
         assert_eq!(response["data"]["maxAccountRotations"], rotations);
         assert_eq!(response["data"]["sessionAffinityTtlHours"], ttl);
         body["configRevision"] = response["data"]["configRevision"].clone();
@@ -1771,6 +1780,17 @@ async fn account_affinity_and_rotation_budget_round_trip_and_reject_invalid_valu
         (
             "maxAccountRotations",
             json!(-1),
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+        ("maxSameAccountRetries", json!(32), StatusCode::BAD_REQUEST),
+        (
+            "maxSameAccountRetries",
+            json!(-1),
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+        (
+            "maxSameAccountRetries",
+            json!(1.5),
             StatusCode::UNPROCESSABLE_ENTITY,
         ),
         ("maxAccountRotations", json!(32), StatusCode::BAD_REQUEST),

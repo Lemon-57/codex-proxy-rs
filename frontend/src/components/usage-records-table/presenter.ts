@@ -11,7 +11,7 @@ export type UsagePerformanceRecord = Pick<UsageCommonRecord, 'latencyDetails' | 
 }
 
 export type UsageModelRecord = Pick<UsageCommonRecord, 'model'> & Partial<Pick<UsageCommonRecord, 'requestedModel' | 'upstreamModel'>>
-export type UsageReasoningRecord = Pick<UsageCommonRecord, 'reasoningEffort'> & Partial<Pick<UsageCommonRecord, 'reasoningPreset' | 'subagentKind'>>
+export type UsageReasoningRecord = Pick<UsageCommonRecord, 'reasoningEffort' | 'reasoningPreset'> & Partial<Pick<UsageCommonRecord, 'subagentKind'>>
 
 interface UsageTimingItem {
   label: string
@@ -55,8 +55,7 @@ export function usageTransportType(transport?: string | null) {
   return transport || '—'
 }
 
-export function usageTransportTypeClass(transport?: string | null) {
-  const type = usageTransportType(transport)
+export function usageTransportTypeClass(type: string) {
   if (type === 'WS')
     return 'bg-z-blue-container text-z-blue-on-container'
   if (type === 'SSE')

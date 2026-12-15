@@ -1,7 +1,5 @@
 //! 服务模式完成全部组装后交给 Host 监听，并在停止监听与 Worker 收尾后关闭插件
 
-use gateway_host::ConfigError;
-
 use super::{
     BootstrapError, GatewayConfig,
     plugins::{ManagementPorts, or_shutdown, prepare_plugins, service_middleware},
@@ -17,11 +15,15 @@ pub async fn run() -> Result<(), BootstrapError> {
         host,
         mut store,
         timezone,
-        plugin_cache,
-        version,
+        plugin_config,
         plugin_http,
     } = environment;
-    let plugin_runtime = prepare_plugins(&store, plugin_cache, &version, plugin_http.clone())?;
+    let plugin_inspector = std::sync::Arc::new(gateway_plugin_runtime::PackageInspector::new(
+        plugin_config.package_limits,
+        plugin_config.host_version.clone(),
+    ));
+    let plugin_runtime = prepare_plugins(&store, plugin_config, plugin_http.clone());
+    let fleet_http = plugin_http.clone();
     let core = gateway_core::prepare(
         store.core_ports(),
         providers.core,
@@ -54,17 +56,6 @@ pub async fn run() -> Result<(), BootstrapError> {
         plugin_runtime.bind_model_ports(&nested_models, &affinity_lookup)
     );
     host.report_startup_ready("Core");
-    let host_version = or_shutdown!(
-        plugin_runtime,
-        version
-            .trim_start_matches('v')
-            .parse()
-            .map_err(|_| ConfigError::InvalidField("host.version"))
-    );
-    let plugin_inspector = std::sync::Arc::new(gateway_plugin_runtime::PackageInspector::new(
-        gateway_plugin_runtime::PackageLimits::default(),
-        host_version,
-    ));
     let plugin_distribution = std::sync::Arc::new(or_shutdown!(
         plugin_runtime,
         gateway_host::plugin_distribution::HttpPluginDistribution::new(plugin_http)
@@ -158,6 +149,24 @@ pub async fn run() -> Result<(), BootstrapError> {
     or_shutdown!(plugin_runtime, plugin_runtime.bind_http(&http_dispatcher));
     host.report_startup_ready("API");
 
+    // 运维模块要经内部分派器调用管理接口，只能在 API 组装之后构造，再晚绑定回管理服务。
+    // 它不属于数据面：装配失败只记录原因并保持未启用，不阻止网关启动
+    let fleet_ports = store
+        .admin_ports()
+        .fleet()
+        .map(|fleet_store| gateway_fleet::FleetPorts {
+            store: fleet_store,
+            accounts: management.accounts.clone(),
+            dispatcher: http_dispatcher.clone(),
+            http: fleet_http,
+            data_dir: host.runtime_data_dir().join("fleet"),
+        });
+    let fleet =
+        gateway_fleet::assemble(fleet_ports, |gateway| admin.services().bind_fleet(gateway)).await;
+    if fleet.is_some() {
+        host.report_startup_ready("Fleet");
+    }
+
     or_shutdown!(
         plugin_runtime,
         plugin_runtime.bind_services(&admin.services().public_services())
@@ -189,7 +198,13 @@ pub async fn run() -> Result<(), BootstrapError> {
         host.start_workers(plan, store.worker_leader_lease(), store.diagnostics())
     );
     host.report_startup_ready("Workers");
-    let served = host.serve(api.router()).await;
+    if let Some(fleet) = &fleet {
+        fleet.start();
+    }
+    let served = host.serve(api.router(), core.shutdown_executions()).await;
+    if let Some(fleet) = &fleet {
+        fleet.shutdown().await;
+    }
     plugin_runtime.shutdown().await;
     Ok(served?)
 }

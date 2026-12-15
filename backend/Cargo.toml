@@ -2,6 +2,10 @@
 members = [
     "apps/gateway",
     "apps/plugin-cli",
+    "crates/fleet/kit",
+    "crates/fleet/reauth",
+    "crates/fleet/service",
+    "crates/fleet/team",
     "crates/gateway-admin",
     "crates/gateway-api",
     "crates/gateway-core",

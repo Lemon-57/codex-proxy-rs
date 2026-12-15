@@ -4,7 +4,8 @@ import type { Account } from '@/api'
 import { useTableColumns, ZCard, ZCheckbox, ZConfirmDialog, ZIconButton, ZPageHeader, ZPagination, ZPopover, ZTable, ZTableColumnSettings } from '@codex-proxy/ui'
 
 import { CalendarClock, ChevronDown } from '@lucide/vue'
-import { ref, shallowRef } from 'vue'
+import { useElementSize } from '@vueuse/core'
+import { computed, shallowRef, useTemplateRef } from 'vue'
 import { useI18n } from 'vue-i18n'
 import AccountPlanBadge from '@/components/account-plan-badge/index.vue'
 import AccountGroupMarks from '@/components/AccountGroupMarks.vue'
@@ -13,6 +14,7 @@ import ProviderIconGroup from '@/components/ProviderIconGroup.vue'
 import { useAccountGroupCatalog } from '@/composables/useAccountGroupCatalog'
 import { accountIdentityLabel } from '@/utils/accountIdentity'
 import AccountConcurrencyModal from './components/account-concurrency-modal/index.vue'
+import AccountConnectionTestModal from './components/account-connection-test-modal/index.vue'
 import AccountCreateModal from './components/account-create-modal/index.vue'
 import AccountImportTasks from './components/account-import-tasks/index.vue'
 import AccountQuotaPanel from './components/account-quota-panel/index.vue'
@@ -20,16 +22,12 @@ import AccountQuotaSummaryCell from './components/account-quota-summary-cell/ind
 import AccountSchedule from './components/account-schedule/index.vue'
 import AccountStatusBadge from './components/account-status-badge/index.vue'
 import AccountBatchEditModal from './components/AccountBatchEditModal.vue'
-import AccountConnectionTestModal from './components/AccountConnectionTestModal.vue'
 import AccountEditModal from './components/AccountEditModal.vue'
 import AccountFilters from './components/AccountFilters.vue'
 import AccountIdentityCell from './components/AccountIdentityCell.vue'
 import AccountOverviewCards from './components/AccountOverviewCards.vue'
 import AccountTableActions from './components/AccountTableActions.vue'
 import AccountUsagePanel from './components/AccountUsagePanel.vue'
-import { useAccountBatchEditor } from './composables/useAccountBatchEditor'
-import { useAccountConnectionTest } from './composables/useAccountConnectionTest'
-import { useAccountEditor } from './composables/useAccountEditor'
 import { useAccountImportTasks } from './composables/useAccountImportTasks'
 import { useAccountMutations } from './composables/useAccountMutations'
 import { useAccountsQuery } from './composables/useAccountsQuery'
@@ -46,8 +44,33 @@ function openConcurrency(account: Account) {
   showConcurrency.value = true
 }
 
-const selectedIds = ref<Set<string>>(new Set())
+const createModal = useTemplateRef('createModal')
+const connectionTest = useTemplateRef('connectionTest')
+const editingAccount = shallowRef<Account>()
+const batchAccounts = shallowRef<Account[]>()
 const { visibleColumns, columnOptions, setColumnVisible, setColumnOrder, resetColumns } = useTableColumns(accountColumns, 'accounts')
+const { width: tableWidth } = useElementSize(useTemplateRef<HTMLElement>('tableArea'))
+const tableColumns = computed(() => {
+  const columns = visibleColumns.value
+  if (!tableWidth.value)
+    return columns
+
+  // 账号列按两侧固定列之间的空间截断，避免操作按钮盖住账号名和旗子
+  const widths: Record<string, number> = tableWidth.value < 448
+    ? { expander: 32, selection: 32, actions: 104 }
+    : {}
+  let available = tableWidth.value
+  for (const column of columns) {
+    if (column.sticky)
+      available -= widths[column.key] ?? column.basisWidth
+  }
+  const identity = columns.find(column => column.key === 'identity')
+  if (identity && available < identity.basisWidth)
+    widths.identity = Math.max(108, available)
+  return columns.map(column => widths[column.key]
+    ? { ...column, width: widths[column.key] }
+    : column)
+})
 const {
   loading,
   accounts,
@@ -83,12 +106,33 @@ const {
   loadGroups,
 } = useAccountGroupCatalog()
 
-const importTasks = useAccountImportTasks({
-  reload: () => Promise.all([
+const {
+  selectedIds,
+  selectedAccountsById,
+  getSelectedAccounts,
+  expandedAccountIds,
+  allSelected,
+  indeterminate,
+  selectedRowKeys,
+  expandedRowKeys,
+  toggleSelection,
+  toggleExpanded,
+  toggleAll,
+} = useAccountsTable(accounts)
+
+function reloadAccountsAndGroups() {
+  return Promise.all([
     reloadAccountsAndSuppliers(),
     loadGroups(),
-  ]),
-})
+  ])
+}
+
+function finishBatchEdit() {
+  selectedIds.value = new Set()
+  void reloadAccountsAndGroups()
+}
+
+const importTasks = useAccountImportTasks({ reload: reloadAccountsAndGroups })
 const {
   open: showImportTasks,
   tasks: recentImportTasks,
@@ -101,7 +145,6 @@ const {
 } = importTasks
 
 const {
-  showCreateModal,
   showDeleteModal,
   showSingleDeleteModal,
   pendingDeleteAccount,
@@ -112,19 +155,9 @@ const {
   downloadingCatalogAccountIds,
   togglingSchedulingAccountIds,
   deletingAccount,
-  creatingAccount,
-  authorization,
-  authorizationCallback,
   batchDeleting,
   exportingAccounts,
   exportDisabledReason,
-  reauthorizingAccount,
-  createForm,
-  handleCreate,
-  handleAuthorizeOAuth,
-  openCreateAccount,
-  clearCreate,
-  openReauthorizeAccount,
   requestDeleteAccount,
   handleDelete,
   handleBatchDelete,
@@ -136,92 +169,12 @@ const {
   handleQuotaReset,
   handleToggleScheduling,
 } = useAccountMutations({
-  onImportTaskCreated: importTasks.created,
   accounts,
   selectedIds,
-  reload: () => Promise.all([
-    reloadAccountsAndSuppliers(),
-    loadGroups(),
-  ]),
+  selectedAccountsById,
+  getSelectedAccounts,
+  reload: reloadAccountsAndGroups,
   replaceAccount,
-})
-
-const {
-  showConnectionTestModal,
-  testingAccount,
-  connectionTestStatus,
-  connectionTestModel,
-  connectionTestLogs,
-  connectionTestError,
-  connectionTestStartedAt,
-  connectionTestFinishedAt,
-  connectionTestDurationMs,
-  testingAccountId,
-  loadingConnectionTestModels,
-  refreshingConnectionTestModels,
-  connectionTestSelectedModel,
-  connectionTestModelOptions,
-  connectionTestStatusView,
-  openConnectionTest,
-  handleRefreshConnectionTestModels,
-  handleTestConnection,
-} = useAccountConnectionTest({ reload: refreshAccountsSilently })
-
-const {
-  expandedAccountIds,
-  allSelected,
-  indeterminate,
-  selectedRowKeys,
-  expandedRowKeys,
-  toggleSelection,
-  toggleExpanded,
-  toggleAll,
-} = useAccountsTable(accounts, selectedIds)
-
-const {
-  showBatchEditModal,
-  schedulingEnabled: batchSchedulingEnabled,
-  concurrencyLimit: batchConcurrencyLimit,
-  weight: batchWeight,
-  modelAccess: batchModelAccess,
-  editedFields: batchEditedFields,
-  catalogAccount: batchCatalogAccount,
-  provider: batchProvider,
-  editingCount: batchEditingCount,
-  proxyMode: batchProxyMode,
-  proxyId: batchProxyId,
-  selectedGroupIds: batchGroupIds,
-  saving: savingBatchEdit,
-  open: openBatchEdit,
-  save: saveBatchEdit,
-} = useAccountBatchEditor({
-  accounts,
-  selectedIds,
-  reloadAccounts: reloadAccountsAndSuppliers,
-  reloadGroups: loadGroups,
-})
-
-const {
-  showEditModal,
-  editingAccount,
-  name: editingName,
-  notes: editingNotes,
-  supplier: editingSupplier,
-  manualExpiresAt: editingManualExpiresAt,
-  platformIcon: editingPlatformIcon,
-  schedulingEnabled,
-  concurrencyLimit: editingConcurrencyLimit,
-  weight: editingWeight,
-  modelAccess: editingModelAccess,
-  proxyMode: editingProxyMode,
-  proxyId: editingProxyId,
-  selectedGroupIds: editingGroupIds,
-  saving: savingAccountEdit,
-  open: openAccountEdit,
-  save: saveAccountEdit,
-} = useAccountEditor({
-  reloadAccounts: reloadAccountsAndSuppliers,
-  reloadGroups: loadGroups,
 })
 </script>
 
@@ -257,8 +210,8 @@ const {
           @import-tasks="showImportTasks = true"
           @delete-selected="showDeleteModal = true"
           @export-selected="handleExportAccounts"
-          @create="openCreateAccount"
-          @edit-selected="openBatchEdit"
+          @create="createModal?.open()"
+          @edit-selected="batchAccounts = getSelectedAccounts()"
         >
           <template #actions>
             <ZPopover trigger="hover" placement="top" role="tooltip">
@@ -282,10 +235,10 @@ const {
       </template>
 
       <template #body>
-        <div class="flex min-h-0 flex-col xl:h-full">
+        <div ref="tableArea" class="flex min-h-0 flex-col max-[22.5rem]:-mx-4 xl:h-full">
           <ZTable
             class="h-100! min-h-100 flex-none [--z-table-row-height:72px] xl:h-auto! xl:min-h-0 xl:flex-1"
-            :columns="visibleColumns"
+            :columns="tableColumns"
             :data="accounts"
             :loading="loading"
             :selected-row-keys="selectedRowKeys"
@@ -327,11 +280,12 @@ const {
             </template>
 
             <template #identity="{ row }">
-              <AccountIdentityCell :account="row" :schedule-duty="row.scheduleDuty" show-notes />
+              <AccountIdentityCell :account="row" :schedule-duty="row.scheduleDuty" :daybreak="row.daybreak" show-notes />
             </template>
 
             <template #provider="{ row }">
               <ProviderIconGroup
+                icon-hints
                 :platform-icon="row.platformIcon" :provider="row.provider"
                 :authentication-kind="row.authenticationKind"
               />
@@ -359,6 +313,10 @@ const {
               </div>
             </template>
 
+            <template #header-usage="{ column }">
+              <span :title="t('accounts.fields.usageSort')">{{ column.label }}</span>
+            </template>
+
             <template #usage="{ row }">
               <AccountQuotaSummaryCell :account="row" @show-concurrency="openConcurrency(row)" />
             </template>
@@ -384,15 +342,15 @@ const {
                 :downloading-catalog="downloadingCatalogAccountIds.has(row.id)"
                 :recovering="recoveringAccountIds.has(row.id)"
                 :refreshing="refreshingAccountIds.has(row.id)"
-                :testing="testingAccountId === row.id"
+                :testing="connectionTest?.testingAccountId === row.id"
                 :toggling-scheduling="togglingSchedulingAccountIds.has(row.id)"
-                @edit="openAccountEdit"
+                @edit="editingAccount = $event"
                 @delete="requestDeleteAccount"
                 @download-model-catalog="handleDownloadModelCatalog"
                 @recover="handleRecover"
                 @refresh="handleRefresh"
-                @reauthorize="openReauthorizeAccount"
-                @test="openConnectionTest"
+                @reauthorize="createModal?.reauthorize($event)"
+                @test="connectionTest?.open($event)"
                 @toggle-scheduling="handleToggleScheduling"
               />
             </template>
@@ -423,24 +381,7 @@ const {
     <AccountSchedule v-if="showSchedule" v-model="showSchedule" @saved="refreshAccountsSilently" />
     <AccountConcurrencyModal v-model="showConcurrency" :account="concurrencyAccount" />
 
-    <AccountConnectionTestModal
-      v-model="showConnectionTestModal"
-      v-model:selected-model="connectionTestSelectedModel"
-      :account="testingAccount"
-      :duration-ms="connectionTestDurationMs"
-      :error="connectionTestError"
-      :finished-at="connectionTestFinishedAt"
-      :loading-models="loadingConnectionTestModels"
-      :refreshing-models="refreshingConnectionTestModels"
-      :logs="connectionTestLogs"
-      :model="connectionTestModel"
-      :model-options="connectionTestModelOptions"
-      :started-at="connectionTestStartedAt"
-      :status="connectionTestStatus"
-      :status-view="connectionTestStatusView"
-      @refresh-models="handleRefreshConnectionTestModels()"
-      @test="handleTestConnection()"
-    />
+    <AccountConnectionTestModal ref="connectionTest" @completed="refreshAccountsSilently" />
 
     <AccountImportTasks
       v-model="showImportTasks"
@@ -453,62 +394,36 @@ const {
       @select="importTasks.select"
       @stop="importTasks.stop"
       @closed="importTasks.refresh(true)"
-      @view-accounts="showImportTasks = false; reloadAccountsAndSuppliers()"
+      @view-accounts="showImportTasks = false; reloadAccountsAndGroups()"
     />
 
     <AccountCreateModal
-      v-model="showCreateModal"
-      v-model:form="createForm"
-      v-model:callback="authorizationCallback"
-      :authorization="authorization"
-      :account="reauthorizingAccount"
+      ref="createModal"
       :groups="groups"
       :groups-loading="groupsLoading"
-      :reauthorizing="Boolean(reauthorizingAccount)"
-      :saving="creatingAccount"
-      @create="handleCreate"
-      @generate-oauth="handleAuthorizeOAuth"
-      @closed="clearCreate"
+      :reload="reloadAccountsAndGroups"
+      @import-task-created="importTasks.created"
     />
 
     <AccountEditModal
-      v-model="showEditModal"
-      v-model:name="editingName"
-      v-model:notes="editingNotes"
-      v-model:supplier="editingSupplier"
-      v-model:manual-expires-at="editingManualExpiresAt"
-      v-model:platform-icon="editingPlatformIcon"
-      v-model:enabled="schedulingEnabled"
-      v-model:concurrency-limit="editingConcurrencyLimit"
-      v-model:weight="editingWeight"
-      v-model:model-access="editingModelAccess"
-      v-model:proxy-mode="editingProxyMode"
-      v-model:proxy-id="editingProxyId"
-      v-model:selected-group-ids="editingGroupIds"
+      v-if="editingAccount"
       :account="editingAccount"
       :groups="groups"
       :groups-loading="groupsLoading"
-      :saving="savingAccountEdit"
-      @save="saveAccountEdit"
+      @catalog-refreshed="refreshAccountsSilently"
+      @saved="reloadAccountsAndGroups"
+      @closed="editingAccount = undefined"
     />
 
     <AccountBatchEditModal
-      v-model="showBatchEditModal"
-      v-model:enabled="batchSchedulingEnabled"
-      v-model:concurrency-limit="batchConcurrencyLimit"
-      v-model:weight="batchWeight"
-      v-model:model-access="batchModelAccess"
-      v-model:proxy-mode="batchProxyMode"
-      v-model:proxy-id="batchProxyId"
-      v-model:selected-group-ids="batchGroupIds"
-      :catalog-account="batchCatalogAccount"
-      :provider="batchProvider"
-      :edited-fields="batchEditedFields"
-      :selected-count="batchEditingCount"
+      v-if="batchAccounts"
+      :accounts="batchAccounts"
       :groups="groups"
       :groups-loading="groupsLoading"
-      :saving="savingBatchEdit"
-      @save="saveBatchEdit"
+      @catalog-refreshed="refreshAccountsSilently"
+      @saved="finishBatchEdit"
+      @failed="loadAccounts()"
+      @closed="batchAccounts = undefined"
     />
 
     <ZConfirmDialog

@@ -10,7 +10,7 @@ use std::fmt;
 use std::sync::Arc;
 
 use bytes::Bytes;
-use gateway_protocol::request::{RequestFacts, request_facts};
+use gateway_protocol::request::{Daybreak, RequestFacts, request_facts};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
@@ -60,6 +60,8 @@ pub enum Feature {
     JsonSchema,
     /// Provider 原生延续
     NativeContinuation,
+    /// 只能由声明对应原生档位的 Provider 执行
+    Daybreak(Daybreak),
 }
 
 /// 从 operation 推导出的请求能力约束
@@ -518,7 +520,12 @@ impl GenerateRequest {
 
     #[must_use]
     pub fn requires_native_protocol(&self) -> bool {
-        self.payload.requires_native_protocol
+        self.payload.requires_native_protocol || self.daybreak().is_some()
+    }
+
+    #[must_use]
+    pub fn daybreak(&self) -> Option<Daybreak> {
+        self.payload.wire_facts.daybreak
     }
 
     #[must_use]
@@ -552,9 +559,7 @@ impl GenerateRequest {
     /// 返回客户端提供的 prompt cache 路由键
     #[must_use]
     pub fn prompt_cache_key(&self) -> Option<&str> {
-        self.body()
-            .get("prompt_cache_key")
-            .and_then(Value::as_str)
+        gateway_protocol::request::prompt_cache_key(self.protocol_payload().body())
             .filter(|key| !key.trim().is_empty())
     }
 
@@ -604,6 +609,9 @@ impl GenerateRequest {
         let facts = self.payload.wire_facts;
         let mut requirements = CapabilityRequirements::new(OperationKind::Generate)
             .with_requested_output_tokens(facts.max_output_tokens);
+        if let Some(tier) = facts.daybreak {
+            requirements = requirements.require(Feature::Daybreak(tier));
+        }
         for (requested, feature) in [
             (facts.tools, Feature::Tools),
             (facts.vision, Feature::Vision),
@@ -616,10 +624,6 @@ impl GenerateRequest {
             }
         }
         requirements
-    }
-
-    fn body(&self) -> &Map<String, Value> {
-        self.protocol_payload().body()
     }
 }
 
@@ -943,14 +947,7 @@ impl Operation {
     /// 请求强制执行托管搜索时，按账号目录选择搜索目标
     #[must_use]
     pub fn requires_web_search(&self) -> bool {
-        matches!(self, Self::Generate(request) if {
-            let payload = request.protocol_payload();
-            match payload.protocol() {
-                gateway_protocol::openai::OPENAI_PROTOCOL => gateway_protocol::openai::web_search::is_required(payload.body()),
-                gateway_protocol::chat_completions::CHAT_PROTOCOL => payload.body().get("web_search_options").is_some_and(serde_json::Value::is_object),
-                _ => false,
-            }
-        })
+        matches!(self, Self::Generate(request) if request.payload.wire_facts.requires_web_search)
     }
 
     /// 原生单次搜索可通过账号的搜索目标解析未选档的模型组

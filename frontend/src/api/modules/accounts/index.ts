@@ -119,4 +119,5 @@ export type {
   AccountStatus,
   AccountUpstream,
   AccountUsage,
+  DaybreakTier,
 } from './types'

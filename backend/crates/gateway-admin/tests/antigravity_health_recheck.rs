@@ -65,6 +65,7 @@ fn reported_h3_model_is_used_only_for_the_h3_class() {
         "Google 404 NOT_FOUND (models/gemini-example): Requested entity was not found.".into(),
     );
     let model = |id: &str| ProviderModel {
+        daybreak: Vec::new(),
         id: UpstreamModelId::new(id).unwrap(),
         name: id.to_owned(),
     };

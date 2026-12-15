@@ -34,7 +34,8 @@ impl PgProviderAccountRepository {
             "select a.id, a.reset_credit_automation_json -> 'state', r.reset_credit_lead_minutes
              from provider_accounts a cross join runtime_settings r
              where a.id = any($1) and a.enabled
-               and a.reset_credit_automation_json ->> 'enabled' = 'true'
+               and coalesce(a.reset_credit_automation_json ->> 'enabled_v2',
+                            a.reset_credit_automation_json ->> 'enabled') = 'true'
                and not r.reset_credit_on_low_weekly_quota
                and r.reset_credit_max_weekly_remaining_percent is null",
         )

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import type { AccountAuthorizationView } from '../../composables/useAccountAuthorization'
+import type { AccountAuthorizationView } from './useAccountAuthorization'
 
 import { ZButton, ZForm, ZFormItem, ZIconButton, ZScrollbar, ZTextarea } from '@codex-proxy/ui'
 import { Copy, ExternalLink, KeyRound, ShieldAlert } from '@lucide/vue'
@@ -8,12 +8,10 @@ import { useI18n } from 'vue-i18n'
 import { useCopyText } from '@/composables/useCopyText'
 
 const props = defineProps<{
-  authUrl: string
   panelTitle: string
   panelDescription: string
   callbackLabel: string
   callbackPlaceholder: string
-  loading: boolean
   disabled: boolean
   authorization: AccountAuthorizationView
 }>()
@@ -29,6 +27,7 @@ const verification = computed(() =>
     ? props.authorization.verification
     : null,
 )
+const authUrl = computed(() => props.authorization.flow?.authorizationUrl ?? '')
 </script>
 
 <template>
@@ -102,7 +101,7 @@ const verification = computed(() =>
               <Copy class="size-3.5" />
             </ZIconButton>
           </template>
-          <ZScrollbar max-height="112px">
+          <ZScrollbar :key="authorization.flow?.flowId" max-height="112px" :inert="authorization.status === 'starting'">
             <div class="rounded-z bg-(--z-input-bg) px-3.5 py-3 shadow-z-tertiary">
               <pre
                 class="m-0 whitespace-pre-wrap wrap-break-word font-mono text-z-sm leading-[1.6] font-emphasis text-z-text-secondary"
@@ -133,15 +132,14 @@ const verification = computed(() =>
         </div>
       </div>
 
-      <div class="flex flex-wrap items-center gap-2">
-        <ZButton
-          :loading="loading"
-          :disabled="disabled"
-          @click="emit('regenerate')"
-        >
-          {{ authUrl ? t('accounts.onboarding.regenerateAuthorizationLink') : t('accounts.onboarding.generateAuthorizationLink') }}
-        </ZButton>
-      </div>
+      <ZButton
+        class="self-start"
+        :loading="authorization.status === 'starting'"
+        :disabled="disabled"
+        @click="emit('regenerate')"
+      >
+        {{ authUrl ? t('accounts.onboarding.regenerateAuthorizationLink') : t('accounts.onboarding.generateAuthorizationLink') }}
+      </ZButton>
 
       <ZForm v-if="authUrl">
         <ZFormItem :label="t('accounts.onboarding.authorizationLink')">
@@ -156,7 +154,7 @@ const verification = computed(() =>
               <Copy class="size-3.5" />
             </ZIconButton>
           </template>
-          <ZScrollbar max-height="92px">
+          <ZScrollbar :key="authorization.flow?.flowId" max-height="92px" :inert="authorization.status === 'starting'">
             <div class="rounded-z bg-(--z-input-bg) px-3.5 py-3 shadow-z-tertiary">
               <pre
                 class="m-0 whitespace-pre-wrap wrap-break-word font-mono text-z-sm leading-[1.6] font-emphasis text-z-text-secondary"

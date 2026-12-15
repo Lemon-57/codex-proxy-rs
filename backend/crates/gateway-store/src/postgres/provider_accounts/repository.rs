@@ -538,9 +538,13 @@ impl ProviderAccountAdminRepository for PgProviderAccountRepository {
         })?;
         let result = async {
             let revision = bump_config_revision_in_transaction(&mut transaction).await?;
+            let mut changed = BTreeSet::new();
             if command.quota_settings.is_some() {
                 for id in &command.account_ids {
                     let pause = command.pauses.get(id).ok_or_else(|| invalid("缺少额度桶设置结论"))?;
+                    if pause.previous_settings != pause.settings {
+                        changed.insert("quota_settings".to_owned());
+                    }
                     let updated = sqlx::query("update provider_accounts set quota_settings = $2, quota_paused = $3
                         where id = $1 and credential_revision = $4 and quota_settings = $6
                           and ($7 or quota_observed_at is not distinct from $5)")
@@ -553,7 +557,7 @@ impl ProviderAccountAdminRepository for PgProviderAccountRepository {
                     }
                 }
             }
-            update_provider_accounts_scheduling_in_transaction(
+            changed.extend(update_provider_accounts_scheduling_in_transaction(
                 &mut transaction,
                 &command.account_ids,
                 command.enabled,
@@ -562,64 +566,51 @@ impl ProviderAccountAdminRepository for PgProviderAccountRepository {
                 command.model_access.as_ref(),
                 command.outbound_proxy.as_ref(),
             )
-            .await?;
-            update_provider_account_scheduling_ends_in_transaction(
+            .await?);
+            changed.extend(update_provider_account_scheduling_ends_in_transaction(
                 &mut transaction,
                 &command.account_ids,
                 command.scheduling_ends_at,
                 command.expected_scheduling_ends_at,
             )
-            .await?;
+            .await?);
             if let Some(enabled) = command.auto_use_quota_credits {
-                sqlx::query("update provider_accounts set auto_use_quota_credits = $2 where id = any($1) and auto_use_quota_credits <> $2")
+                let update = sqlx::query("update provider_accounts set auto_use_quota_credits = $2 where id = any($1) and auto_use_quota_credits <> $2")
                     .bind(&command.account_ids).bind(enabled).execute(&mut *transaction).await
                     .map_err(|source| postgres_unavailable("set account quota credits policy", source))?;
+                if update.rows_affected() > 0 {
+                    changed.insert("auto_use_quota_credits".to_owned());
+                }
             }
-            if let Some(group_ids) = &command.group_ids {
-                replace_account_group_assignments_in_transaction(
-                    &mut transaction,
-                    &command.account_ids,
-                    group_ids,
-                )
-                .await?;
+            if let Some(group_ids) = &command.group_ids
+                && replace_account_group_assignments_in_transaction(&mut transaction, &command.account_ids, group_ids).await?
+            {
+                changed.insert("groups".to_owned());
             }
-            set_platform_icon(&mut transaction, &command.account_ids, command.platform_icon.as_deref()).await?;
-            if let Some(notes) = command.notes.as_deref() {
-                update_provider_account_notes_in_transaction(
-                    &mut transaction,
-                    &command.account_ids,
-                    notes,
-                )
-                .await?;
+            if set_platform_icon(&mut transaction, &command.account_ids, command.platform_icon.as_deref()).await? {
+                changed.insert("platform_icon".to_owned());
             }
-            if command.supplier.is_some() || command.manual_starts_at.is_some() || command.manual_expires_at.is_some() {
-                sqlx::query(
-                    "update provider_accounts set
-                     supplier = case when $2::text is null then supplier else nullif($2, '') end,
-                     manual_expires_at = case when $3 then $4::timestamptz else manual_expires_at end,
-                     manual_starts_at = case when $5 then $6::timestamptz else manual_starts_at end
-                     where id = any($1::text[])"
-                )
-                .bind(&command.account_ids)
-                .bind(command.supplier.as_deref().map(str::trim))
-                .bind(command.manual_expires_at.is_some())
-                .bind(command.manual_expires_at.flatten())
-                .bind(command.manual_starts_at.is_some())
-                .bind(command.manual_starts_at.flatten())
-                .execute(&mut *transaction)
-                .await
-                .map_err(|source| postgres_unavailable("update manual account details", source))?;
+            if let Some(notes) = command.notes.as_deref()
+                && update_provider_account_notes_in_transaction(&mut transaction, &command.account_ids, notes).await?
+            {
+                changed.insert("notes".to_owned());
             }
-            if let Some(name) = command.name.as_deref() {
-                update_provider_account_name_in_transaction(
-                    &mut transaction,
-                    &command.account_ids,
-                    name,
-                )
-                .await?;
+            changed.extend(update_provider_account_manual_details_in_transaction(
+                &mut transaction,
+                &command.account_ids,
+                command.supplier.as_deref(),
+                command.manual_starts_at,
+                command.manual_expires_at,
+            )
+            .await?);
+            if let Some(name) = command.name.as_deref()
+                && update_provider_account_name_in_transaction(&mut transaction, &command.account_ids, name).await?
+            {
+                changed.insert("name".to_owned());
             }
-            append_admin_audit_event_in_transaction(&mut transaction, command.audit, revision)
-                .await?;
+            let mut audit = command.audit;
+            audit.changed_fields = changed.into_iter().collect();
+            append_admin_audit_event_in_transaction(&mut transaction, audit, revision).await?;
             Ok(revision)
         }
         .await;
@@ -708,50 +699,59 @@ async fn update_provider_account_name_in_transaction(
     transaction: &mut Transaction<'_, Postgres>,
     account_ids: &[String],
     name: &str,
-) -> StoreResult<()> {
-    sqlx::query("update provider_accounts set name = $2 where id = any($1::text[])")
-        .bind(account_ids)
-        .bind(name.trim())
-        .execute(&mut **transaction)
-        .await
-        .map_err(|source| postgres_unavailable("update provider account name", source))?;
-    Ok(())
+) -> StoreResult<bool> {
+    let result = sqlx::query(
+        "update provider_accounts set name = $2
+         where id = any($1::text[]) and name is distinct from $2",
+    )
+    .bind(account_ids)
+    .bind(name.trim())
+    .execute(&mut **transaction)
+    .await
+    .map_err(|source| postgres_unavailable("update provider account name", source))?;
+    Ok(result.rows_affected() > 0)
 }
 
 async fn set_platform_icon(
     transaction: &mut Transaction<'_, Postgres>,
     ids: &[String],
     icon: Option<&str>,
-) -> StoreResult<()> {
-    let Some(icon) = icon else { return Ok(()) };
-    sqlx::query("update provider_accounts set platform_icon = nullif($2, '') where id = any($1)")
-        .bind(ids)
-        .bind(icon)
-        .execute(&mut **transaction)
-        .await
-        .map_err(|source| postgres_unavailable("set account platform icon", source))?;
-    Ok(())
+) -> StoreResult<bool> {
+    let Some(icon) = icon else { return Ok(false) };
+    let result = sqlx::query(
+        "update provider_accounts set platform_icon = nullif($2, '')
+         where id = any($1) and platform_icon is distinct from nullif($2, '')",
+    )
+    .bind(ids)
+    .bind(icon)
+    .execute(&mut **transaction)
+    .await
+    .map_err(|source| postgres_unavailable("set account platform icon", source))?;
+    Ok(result.rows_affected() > 0)
 }
 
 async fn update_provider_account_notes_in_transaction(
     transaction: &mut Transaction<'_, Postgres>,
     account_ids: &[String],
     notes: &str,
-) -> StoreResult<()> {
-    sqlx::query("update provider_accounts set notes = nullif($2, '') where id = any($1::text[])")
-        .bind(account_ids)
-        .bind(notes.trim())
-        .execute(&mut **transaction)
-        .await
-        .map_err(|source| postgres_unavailable("update provider account notes", source))?;
-    Ok(())
+) -> StoreResult<bool> {
+    let result = sqlx::query(
+        "update provider_accounts set notes = nullif($2, '')
+         where id = any($1::text[]) and notes is distinct from nullif($2, '')",
+    )
+    .bind(account_ids)
+    .bind(notes.trim())
+    .execute(&mut **transaction)
+    .await
+    .map_err(|source| postgres_unavailable("update provider account notes", source))?;
+    Ok(result.rows_affected() > 0)
 }
 
 async fn replace_account_group_assignments_in_transaction(
     transaction: &mut Transaction<'_, Postgres>,
     account_ids: &[String],
     group_ids: &[AccountGroupId],
-) -> StoreResult<()> {
+) -> StoreResult<bool> {
     let group_ids = group_ids
         .iter()
         .map(|group_id| group_id.as_str().to_owned())
@@ -772,27 +772,32 @@ async fn replace_account_group_assignments_in_transaction(
             });
         }
     }
-    sqlx::query("delete from account_group_accounts where provider_account_id = any($1::text[])")
-        .bind(account_ids)
-        .execute(&mut **transaction)
-        .await
-        .map_err(|source| postgres_unavailable("clear account group assignments", source))?;
+    let removed = sqlx::query(
+        "delete from account_group_accounts where provider_account_id = any($1::text[])
+         and not (account_group_id = any($2::text[]))",
+    )
+    .bind(account_ids)
+    .bind(&group_ids)
+    .execute(&mut **transaction)
+    .await
+    .map_err(|source| postgres_unavailable("clear account group assignments", source))?;
     if group_ids.is_empty() {
-        return Ok(());
+        return Ok(removed.rows_affected() > 0);
     }
-    sqlx::query(
+    let added = sqlx::query(
         "insert into account_group_accounts
          (account_group_id, provider_account_id, created_at)
          select group_id, account_id, now()
          from unnest($1::text[]) group_id
-         cross join unnest($2::text[]) account_id",
+         cross join unnest($2::text[]) account_id
+         on conflict (account_group_id, provider_account_id) do nothing",
     )
     .bind(group_ids)
     .bind(account_ids)
     .execute(&mut **transaction)
     .await
     .map_err(|source| postgres_unavailable("assign accounts to groups", source))?;
-    Ok(())
+    Ok(removed.rows_affected() > 0 || added.rows_affected() > 0)
 }
 
 pub(crate) async fn upsert_provider_account_in_transaction(
@@ -1057,15 +1062,16 @@ pub(crate) async fn update_provider_accounts_scheduling_in_transaction(
     weight: Option<AccountWeight>,
     model_access: Option<&gateway_core::account::AccountModelAccess>,
     outbound_proxy: Option<&gateway_admin::model::proxies::AccountProxySelection>,
-) -> StoreResult<()> {
+) -> StoreResult<Vec<String>> {
     let (proxy_id, proxy) = match outbound_proxy {
         Some(selection) => {
             super::super::proxies::resolve_proxy_selection(transaction, selection).await?
         }
         None => (None, None),
     };
-    let updated = sqlx::query_scalar::<_, String>(
-        "update provider_accounts
+    // 只把发生变化的列名交给审计，代理地址在数据库内比较
+    let (updated, changed) = sqlx::query_as::<_, (i64, Vec<String>)>(
+        "with saved as (update provider_accounts
          set enabled = coalesce($2, enabled), concurrency_limit = case when $9 then $3 else concurrency_limit end, weight = coalesce($4, weight), updated_at = greatest(now(), updated_at),
              (provider_quota_json, quota_observed_at) = (
                  select provider_quota_json, quota_observed_at
@@ -1075,7 +1081,16 @@ pub(crate) async fn update_provider_accounts_scheduling_in_transaction(
              outbound_proxy_id = case when $5 then $7 else outbound_proxy_id end,
              model_access_json = coalesce($8, model_access_json)
          where id = any($1::text[])
-         returning id",
+         returning id, enabled, concurrency_limit, weight, model_access_json, outbound_proxy_id, outbound_proxy_url)
+         select count(*), array_remove(array[
+             case when bool_or(a.enabled is distinct from s.enabled) then 'enabled' end,
+             case when bool_or(a.concurrency_limit is distinct from s.concurrency_limit) then 'concurrency_limit' end,
+             case when bool_or(a.weight is distinct from s.weight) then 'weight' end,
+             case when bool_or(a.model_access_json is distinct from s.model_access_json) then 'model_access' end,
+             case when bool_or(a.outbound_proxy_id is distinct from s.outbound_proxy_id
+                     or a.outbound_proxy_url is distinct from s.outbound_proxy_url) then 'outbound_proxy' end
+         ], null)
+         from saved s join provider_accounts a using (id)",
     )
     .bind(account_ids)
     .bind(enabled)
@@ -1086,14 +1101,12 @@ pub(crate) async fn update_provider_accounts_scheduling_in_transaction(
     .bind(proxy_id)
     .bind(model_access.map(sqlx::types::Json))
     .bind(concurrency_limit.is_some())
-    .fetch_all(&mut **transaction)
+    .fetch_one(&mut **transaction)
     .await
-    .map_err(|source| postgres_unavailable("set provider accounts state in admin transaction", source))?
-    .into_iter()
-    .collect::<BTreeSet<_>>();
-    let expected = account_ids.iter().cloned().collect::<BTreeSet<_>>();
-    if updated == expected {
-        Ok(())
+    .map_err(|source| postgres_unavailable("set provider accounts state in admin transaction", source))?;
+    let expected = account_ids.iter().collect::<BTreeSet<_>>().len();
+    if usize::try_from(updated).ok() == Some(expected) {
+        Ok(changed)
     } else {
         Err(StoreError::NotFound {
             source: None,
@@ -1108,9 +1121,9 @@ async fn update_provider_account_scheduling_ends_in_transaction(
     account_ids: &[String],
     scheduling_ends_at: Option<Option<DateTime<Utc>>>,
     expected_scheduling_ends_at: Option<Option<DateTime<Utc>>>,
-) -> StoreResult<()> {
+) -> StoreResult<Vec<String>> {
     if scheduling_ends_at.is_none() && expected_scheduling_ends_at.is_none() {
-        return Ok(());
+        return Ok(Vec::new());
     }
     // 截止与条件只对单号合同开放，避免一次 batch 写入多个不同预期
     let [account_id] = account_ids else {
@@ -1118,53 +1131,134 @@ async fn update_provider_account_scheduling_ends_in_transaction(
             "scheduling deadline updates require exactly one account ID",
         ));
     };
-    let extension_guard = scheduling_ends_at.is_some() && expected_scheduling_ends_at.is_some();
-    let updated = sqlx::query(
-        "update provider_accounts set
-           scheduling_ends_at = case when $2 then $3::timestamptz else scheduling_ends_at end,
-           updated_at = greatest(now(), updated_at)
-         where id = $1
-           and (not $4 or scheduling_ends_at is not distinct from $5::timestamptz)
-           and not ($6 and $2 and scheduling_ends_at is not null
-                    and scheduling_ends_at <= clock_timestamp()
-                    and $3::timestamptz is not null
-                    and $3::timestamptz > scheduling_ends_at)",
+    let previous = sqlx::query_scalar::<_, Option<DateTime<Utc>>>(
+        "select scheduling_ends_at from provider_accounts where id = $1 for update",
     )
     .bind(account_id)
-    .bind(scheduling_ends_at.is_some())
-    .bind(scheduling_ends_at.flatten())
-    .bind(expected_scheduling_ends_at.is_some())
-    .bind(expected_scheduling_ends_at.flatten())
-    .bind(extension_guard)
-    .execute(&mut **transaction)
+    .fetch_optional(&mut **transaction)
     .await
     .map_err(|source| postgres_unavailable("set provider account scheduling deadline", source))?;
-    if updated.rows_affected() == 1 {
-        return Ok(());
-    }
-    let exists = sqlx::query_scalar::<_, bool>(
-        "select exists(select 1 from provider_accounts where id = $1)",
-    )
-    .bind(account_id)
-    .fetch_one(&mut **transaction)
-    .await
-    .map_err(|source| {
-        postgres_unavailable("check provider account after deadline write", source)
-    })?;
-    if exists {
-        Err(StoreError::Conflict {
+    let Some(previous) = previous else {
+        return Err(StoreError::NotFound {
+            source: None,
+            entity: ENTITY,
+            id: account_id.clone(),
+        });
+    };
+    let extension_guard = expected_scheduling_ends_at.is_some();
+    if let Some(expected) = expected_scheduling_ends_at
+        && previous != expected
+    {
+        return Err(StoreError::Conflict {
             source: None,
             entity: ENTITY,
             id: account_id.clone(),
             kind: ConflictKind::StaleRevision,
-        })
-    } else {
-        Err(StoreError::NotFound {
+        });
+    }
+    let writes_deadline = scheduling_ends_at.is_some();
+    let desired = scheduling_ends_at.flatten();
+    if !writes_deadline {
+        return Ok(Vec::new());
+    }
+    let deadline_changed = previous != desired;
+    let updated = sqlx::query(
+        "update provider_accounts set
+           scheduling_ends_at = $2::timestamptz,
+           updated_at = greatest(now(), updated_at)
+         where id = $1
+           and not ($3 and $2::timestamptz is not null
+                    and scheduling_ends_at is not null
+                    and scheduling_ends_at <= clock_timestamp()
+                    and $2::timestamptz > scheduling_ends_at)",
+    )
+    .bind(account_id)
+    .bind(desired)
+    .bind(extension_guard)
+    .execute(&mut **transaction)
+    .await
+    .map_err(|source| postgres_unavailable("set provider account scheduling deadline", source))?;
+    if updated.rows_affected() != 1 {
+        return Err(StoreError::Conflict {
             source: None,
             entity: ENTITY,
             id: account_id.clone(),
-        })
+            kind: ConflictKind::StaleRevision,
+        });
     }
+    Ok(if deadline_changed {
+        vec!["scheduling_ends_at".to_owned()]
+    } else {
+        Vec::new()
+    })
+}
+
+async fn update_provider_account_manual_details_in_transaction(
+    transaction: &mut Transaction<'_, Postgres>,
+    account_ids: &[String],
+    supplier: Option<&str>,
+    manual_starts_at: Option<Option<DateTime<Utc>>>,
+    manual_expires_at: Option<Option<DateTime<Utc>>>,
+) -> StoreResult<Vec<String>> {
+    if supplier.is_none() && manual_starts_at.is_none() && manual_expires_at.is_none() {
+        return Ok(Vec::new());
+    }
+    let previous = sqlx::query_as::<
+        _,
+        (
+            String,
+            Option<String>,
+            Option<DateTime<Utc>>,
+            Option<DateTime<Utc>>,
+        ),
+    >(
+        "select id, supplier, manual_starts_at, manual_expires_at
+         from provider_accounts
+         where id = any($1::text[])
+         order by id
+         for update",
+    )
+    .bind(account_ids)
+    .fetch_all(&mut **transaction)
+    .await
+    .map_err(|source| postgres_unavailable("load manual account details", source))?;
+    let supplier = supplier.map(str::trim);
+    let writes_starts_at = manual_starts_at.is_some();
+    let starts_at = manual_starts_at.flatten();
+    let writes_expires_at = manual_expires_at.is_some();
+    let expires_at = manual_expires_at.flatten();
+    let mut changed = BTreeSet::new();
+    for (_, previous_supplier, previous_starts_at, previous_expires_at) in previous {
+        if let Some(supplier) = supplier {
+            let supplier = (!supplier.is_empty()).then_some(supplier);
+            if previous_supplier.as_deref() != supplier {
+                changed.insert("supplier".to_owned());
+            }
+        }
+        if writes_starts_at && previous_starts_at.as_ref() != starts_at.as_ref() {
+            changed.insert("manual_starts_at".to_owned());
+        }
+        if writes_expires_at && previous_expires_at.as_ref() != expires_at.as_ref() {
+            changed.insert("manual_expires_at".to_owned());
+        }
+    }
+    sqlx::query(
+        "update provider_accounts set
+         supplier = case when $2::text is null then supplier else nullif($2, '') end,
+         manual_expires_at = case when $3 then $4::timestamptz else manual_expires_at end,
+         manual_starts_at = case when $5 then $6::timestamptz else manual_starts_at end
+         where id = any($1::text[])",
+    )
+    .bind(account_ids)
+    .bind(supplier)
+    .bind(writes_expires_at)
+    .bind(expires_at)
+    .bind(writes_starts_at)
+    .bind(starts_at)
+    .execute(&mut **transaction)
+    .await
+    .map_err(|source| postgres_unavailable("update manual account details", source))?;
+    Ok(changed.into_iter().collect())
 }
 
 pub(crate) async fn delete_provider_accounts_in_transaction(

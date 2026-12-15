@@ -23,8 +23,8 @@ use gateway_admin::{
         MutationActor, MutationContext, PageSize,
         accounts::{
             AccountListQuery, AccountRuntimeSnapshot, AccountSort, AccountSortField, AccountStatus,
-            AccountUsageWindowQuery, BatchUpdateAccounts, DeleteAccounts, SortDirection,
-            UpdateAccount,
+            AccountSummary, AccountUsageWindowQuery, BatchUpdateAccounts, DeleteAccounts,
+            SortDirection, UpdateAccount,
         },
         observability::TimeRange,
         provider_credentials::{
@@ -1202,20 +1202,17 @@ async fn terminal_admin_list_filters_and_sorts_before_pagination_with_retained_u
         .expect("sort accounts by retained usage");
     assert_eq!(usage_page.config_revision.get(), 1);
     assert_eq!(usage_page.total, 6);
-    assert_eq!(usage_page.summary.total, 6);
-    assert_eq!(usage_page.summary.normal, 1);
-    assert_eq!(usage_page.summary.quota_exhausted, 2);
-    assert_eq!(usage_page.summary.rate_limited, 0);
-    assert_eq!(usage_page.summary.disabled, 1);
-    assert_eq!(usage_page.summary.error, 2);
     assert_eq!(
-        usage_page.summary.total,
-        usage_page.summary.normal
-            + usage_page.summary.quota_paused
-            + usage_page.summary.quota_exhausted
-            + usage_page.summary.rate_limited
-            + usage_page.summary.disabled
-            + usage_page.summary.error
+        usage_page.summary,
+        AccountSummary {
+            total: 6,
+            normal: 1,
+            quota_paused: 0,
+            quota_exhausted: 2,
+            rate_limited: 0,
+            disabled: 1,
+            error: 2,
+        }
     );
     assert_eq!(
         usage_page
@@ -1319,14 +1316,17 @@ async fn terminal_admin_list_filters_and_sorts_before_pagination_with_retained_u
                 status: Some(AccountStatus::RateLimited),
                 sort: None,
             },
-            AccountRuntimeSnapshot {
-                model_cooldowns: BTreeMap::new(),
-                protection_rules: std::collections::BTreeMap::new(),
-                cooldown: BTreeMap::from([(
-                    "acct_alpha".to_owned(),
-                    SystemTime::from(now + TimeDelta::minutes(5)).into(),
-                )]),
-                in_flight: None,
+            gateway_admin::ports::store::AccountListContext {
+                runtime: AccountRuntimeSnapshot {
+                    model_cooldowns: BTreeMap::new(),
+                    protection_rules: std::collections::BTreeMap::new(),
+                    cooldown: BTreeMap::from([(
+                        "acct_alpha".to_owned(),
+                        SystemTime::from(now + TimeDelta::minutes(5)).into(),
+                    )]),
+                    in_flight: None,
+                },
+                ..Default::default()
             },
         )
         .await
@@ -1783,16 +1783,7 @@ async fn terminal_admin_mutations_keep_revision_account_and_audit_atomic() {
     assert_eq!(
         audit_rows,
         vec![
-            (
-                "update".to_owned(),
-                2,
-                vec![
-                    "enabled".to_owned(),
-                    "concurrency_limit".to_owned(),
-                    "weight".to_owned(),
-                    "groups".to_owned(),
-                ],
-            ),
+            ("update".to_owned(), 2, vec!["enabled".to_owned()],),
             ("delete".to_owned(), 3, Vec::new()),
         ]
     );
@@ -1956,8 +1947,8 @@ async fn account_rename_preserves_facts_and_is_searchable() {
     .fetch_one(&database.pool)
     .await
     .unwrap();
-    assert!(fields.iter().any(|field| field == "name"));
-    store
+    assert_eq!(fields, ["name"]);
+    let unchanged = store
         .update_account(
             UpdateAccount {
                 name: None,
@@ -1967,6 +1958,14 @@ async fn account_rename_preserves_facts_and_is_searchable() {
         )
         .await
         .unwrap();
+    let unchanged_fields: Vec<String> = sqlx::query_scalar(
+        "select changed_fields from admin_audit_events where config_revision = $1",
+    )
+    .bind(i64::try_from(unchanged.config_revision.get()).unwrap())
+    .fetch_one(&database.pool)
+    .await
+    .unwrap();
+    assert!(unchanged_fields.is_empty());
     assert_eq!(
         store
             .load_account("acct_rename", Default::default())
@@ -3790,82 +3789,62 @@ async fn quota_exhaustion_survives_rotation_only_for_the_same_upstream_identity(
 }
 
 #[tokio::test]
-async fn xai_free_quota_exhaustion_state_is_persisted() {
-    let Some(database) = TestDatabase::create("provider_account_xai_free_quota").await else {
+async fn xai_quota_exhaustion_preserves_evidence_and_optional_reset_time() {
+    use chrono::SubsecRound;
+    let Some(database) = TestDatabase::create("provider_account_xai_quota").await else {
         return;
     };
     let repository = PgProviderAccountRepository::new(database.pool.clone());
-    let account_id = ProviderAccountId::new("acct_xai_free_quota").expect("account ID");
-    let mut imported = account(account_id.as_str(), "user-xai-free-quota");
-    imported.provider_kind = "xai".to_owned();
-    repository
-        .insert_provider_account(imported)
+    let observed_at = Utc::now().trunc_subsecs(6);
+    for (id, evidence, reset_at) in [
+        (
+            "acct_xai_free_quota",
+            QuotaEvidence::AccountLimitReached,
+            None,
+        ),
+        (
+            "acct_xai_usage_limit",
+            QuotaEvidence::UsageLimitReached,
+            Some(observed_at + Duration::from_secs(60)),
+        ),
+    ] {
+        let mut imported = account(id, id);
+        imported.provider_kind = "xai".to_owned();
+        repository
+            .insert_provider_account(imported)
+            .await
+            .expect("insert xAI account");
+        repository
+            .apply_quota_access(QuotaAccessChange {
+                account_id: ProviderAccountId::new(id).expect("account ID"),
+                expected_revision: CredentialRevision::new(1).expect("credential revision"),
+                state: QuotaState::exhausted(
+                    evidence,
+                    observed_at.into(),
+                    reset_at.map(Into::into),
+                ),
+            })
+            .await
+            .expect("persist xAI quota exhaustion");
+
+        let (provider, state, reason, reset): (
+            String,
+            String,
+            String,
+            Option<chrono::DateTime<Utc>>,
+        ) = sqlx::query_as(
+            "select provider_kind, quota_access_state, quota_evidence, quota_reset_at
+             from provider_accounts where id = $1",
+        )
+        .bind(id)
+        .fetch_one(&database.pool)
         .await
-        .expect("insert xAI account");
-
-    let observed_at = SystemTime::now();
-    repository
-        .apply_quota_access(QuotaAccessChange {
-            account_id: account_id.clone(),
-            expected_revision: CredentialRevision::new(1).expect("credential revision"),
-            state: QuotaState::exhausted(QuotaEvidence::AccountLimitReached, observed_at, None),
-        })
-        .await
-        .expect("persist xAI free quota exhaustion");
-
-    let current: (String, String) = sqlx::query_as(
-        "select provider_kind, quota_access_state
-         from provider_accounts where id = $1",
-    )
-    .bind(account_id.as_str())
-    .fetch_one(&database.pool)
-    .await
-    .expect("load persisted xAI quota state");
-    assert_eq!(current, ("xai".to_owned(), "exhausted".to_owned()),);
-
-    database.close().await;
-}
-
-#[tokio::test]
-async fn xai_resettable_usage_limit_state_is_persisted() {
-    let Some(database) = TestDatabase::create("provider_account_xai_usage_limit").await else {
-        return;
-    };
-    let repository = PgProviderAccountRepository::new(database.pool.clone());
-    let account_id = ProviderAccountId::new("acct_xai_usage_limit").expect("account ID");
-    let mut imported = account(account_id.as_str(), "user-xai-usage-limit");
-    imported.provider_kind = "xai".to_owned();
-    repository
-        .insert_provider_account(imported)
-        .await
-        .expect("insert xAI account");
-
-    let observed_at = SystemTime::now();
-    repository
-        .apply_quota_access(QuotaAccessChange {
-            account_id: account_id.clone(),
-            expected_revision: CredentialRevision::new(1).expect("credential revision"),
-            state: QuotaState::exhausted(
-                QuotaEvidence::UsageLimitReached,
-                observed_at,
-                Some(observed_at + Duration::from_secs(60)),
-            ),
-        })
-        .await
-        .expect("persist xAI resettable usage limit");
-
-    let current: (String, String, Option<chrono::DateTime<Utc>>) = sqlx::query_as(
-        "select provider_kind, quota_access_state, quota_reset_at
-         from provider_accounts where id = $1",
-    )
-    .bind(account_id.as_str())
-    .fetch_one(&database.pool)
-    .await
-    .expect("load persisted xAI usage limit state");
-    assert_eq!(current.0, "xai");
-    assert_eq!(current.1, "exhausted");
-    assert!(current.2.is_some());
-
+        .expect("load persisted xAI quota state");
+        assert_eq!(provider, "xai");
+        assert_eq!(state, "exhausted");
+        assert_eq!(reason, evidence.as_str());
+        assert_eq!(reset, reset_at);
+    }
     database.close().await;
 }
 
@@ -4917,7 +4896,7 @@ async fn antigravity_health_v11_rank_transitions_and_ready_refresh() {
             .fetch_all(&database.pool)
             .await
             .unwrap();
-    assert_eq!(migrations, (1..=71).collect::<Vec<_>>());
+    assert_eq!(migrations, (1..=75).collect::<Vec<_>>());
     let repository = PgProviderAccountRepository::new(database.pool.clone());
     let revision = CredentialRevision::new(1).unwrap();
     let insert = async |suffix| {

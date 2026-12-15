@@ -3,6 +3,7 @@ import { ZCard, ZFormItem, ZInput, ZSegmented, ZSwitch } from '@codex-proxy/ui'
 
 import { computed } from 'vue'
 import { useI18n } from 'vue-i18n'
+import { settingsLimits } from '../constants'
 
 const { t } = useI18n({ useScope: 'global' })
 
@@ -23,7 +24,7 @@ const modes = computed(() => [
 </script>
 
 <template>
-  <ZCard id="reset-credits" :title="t('settings.quotaReset.title')" :description="t('settings.quotaReset.enableHelp')" class="@container">
+  <ZCard id="reset-credits" :header="t('settings.quotaReset.title')" :description="t('settings.quotaReset.enableHelp')" class="@container">
     <template #actions>
       <ZSegmented
         :model-value="onLowWeeklyQuota ? 'weekly' : 'expiry'"
@@ -46,7 +47,7 @@ const modes = computed(() => [
         </ZInput>
       </ZFormItem>
       <ZFormItem class="only:col-span-full" prop="resetCreditMaxWeeklyRemainingPercent" :label="t('settings.remainingWeeklyQuotaLimit')" :description="onLowWeeklyQuota ? t('settings.quotaReset.earlyThresholdHelp') : t('settings.quotaReset.thresholdHelp')">
-        <ZInput v-model="maxWeeklyRemainingPercent" type="number" min="0" max="100" step="1" :placeholder="onLowWeeklyQuota ? '0' : t('common.values.unlimited')" :aria-label="t('settings.units.withUnit', { label: t('settings.quotaReset.weeklyQuotaLimit'), unit: '%' })">
+        <ZInput v-model="maxWeeklyRemainingPercent" type="number" v-bind="settingsLimits.resetCreditMaxWeeklyRemainingPercent" step="1" :placeholder="onLowWeeklyQuota ? '0' : t('common.values.unlimited')" :aria-label="t('settings.units.withUnit', { label: t('settings.quotaReset.weeklyQuotaLimit'), unit: '%' })">
           <template #suffix>
             %
           </template>

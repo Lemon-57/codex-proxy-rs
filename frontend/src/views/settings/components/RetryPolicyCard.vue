@@ -5,11 +5,13 @@ import { CircleAlert } from '@lucide/vue'
 import { computed } from 'vue'
 import { useI18n } from 'vue-i18n'
 import HelpPopover from '@/components/HelpPopover.vue'
+import { settingsLimits } from '../constants'
 
 const { t } = useI18n({ useScope: 'global' })
 
 const switchAccountOnQueueFailure = defineModel<boolean>('switchAccountOnQueueFailure', { required: true })
 const maxAccountRotations = defineModel<string>('maxAccountRotations', { required: true })
+const maxSameAccountRetries = defineModel<string>('maxSameAccountRetries', { required: true })
 const maxRetryAfterSeconds = defineModel<string>('maxRetryAfterSeconds', { required: true })
 const queueFailureOptions = computed(() => [
   {
@@ -24,10 +26,30 @@ const queueFailureOptions = computed(() => [
 </script>
 
 <template>
-  <ZCard :title="t('settings.concurrency.retryTitle')" :description="t('settings.concurrency.retryDescription')" class="@container">
-    <div class="grid min-w-0 gap-4.5 @md:grid-cols-2 @md:items-end @xl:grid-cols-3">
+  <ZCard :header="t('settings.concurrency.retryTitle')" :description="t('settings.concurrency.retryDescription')" class="@container">
+    <div class="grid min-w-0 gap-4.5 @md:grid-cols-2 @md:items-end @4xl:grid-cols-4">
       <ZFormItem :show-message="Boolean(maxAccountRotations.trim())" prop="maxAccountRotations" :label="t('settings.affinity.maxAccountSwitches')" :description="t('settings.affinity.switchLimitHelp')">
-        <ZInput v-model="maxAccountRotations" :aria-label="t('settings.affinity.maxAccountSwitches')" type="number" min="0" max="31" step="1" />
+        <template #label-extra>
+          <HelpPopover :label="t('settings.affinity.switchLimitTitle')">
+            {{ t('settings.affinity.switchLimitExceptions') }}
+          </HelpPopover>
+        </template>
+        <ZInput v-model="maxAccountRotations" :aria-label="t('settings.affinity.maxAccountSwitches')" type="number" v-bind="settingsLimits.maxAccountRotations" step="1" />
+      </ZFormItem>
+      <ZFormItem :show-message="Boolean(maxSameAccountRetries.trim())" prop="maxSameAccountRetries" :label="t('settings.concurrency.sameAccountRetries.label')" :description="t('settings.concurrency.sameAccountRetries.help')">
+        <template #label-extra>
+          <HelpPopover :label="t('settings.concurrency.sameAccountRetries.helpTitle')">
+            <div class="space-y-2">
+              <p class="m-0">
+                {{ t('settings.concurrency.sameAccountRetries.scope') }}
+              </p>
+              <p class="m-0">
+                {{ t('settings.concurrency.sameAccountRetries.exhausted') }}
+              </p>
+            </div>
+          </HelpPopover>
+        </template>
+        <ZInput v-model="maxSameAccountRetries" :aria-label="t('settings.concurrency.sameAccountRetries.label')" type="number" v-bind="settingsLimits.maxSameAccountRetries" step="1" />
       </ZFormItem>
       <ZFormItem :show-message="Boolean(maxRetryAfterSeconds.trim())" prop="maxRetryAfterSeconds" :label="t('settings.concurrency.retryAfter.label')" :description="t('settings.concurrency.retryAfter.help')">
         <template #label-extra>
@@ -44,7 +66,7 @@ const queueFailureOptions = computed(() => [
             </div>
           </ZPopover>
         </template>
-        <ZInput v-model="maxRetryAfterSeconds" :aria-label="t('settings.units.inSeconds', { label: t('settings.concurrency.retryAfter.label') })" type="number" min="0" max="4294967295" step="1">
+        <ZInput v-model="maxRetryAfterSeconds" :aria-label="t('settings.units.inSeconds', { label: t('settings.concurrency.retryAfter.label') })" type="number" v-bind="settingsLimits.maxRetryAfterSeconds" step="1">
           <template #suffix>
             {{ t('settings.units.seconds') }}
           </template>

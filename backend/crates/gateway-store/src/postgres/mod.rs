@@ -11,6 +11,7 @@ mod connection;
 mod control_plane;
 mod execution;
 mod execution_buffer;
+mod fleet;
 mod observability;
 mod ops_events;
 mod plugins;
@@ -37,6 +38,7 @@ pub use control_plane::{
 };
 pub use execution::*;
 pub use execution_buffer::*;
+pub use fleet::PgFleetStore;
 pub use observability::*;
 pub use ops_events::*;
 pub use plugins::PgPluginStore;

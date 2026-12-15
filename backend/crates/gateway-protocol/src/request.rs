@@ -2,7 +2,7 @@
 
 use serde_json::{Map, Value};
 
-pub use crate::capabilities::RequestFacts;
+pub use crate::capabilities::{Daybreak, RequestFacts};
 
 use crate::anthropic::{ANTHROPIC_PROTOCOL, messages_request_effort};
 use crate::chat_completions::{self, CHAT_PROTOCOL};
@@ -78,12 +78,24 @@ pub fn request_observation(
     }
 }
 
+/// 只读取原始字符串，留给调用方决定空白、长度和隔离规则
+#[must_use]
+pub fn prompt_cache_key(body: &Map<String, Value>) -> Option<&str> {
+    body.get("prompt_cache_key").and_then(Value::as_str)
+}
+
 /// 按协议提取能力事实，未知协议保留空事实供其 owner 补齐
 #[must_use]
 pub fn request_facts(protocol: &str, body: &Map<String, Value>) -> RequestFacts {
     let mut facts = RequestFacts::default();
     match protocol {
         OPENAI_PROTOCOL => {
+            facts.requires_web_search = crate::openai::web_search::is_required(body);
+            facts.daybreak = body
+                .get("access_programs")
+                .and_then(|programs| programs.get("cyber"))
+                .and_then(Value::as_str)
+                .and_then(Daybreak::parse);
             facts.max_output_tokens = body
                 .get("max_output_tokens")
                 .and_then(Value::as_u64)

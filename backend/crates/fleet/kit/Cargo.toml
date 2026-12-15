@@ -1,0 +1,16 @@
+[package]
+name = "gateway-fleet-kit"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+rust-version.workspace = true
+autotests = false
+
+[dependencies]
+async-trait = "0.1.89"
+gateway-plugin-sdk = { path = "../../gateway-plugin/sdk" }
+serde_json = "1.0.150"
+
+[lints]
+workspace = true

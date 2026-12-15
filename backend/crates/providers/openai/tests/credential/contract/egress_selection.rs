@@ -446,6 +446,7 @@ fn session_provider(
         base_url.clone(),
         Arc::new(MemoryCooldownPort::new()),
         runtime_policy(),
+        Default::default(),
     ));
     Arc::new(
         CodexProvider::new(

@@ -20,6 +20,7 @@ pub mod client_keys;
 mod compression;
 pub(crate) mod diagnostics;
 mod extract;
+pub mod fleet;
 pub mod observability;
 mod plugins;
 pub mod presenter;
@@ -48,6 +49,7 @@ where
         .merge(account_groups::router::<S>())
         .merge(proxies::router::<S>())
         .merge(plugins::router::<S>())
+        .merge(fleet::router::<S>())
         .merge(accounts::router::<S>())
         .merge(backups::router::<S>())
         .merge(client_keys::router::<S>())

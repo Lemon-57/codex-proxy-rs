@@ -2,6 +2,7 @@
 import type { AccountConcurrencyRulesDraft } from '../utils/concurrencyRules'
 import { ZCard, ZFormItem, ZInput } from '@codex-proxy/ui'
 import { useI18n } from 'vue-i18n'
+import { settingsLimits } from '../constants'
 import AccountConcurrencyDefaultsPanel from './AccountConcurrencyDefaultsPanel.vue'
 
 defineProps<{
@@ -19,7 +20,7 @@ const accountQueueTimeoutSeconds = defineModel<string>('accountQueueTimeoutSecon
 </script>
 
 <template>
-  <ZCard :title="t('settings.concurrency.title')" :description="t('settings.concurrency.description')" class="@container">
+  <ZCard :header="t('settings.concurrency.title')" :description="t('settings.concurrency.description')" class="@container">
     <div class="grid min-w-0 gap-4.5 @md:grid-cols-2 @md:items-end @5xl:grid-cols-5">
       <ZFormItem
         class="col-span-full @5xl:col-span-1"
@@ -32,26 +33,25 @@ const accountQueueTimeoutSeconds = defineModel<string>('accountQueueTimeoutSecon
           v-model="maxConcurrentPerAccount"
           :aria-label="t('settings.concurrency.accountLimit.label')"
           type="number"
-          min="0"
-          max="4294967295"
+          v-bind="settingsLimits.maxConcurrentPerAccount"
           step="1"
         />
       </ZFormItem>
       <ZFormItem :show-message="Boolean(maxWaitingPerKey.trim())" prop="maxWaitingPerKey" :label="t('settings.concurrency.keyQueueCapacity')" :description="t('settings.concurrency.keyQueueHelp')">
-        <ZInput v-model="maxWaitingPerKey" :aria-label="t('settings.concurrency.keyQueueCapacity')" type="number" min="0" max="1000" step="1" />
+        <ZInput v-model="maxWaitingPerKey" :aria-label="t('settings.concurrency.keyQueueCapacity')" type="number" v-bind="settingsLimits.queueCapacity" step="1" />
       </ZFormItem>
       <ZFormItem :show-message="Boolean(keyQueueTimeoutSeconds.trim())" prop="keyQueueTimeoutSeconds" :label="t('settings.concurrency.keyTimeout')" :description="t('settings.concurrency.keyTimeoutHelp')">
-        <ZInput v-model="keyQueueTimeoutSeconds" :aria-label="t('settings.units.inSeconds', { label: t('settings.concurrency.keyTimeout') })" type="number" min="1" max="120" step="1">
+        <ZInput v-model="keyQueueTimeoutSeconds" :aria-label="t('settings.units.inSeconds', { label: t('settings.concurrency.keyTimeout') })" type="number" v-bind="settingsLimits.queueTimeoutSeconds" step="1">
           <template #suffix>
             {{ t('settings.units.seconds') }}
           </template>
         </ZInput>
       </ZFormItem>
       <ZFormItem :show-message="Boolean(maxWaitingPerAccount.trim())" prop="maxWaitingPerAccount" :label="t('settings.concurrency.accountQueueCapacity')" :description="t('settings.concurrency.accountQueueHelp')">
-        <ZInput v-model="maxWaitingPerAccount" :aria-label="t('settings.concurrency.accountQueueCapacity')" type="number" min="0" max="1000" step="1" />
+        <ZInput v-model="maxWaitingPerAccount" :aria-label="t('settings.concurrency.accountQueueCapacity')" type="number" v-bind="settingsLimits.queueCapacity" step="1" />
       </ZFormItem>
       <ZFormItem :show-message="Boolean(accountQueueTimeoutSeconds.trim())" prop="accountQueueTimeoutSeconds" :label="t('settings.concurrency.accountTimeout')" :description="t('settings.concurrency.accountTimeoutHelp')">
-        <ZInput v-model="accountQueueTimeoutSeconds" :aria-label="t('settings.units.inSeconds', { label: t('settings.concurrency.accountTimeout') })" type="number" min="1" max="120" step="1">
+        <ZInput v-model="accountQueueTimeoutSeconds" :aria-label="t('settings.units.inSeconds', { label: t('settings.concurrency.accountTimeout') })" type="number" v-bind="settingsLimits.queueTimeoutSeconds" step="1">
           <template #suffix>
             {{ t('settings.units.seconds') }}
           </template>

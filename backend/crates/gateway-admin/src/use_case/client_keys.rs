@@ -16,12 +16,14 @@ use crate::{
         AdminError, MutationContext,
         client_keys::{
             BatchUpdateClientKeys, BudgetReferenceAccountPage, ClientKeyBudgetMutationOrigin,
-            ClientKeyBudgetWindow, ClientKeyBudgetWindowPeriod, ClientKeyCursorValue,
-            ClientKeyListQuery, ClientKeyMutation, ClientKeyPage, ClientKeyRecord, ClientKeySecret,
-            ClientKeySortField, CreateClientKey, CreatedClientKey, DeleteClientKey, NewClientKey,
-            ResetClientKeyBudget, SetClientKeyBudgetWindow, SetClientKeyEnabled, UpdateClientKey,
+            ClientKeyBudgetWindow, ClientKeyBudgetWindowPeriod, ClientKeyCursor,
+            ClientKeyListQuery, ClientKeyMutation, ClientKeyOptionsPage, ClientKeyOptionsQuery,
+            ClientKeyPage, ClientKeyRecord, ClientKeySecret, ClientKeySort, CreateClientKey,
+            CreatedClientKey, DeleteClientKey, NewClientKey, ResetClientKeyBudget,
+            SetClientKeyBudgetWindow, SetClientKeyEnabled, UpdateClientKey,
             UpdateClientKeyBudgetLimits,
         },
+        settings::validate_request_profiles,
     },
     ports::store::{
         AdminStoreError, AdminStoreErrorKind, BatchClientKeyProfileMerger, ClientKeyStore,
@@ -54,6 +56,10 @@ pub trait ClientKeyService: Send + Sync {
 
     async fn get(&self, id: &ClientApiKeyId) -> Result<ClientKeyRecord, AdminError>;
     async fn list(&self, query: ClientKeyListQuery) -> Result<ClientKeyPage, AdminError>;
+    async fn list_options(
+        &self,
+        query: ClientKeyOptionsQuery,
+    ) -> Result<ClientKeyOptionsPage, AdminError>;
     async fn reveal(&self, id: &ClientApiKeyId) -> Result<ClientKeySecret, AdminError>;
     async fn create(
         &self,
@@ -136,6 +142,13 @@ impl DefaultClientKeyService {
         &self,
         command: &BatchUpdateClientKeys,
     ) -> Result<BatchClientKeyProfileMerger, AdminError> {
+        validate_request_profiles(
+            command
+                .request_profile_override_updates
+                .values()
+                .map(Option::as_ref),
+        )
+        .map_err(AdminError::invalid)?;
         let mut kinds = command
             .request_profile_override_updates
             .keys()
@@ -317,9 +330,20 @@ impl ClientKeyService for DefaultClientKeyService {
     }
 
     async fn list(&self, query: ClientKeyListQuery) -> Result<ClientKeyPage, AdminError> {
-        validate_cursor(&query)?;
+        validate_cursor(query.cursor.as_ref(), query.sort)?;
         self.store
             .list_client_keys(query)
+            .await
+            .map_err(|error| map_store_error(error, "client API key"))
+    }
+
+    async fn list_options(
+        &self,
+        query: ClientKeyOptionsQuery,
+    ) -> Result<ClientKeyOptionsPage, AdminError> {
+        validate_cursor(query.cursor.as_ref(), ClientKeyOptionsQuery::SORT)?;
+        self.store
+            .list_client_key_options(query)
             .await
             .map_err(|error| map_store_error(error, "client API key"))
     }
@@ -344,6 +368,8 @@ impl ClientKeyService for DefaultClientKeyService {
         }
         crate::model::client_keys::validate_group_ids(&command.group_ids)
             .map_err(|_| AdminError::invalid("API Key 分组不合法"))?;
+        validate_request_profiles(command.request_profile_overrides.values().map(Some))
+            .map_err(AdminError::invalid)?;
         for (provider, profile) in &command.request_profile_overrides {
             self.validate_profile(provider, Some(profile))?;
         }
@@ -393,6 +419,13 @@ impl ClientKeyService for DefaultClientKeyService {
                 "请填写完整有效期，到期时间须晚于生效时间",
             ));
         }
+        validate_request_profiles(
+            command
+                .request_profile_override_updates
+                .values()
+                .map(Option::as_ref),
+        )
+        .map_err(AdminError::invalid)?;
         for (provider, profile) in &command.request_profile_override_updates {
             self.validate_profile(provider, profile.as_ref())?;
         }
@@ -459,34 +492,20 @@ fn map_client_key_write_error(error: AdminStoreError) -> AdminError {
     }
 }
 
-fn validate_cursor(query: &ClientKeyListQuery) -> Result<(), AdminError> {
-    let Some(cursor) = &query.cursor else {
+fn validate_cursor(
+    cursor: Option<&ClientKeyCursor>,
+    sort: ClientKeySort,
+) -> Result<(), AdminError> {
+    let Some(cursor) = cursor else {
         return Ok(());
     };
-    if cursor.sort != query.sort {
+    if cursor.sort != sort {
         return Err(AdminError::invalid("分页游标与排序条件不一致"));
     }
-    let matches = matches!(
-        (cursor.sort.field, &cursor.value),
-        (ClientKeySortField::Name, ClientKeyCursorValue::Name(value)) if !value.trim().is_empty()
-    ) || matches!(
-        (cursor.sort.field, &cursor.value),
-        (
-            ClientKeySortField::Enabled,
-            ClientKeyCursorValue::Enabled(_)
-        ) | (
-            ClientKeySortField::CreatedAt,
-            ClientKeyCursorValue::CreatedAt(_)
-        ) | (
-            ClientKeySortField::LastUsedAt,
-            ClientKeyCursorValue::LastUsedAt(_)
-        )
-    );
-    if matches {
-        Ok(())
-    } else {
-        Err(AdminError::invalid("API Key 分页游标不合法"))
-    }
+    cursor
+        .value
+        .validate_for(sort.field)
+        .map_err(|_| AdminError::invalid("API Key 分页游标不合法"))
 }
 
 // 原生与插件创建共用相同的密钥生成规则

@@ -27,8 +27,9 @@ use crate::model::{
     auth::{AdminAuditEvent, AuthSession},
     client_keys::{
         BatchUpdateClientKeys, BudgetReferenceAccountPage, ClientKeyBudgetMutationOrigin,
-        ClientKeyBudgetWindow, ClientKeyBudgetWindowPeriod, ClientKeyListQuery, ClientKeyPage,
-        ClientKeyRecord, ClientKeySecret, DeleteClientKey, NewClientKey, ResetClientKeyBudget,
+        ClientKeyBudgetWindow, ClientKeyBudgetWindowPeriod, ClientKeyListQuery,
+        ClientKeyOptionsPage, ClientKeyOptionsQuery, ClientKeyPage, ClientKeyRecord,
+        ClientKeySecret, DeleteClientKey, NewClientKey, ResetClientKeyBudget,
         SetClientKeyBudgetWindow, SetClientKeyEnabled, UpdateClientKey,
         UpdateClientKeyBudgetLimits,
     },
@@ -402,6 +403,13 @@ pub type BatchClientKeyProfileMerger = Box<
         + Sync,
 >;
 
+/// 目录查询在同一快照内筛选、解析订阅名称并分页
+#[derive(Default)]
+pub struct AccountListContext<'a> {
+    pub runtime: AccountRuntimeSnapshot,
+    pub plan_sort: Option<&'a dyn super::provider::AccountPlanSort>,
+}
+
 /// 账号目录与公共账号写操作
 #[async_trait]
 pub trait AccountStore:
@@ -493,7 +501,7 @@ pub trait AccountStore:
     async fn list_accounts(
         &self,
         query: AccountListQuery,
-        runtime: AccountRuntimeSnapshot,
+        context: AccountListContext<'_>,
     ) -> AdminStoreResult<AccountPage>;
 
     async fn load_account(
@@ -789,6 +797,11 @@ pub trait ClientKeyStore: Send + Sync {
         id: &gateway_core::policy::ClientApiKeyId,
     ) -> AdminStoreResult<Option<ClientKeyRecord>>;
 
+    async fn list_client_key_options(
+        &self,
+        query: ClientKeyOptionsQuery,
+    ) -> AdminStoreResult<ClientKeyOptionsPage>;
+
     async fn list_client_keys(&self, query: ClientKeyListQuery) -> AdminStoreResult<ClientKeyPage>;
 
     async fn reveal_client_key(
@@ -1067,9 +1080,21 @@ pub struct AdminStorePorts {
     plugin_state: Arc<dyn super::plugins::PluginStateStore>,
     plugin_resources: Arc<dyn super::plugin_resources::PluginResourceStore>,
     usage_data: Arc<dyn super::usage_data::UsageDataStore>,
+    fleet: Option<Arc<dyn super::fleet::FleetStore>>,
 }
 
 impl AdminStorePorts {
+    #[must_use]
+    pub fn with_fleet(mut self, fleet: Arc<dyn super::fleet::FleetStore>) -> Self {
+        self.fleet = Some(fleet);
+        self
+    }
+
+    #[must_use]
+    pub fn fleet(&self) -> Option<Arc<dyn super::fleet::FleetStore>> {
+        self.fleet.as_ref().map(Arc::clone)
+    }
+
     #[must_use]
     pub fn usage_data(&self) -> Arc<dyn super::usage_data::UsageDataStore> {
         self.usage_data.clone()
@@ -1118,6 +1143,7 @@ impl AdminStorePorts {
             plugin_state,
             plugin_resources,
             usage_data,
+            fleet: None,
         }
     }
 

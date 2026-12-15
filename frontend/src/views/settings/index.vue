@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import type { BuiltinProvider } from '@/providers/catalog'
-import { ZButton, ZConfirmDialog, ZForm, ZIconButton, ZPageHeader, ZSegmented } from '@codex-proxy/ui'
+import { ZButton, ZCard, ZConfirmDialog, ZForm, ZIconButton, ZPageHeader, ZSegmented } from '@codex-proxy/ui'
 
 import { Save, Undo2 } from '@lucide/vue'
 
@@ -9,8 +9,9 @@ import { useI18n } from 'vue-i18n'
 import { useRoute, useRouter } from 'vue-router'
 import ProviderSelect from '@/components/ProviderSelect.vue'
 
-import { isBuiltinProvider, PROVIDER_IDS } from '@/providers/catalog'
+import ProviderRequestProfilesEditor from '@/components/request-profile/index.vue'
 
+import { isBuiltinProvider, PROVIDER_IDS } from '@/providers/catalog'
 import AccountAffinityCard from './components/AccountAffinityCard.vue'
 import AccountWarmupCard from './components/AccountWarmupCard.vue'
 import AntigravityQueryCard from './components/AntigravityQueryCard.vue'
@@ -26,7 +27,6 @@ import PrivacyPolicyCard from './components/privacy/index.vue'
 import PromptRewriteRulesCard from './components/prompt-rewrite/index.vue'
 import RequestHistoryCard from './components/RequestHistoryCard.vue'
 import RequestLocationCard from './components/RequestLocationCard.vue'
-import RequestProfileCard from './components/RequestProfileCard.vue'
 import ResetCreditCard from './components/ResetCreditCard.vue'
 import ResponseBodyLimitCard from './components/ResponseBodyLimitCard.vue'
 import RetryPolicyCard from './components/RetryPolicyCard.vue'
@@ -110,6 +110,7 @@ const {
   quotaResetWindowWeightsDefaults,
   maxConcurrentPerAccountValue,
   maxAccountRotationsValue,
+  maxSameAccountRetriesValue,
   sessionAffinityTtlHoursValue,
   maxWaitingPerKeyValue,
   maxWaitingPerAccountValue,
@@ -247,6 +248,7 @@ watch(() => !loading.value && route.hash === '#reset-credits', async (ready) => 
               v-model:switch-account-on-queue-failure="form.switchAccountOnQueueFailure"
               v-model:max-retry-after-seconds="maxRetryAfterSecondsValue"
               v-model:max-account-rotations="maxAccountRotationsValue"
+              v-model:max-same-account-retries="maxSameAccountRetriesValue"
               class="col-span-full"
             />
             <AccountAffinityCard
@@ -283,13 +285,14 @@ watch(() => !loading.value && route.hash === '#reset-credits', async (ready) => 
               class="grid min-w-0 gap-5"
               :class="providerId === 'antigravity' ? '@3xl/settings:grid-cols-2' : '@6xl/settings:grid-cols-2'"
             >
-              <RequestProfileCard
-                v-model="form.providerRequestProfiles"
-                :provider="providerId"
-                :active="section === 'upstream' && provider === providerId"
-                :disabled="disabled"
-                class="col-span-full"
-              />
+              <ZCard class="col-span-full" :header="t('settings.clientProfile.clientIdentity')" :description="t('settings.clientProfile.identityDescription')">
+                <ProviderRequestProfilesEditor
+                  v-model="form.providerRequestProfiles"
+                  :provider="providerId"
+                  :active="section === 'upstream' && provider === providerId"
+                  :disabled="disabled"
+                />
+              </ZCard>
               <AntigravityQueryCard
                 v-if="providerId === 'antigravity'"
                 v-model="form.antigravityBackgroundRefresh"

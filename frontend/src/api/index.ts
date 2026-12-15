@@ -4,6 +4,15 @@ export * from './modules/accounts'
 // Dashboard 聚合
 export * from './modules/dashboard'
 
+// 账号运维：重新授权与导入
+export * from './modules/fleet-reauth'
+
+// 账号运维：运维设置
+export * from './modules/fleet-settings'
+
+// 账号运维：Team 空间
+export * from './modules/fleet-teams'
+
 // 账号分组
 export * from './modules/groups'
 

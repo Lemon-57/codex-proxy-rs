@@ -31,7 +31,19 @@ pub(super) fn reused_stream_receive_error(
         CodexWebSocketExchangeError::ConnectionObserved {
             observation,
             source,
-        } => reused_stream_receive_error(*source, false).with_connection_observation(observation),
+        } => {
+            // 与上游一致：已观测连接上的空闲超时按发送后歧义处理，不重放
+            if matches!(
+                *source,
+                CodexWebSocketExchangeError::ReceiveIdleTimeout { .. }
+            ) {
+                return CodexWebSocketExchangeError::ConnectionObserved {
+                    observation,
+                    source,
+                };
+            }
+            reused_stream_receive_error(*source, false).with_connection_observation(observation)
+        }
         CodexWebSocketExchangeError::ClosedBeforeTerminal(_)
         | CodexWebSocketExchangeError::StreamEndedBeforeTerminal { .. }
         | CodexWebSocketExchangeError::ReceiveIdleTimeout { .. }

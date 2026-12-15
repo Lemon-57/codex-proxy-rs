@@ -123,7 +123,7 @@ impl DefaultObservabilityService {
             self.settings.load_runtime_settings(),
         )
         .map_err(|error| map_store_error(error, "dashboard"))?;
-        let runtime_slots = observation.runtime_slots.as_ref();
+        let runtime_slots = &observation.runtime_slots;
         self.enrich_list_records(&mut observation.recent_requests)
             .await;
         self.enrich_dashboard_quotas(&mut observation.account_usage)
@@ -165,13 +165,11 @@ impl DefaultObservabilityService {
             .providers
             .dashboard_wire_profiles(&settings.request_profiles);
         let max_concurrent_per_account = u64::from(settings.values.max_concurrent_per_account);
-        let total_slots = if let Some(slots) = runtime_slots
-            && !slots.inherited_account_profiles.is_empty()
-        {
+        let total_slots = if !runtime_slots.inherited_account_profiles.is_empty() {
             let now = std::time::SystemTime::now();
-            let mut total = slots.overridden_slots;
+            let mut total = runtime_slots.overridden_slots;
             let mut unlimited = false;
-            for account in &slots.inherited_account_profiles {
+            for account in &runtime_slots.inherited_account_profiles {
                 if let (Some(peer), Some(version)) = (&self.upstream_info, &account.quota_version)
                     && let Some(limit) = peer.observed_concurrency_limit(version, now)
                 {
@@ -191,13 +189,11 @@ impl DefaultObservabilityService {
             }
             (!unlimited).then_some(total)
         } else {
-            let (mut inherited_accounts, mut overridden_slots) = runtime_slots
-                .map_or((observation.provider_accounts.normal, 0), |slots| {
-                    (slots.inherited_accounts, slots.overridden_slots)
-                });
-            if let (Some(peer), Some(slots)) = (&self.upstream_info, runtime_slots) {
+            let mut inherited_accounts = runtime_slots.inherited_accounts;
+            let mut overridden_slots = runtime_slots.overridden_slots;
+            if let Some(peer) = &self.upstream_info {
                 let now = std::time::SystemTime::now();
-                for version in &slots.inherited_versions {
+                for version in &runtime_slots.inherited_versions {
                     if let Some(limit) = peer.observed_concurrency_limit(version, now) {
                         inherited_accounts -= 1;
                         overridden_slots = overridden_slots.saturating_add(u64::from(limit.get()));
@@ -210,7 +206,7 @@ impl DefaultObservabilityService {
                     .saturating_add(overridden_slots)
             })
         };
-        let used_slots = runtime_slots.and_then(|slots| slots.used_slots);
+        let used_slots = runtime_slots.used_slots;
         Ok(DashboardResult {
             capacity: DashboardCapacity {
                 max_concurrent_per_account,

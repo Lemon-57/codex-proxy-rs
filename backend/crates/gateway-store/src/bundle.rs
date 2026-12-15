@@ -205,7 +205,7 @@ async fn connect(
                 Some(Arc::clone(&cooldowns) as Arc<dyn ProviderCooldownPort>),
                 observability_query_budget.clone(),
             )),
-            admin_account_runtime,
+            admin_account_runtime.clone(),
             Arc::new(
                 postgres::PgAccountGroupRepository::new(
                     pool.clone(),
@@ -226,8 +226,7 @@ async fn connect(
         Arc::new(
             postgres::PgAdminObservabilityStore::new(
                 pool.clone(),
-                Some(credential_leases.clone()),
-                Some(Arc::clone(&cooldowns) as Arc<dyn ProviderCooldownPort>),
+                Some(admin_account_runtime),
                 observability_query_budget.clone(),
             )
             .with_timezone(config.timezone),
@@ -240,7 +239,8 @@ async fn connect(
         plugins.clone(),
         plugins,
         usage_data,
-    );
+    )
+    .with_fleet(Arc::new(postgres::PgFleetStore::new(pool.clone())));
 
     let execution_repository = Arc::new(postgres::PgExecutionStore::new(pool.clone()));
     let (execution, execution_writer) =

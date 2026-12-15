@@ -6,6 +6,7 @@ import { ZCard, ZFormItem, ZIconButton, ZInput, ZPopover, ZSegmented } from '@co
 import { CircleAlert } from '@lucide/vue'
 import { computed } from 'vue'
 import { useI18n } from 'vue-i18n'
+import { settingsLimits } from '../constants'
 
 const props = defineProps<{ disabled: boolean }>()
 
@@ -30,7 +31,7 @@ const affinityOptions = computed(() => ([
 </script>
 
 <template>
-  <ZCard :title="t('settings.affinity.title')" :description="t('settings.affinity.description')" class="@container">
+  <ZCard :header="t('settings.affinity.title')" :description="t('settings.affinity.description')" class="@container">
     <div class="grid min-w-0 gap-4.5 @md:grid-cols-2 @md:items-end">
       <ZFormItem :show-message="false" prop="accountAffinity" :label="t('settings.affinity.mode')" :description="t('settings.affinity.policyHelp')">
         <template #label-extra>
@@ -50,7 +51,7 @@ const affinityOptions = computed(() => ([
         <ZSegmented v-model="accountAffinity" :aria-label="t('settings.affinity.mode')" :options="affinityOptions" :disabled="props.disabled" class="w-full" />
       </ZFormItem>
       <ZFormItem :show-message="Boolean(affinityTtlHours.trim())" prop="sessionAffinityTtlHours" :label="t('settings.affinity.duration')" :description="t('settings.affinity.durationHelp')">
-        <ZInput v-model="affinityTtlHours" :aria-label="t('settings.affinity.durationHours')" type="number" min="1" max="720" step="1" :disabled="props.disabled">
+        <ZInput v-model="affinityTtlHours" :aria-label="t('settings.affinity.durationHours')" type="number" v-bind="settingsLimits.sessionAffinityTtlHours" step="1" :disabled="props.disabled">
           <template #suffix>
             {{ t('settings.affinity.hours') }}
           </template>

@@ -47,7 +47,7 @@ struct FixtureObservabilityStore {
     metric_selections: Mutex<Vec<gateway_admin::model::observability::UsageInsightMetric>>,
     summary_fail: AtomicBool,
     diagnostics: Mutex<DiagnosticsObservation>,
-    runtime_slots: Mutex<Option<DashboardRuntimeSlots>>,
+    runtime_slots: Mutex<DashboardRuntimeSlots>,
     summary_observed_at: Mutex<Option<DateTime<Utc>>>,
     summary_query: Mutex<Option<DashboardQuery>>,
     usage_granularities: Mutex<Vec<Granularity>>,
@@ -77,7 +77,7 @@ impl FixtureObservabilityStore {
             metric_selections: Mutex::new(Vec::new()),
             summary_fail: AtomicBool::new(false),
             diagnostics: Mutex::new(DiagnosticsObservation::default()),
-            runtime_slots: Mutex::new(None),
+            runtime_slots: Mutex::new(Default::default()),
             summary_observed_at: Mutex::new(None),
             summary_query: Mutex::new(None),
             usage_granularities: Mutex::new(Vec::new()),
@@ -113,7 +113,7 @@ impl FixtureObservabilityStore {
         *self.diagnostics.lock().expect("diagnostics") = diagnostics;
     }
 
-    fn replace_runtime_slots(&self, runtime_slots: Option<DashboardRuntimeSlots>) {
+    fn replace_runtime_slots(&self, runtime_slots: DashboardRuntimeSlots) {
         *self.runtime_slots.lock().expect("runtime slots") = runtime_slots;
     }
 
@@ -356,6 +356,7 @@ impl SettingsStore for FixtureSettingsStore {
                 key_queue_timeout_seconds: 30,
                 account_queue_timeout_seconds: 30,
                 switch_account_on_queue_failure: false,
+                max_same_account_retries: 3,
                 max_retry_after_seconds: 240,
                 openai_guardian_reserved_concurrency: 0,
                 account_affinity: gateway_core::account::AccountAffinity::Relaxed,
@@ -363,7 +364,7 @@ impl SettingsStore for FixtureSettingsStore {
                 session_affinity_ttl_hours: 24,
                 responses_max_decompressed_body_bytes: 64 * 1024 * 1024,
                 smart_scheduling: gateway_core::account::SmartSchedulingConfig::default(),
-                quota_reset_window_weights: gateway_core::account::ResetWindowWeights::default(),
+                quota_reset_window_weights: gateway_core::account::QuotaResetConfig::default(),
                 min_codex_desktop_version: None,
                 min_codex_cli_version: None,
                 usage_retention_days: 31,

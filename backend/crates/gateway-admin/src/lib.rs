@@ -224,9 +224,29 @@ pub struct AdminServices {
     _plugin_accounts: Arc<dyn PluginAccountAccess>,
     backups: Arc<dyn BackupService>,
     import_tasks: Arc<dyn ImportTasksService>,
+    fleet: Arc<std::sync::OnceLock<Arc<dyn ports::fleet::FleetGateway>>>,
 }
 
 impl AdminServices {
+    /// 组合根在运维模块组装完成后绑定一次；重复绑定返回错误
+    ///
+    /// # Errors
+    ///
+    /// 已经绑定过运维模块时返回冲突错误
+    pub fn bind_fleet(
+        &self,
+        fleet: Arc<dyn ports::fleet::FleetGateway>,
+    ) -> Result<(), model::AdminError> {
+        self.fleet
+            .set(fleet)
+            .map_err(|_| model::AdminError::conflict("账号运维模块已经绑定"))
+    }
+
+    #[must_use]
+    pub fn fleet(&self) -> Option<Arc<dyn ports::fleet::FleetGateway>> {
+        self.fleet.get().cloned()
+    }
+
     #[must_use]
     pub const fn timezone(&self) -> gateway_core::time::DeploymentTimeZone {
         self.timezone

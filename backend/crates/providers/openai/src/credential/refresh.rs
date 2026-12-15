@@ -25,6 +25,7 @@ use secrecy::ExposeSecret;
 use thiserror::Error;
 
 use super::admin::{RtProfilePolicy, verify_replacement_claims};
+use super::codec::{CodexRuntimeAuthentication, CodexRuntimeCredential};
 use super::egress::dial_proxy;
 use super::recovery_log::{CodexOAuthRecoveryOperation, record_oauth_recovery};
 use super::repository::{CodexCredentialRepository, CredentialRepositoryError};
@@ -701,18 +702,13 @@ impl CodexCredentialRefreshService {
             }
             let account_id = loaded.account.id().to_string();
             match self.repository.decode_runtime_credential(&loaded) {
-                Ok(runtime)
-                    if runtime
-                        .authentication
-                        .oauth()
-                        .is_some_and(|secret| secret.refresh_token.is_some()) =>
-                {
-                    let Some(secret) = runtime.authentication.oauth() else {
-                        unreachable!("OAuth runtime authentication was checked above")
-                    };
+                Ok(CodexRuntimeCredential {
+                    authentication: CodexRuntimeAuthentication::OAuth(secret),
+                    ..
+                }) if secret.refresh_token.is_some() => {
                     due.push(DueCodexCredential {
                         account: loaded.account,
-                        secret: secret.clone(),
+                        secret,
                     });
                 }
                 Ok(_) | Err(_) => {

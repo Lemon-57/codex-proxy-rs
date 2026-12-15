@@ -331,6 +331,7 @@ async fn authorization_code_exchange_should_require_bounded_oidc_token_set_and_p
             "access_token": "header.access.signature",
             "refresh_token": "refresh-token",
             "id_token": "header.id.signature",
+            "scope": "openid  email",
             "token_type": "Bearer",
             "expires_in": 3600
         })))
@@ -353,6 +354,7 @@ async fn authorization_code_exchange_should_require_bounded_oidc_token_set_and_p
         "header.access.signature"
     );
     assert_eq!(tokens.id_token.expose_secret(), "header.id.signature");
+    assert_eq!(tokens.scopes.unwrap(), ["openid", "email"]);
     assert!(body.contains("grant_type=authorization_code"));
     assert!(body.contains("client_id=test-public-client"));
     assert!(body.contains("code=authorization+code"));
@@ -622,34 +624,19 @@ async fn deactivated_account_should_be_classified_as_banned() {
 }
 
 #[tokio::test]
-async fn generic_banned_text_should_not_impersonate_the_deactivation_contract() {
-    let failure = refresh_failure(403, "account is banned").await;
-    assert_transport_failure(&failure, 403, None, "account is banned");
-
+async fn unstructured_account_and_token_errors_remain_transient_refresh_failures() {
+    for (status, body) in [
+        (403, "account is banned"),
+        (400, "account disabled"),
+        (400, "quota exceeded"),
+        (400, "token_revoked"),
+    ] {
+        let failure = refresh_failure(status, body).await;
+        assert_transport_failure(&failure, status, None, body);
+    }
     let body = r#"{"error":{"message":"account is banned"}}"#;
     let failure = refresh_failure(401, body).await;
     assert_transport_failure(&failure, 401, Some("account is banned"), body);
-}
-
-#[tokio::test]
-async fn unregistered_disabled_account_text_should_remain_a_transport_failure() {
-    let failure = refresh_failure(400, "account disabled").await;
-
-    assert_transport_failure(&failure, 400, None, "account disabled");
-}
-
-#[tokio::test]
-async fn quota_text_should_not_disable_the_oauth_credential() {
-    let failure = refresh_failure(400, "quota exceeded").await;
-
-    assert_transport_failure(&failure, 400, None, "quota exceeded");
-}
-
-#[tokio::test]
-async fn token_revoked_text_without_invalid_grant_should_remain_temporary() {
-    let failure = refresh_failure(400, "token_revoked").await;
-
-    assert_transport_failure(&failure, 400, None, "token_revoked");
 }
 
 #[tokio::test]

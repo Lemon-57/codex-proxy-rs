@@ -59,17 +59,22 @@ fn proxy_reads_are_limited_to_registered_sites() {
             ],
         ),
         (
-            "providers/openai/src/credential/admin.rs",
+            "providers/openai/src/credential/admin/document.rs",
             &[
-                ".outbound_proxy()",                               // 导出
-                "if current.account.outbound_proxy().is_none()",   // 替换 RT 前检查主出口存在
-                ".with_outbound_proxy(candidate.outbound_proxy);", // 新账号导入
-                "candidate.outbound_proxy.as_ref(),",              // 新账号换票
-                ".personal_access_token_metadata(token, candidate.outbound_proxy.as_ref())", // 新账号 PAT 校验
-                ".with_outbound_proxy(candidate.outbound_proxy),", // 新账号导入
                 r#"account.outbound_proxy = if ["outboundProxyUrl", "outbound_proxy_url", "proxy_key"]"#, // 导入字段解析
+            ],
+        ),
+        (
+            "providers/openai/src/credential/admin/import.rs",
+            &[
+                ".with_outbound_proxy(candidate.outbound_proxy);", // 新账号导入
+                "candidate.outbound_proxy.as_ref(),",              // 新账号换票与 PAT 校验
                 ".outbound_proxy", // 拨号前检查导入代理是否落在附加出口保留段
             ],
+        ),
+        (
+            "providers/openai/src/credential/admin/refresh.rs",
+            &["if current.account.outbound_proxy().is_none()"], // 替换 RT 前检查主出口存在
         ),
         (
             "providers/openai/src/credential/egress.rs",
@@ -90,12 +95,15 @@ fn proxy_reads_are_limited_to_registered_sites() {
             ],
         ),
         (
-            "providers/openai/src/credential/selector.rs",
+            "providers/openai/src/credential/selector/feedback.rs",
             &[
-                "&& !request.attempt.excludes_proxy(account.outbound_proxy());", // WebSocket 拒绝诊断的排除比较
                 "|| latest.outbound_proxy() != sent.outbound_proxy()", // 401 重试前核对出口
                 "|| current.outbound_proxy() != account.outbound_proxy()", // 成功反馈前核对出口
             ],
+        ),
+        (
+            "providers/openai/src/credential/selector/scheduling.rs",
+            &["&& !request.attempt.excludes_proxy(account.outbound_proxy());"], // WebSocket 拒绝诊断的排除比较
         ),
         (
             "providers/openai/src/transport/client/backend.rs",
