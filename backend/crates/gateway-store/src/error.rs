@@ -14,12 +14,8 @@ pub enum StoreBackend {
 pub enum ConflictKind {
     StaleRevision,
     DuplicateName,
-    AlreadyFinalized,
-    RequestNotRunning,
     InvalidTransition,
     EgressEndpointReserved,
-    LeaseLost,
-    FencingTokenStale,
 }
 
 /// Store adapter 的稳定错误边界

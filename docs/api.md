@@ -319,6 +319,8 @@ Chat 多轮请求须携带完整消息历史，工具结果须与调用 ID 配�
 每次请求须提供非空字符串 `model` 和非空数组 `messages`，多轮对话由客户端携带完整历史；
 没有 Chat 查询、删除或服务端历史续接接口。`stream` 省略、`null` 或 `false` 时返回 JSON，`true` 时返回 SSE
 
+使用 Codex OAuth 上游 WS 时，JSON 和 SSE 请求都可以在网关到上游这一段[增量续接](#历史匹配与连接续接)。客户端仍须提交完整的 `messages`
+
 官方 OpenAI SDK 可使用 Chat Completions 方法，将 `base_url` 指向网关的 `/v1`。
 下面的 `CPR_CLIENT_KEY` 为管理端创建的 Client Key，`CPR_MODEL` 为当前 Key 可用的模型 ID，可通过 `/v1/models` 查询：
 
@@ -713,7 +715,15 @@ Responses WebSocket 接受文本消息，`response.create` 在同一连接串行
 
 ##### 历史匹配与连接续接
 
-Codex OAuth 的 SSE 客户端可以每轮提交完整历史。网关先执行隐私规则，再用处理后的内容匹配历史。复用同一上游 WS 时，若同一 Client Key 的模型、工具、推理等 Codex 续接配置相同，且历史前缀匹配上一轮已完成的输入、输出，网关使用 `previous_response_id` 和剩余输入续接。剩余输入可以为空，每轮元数据及额外的请求属性随本轮转发。换连接或历史不匹配时发送本次完整输入。此优化用于 `store=false` 的生成请求；显式续接和出站插件接管的帧沿用各自的传输合同
+Codex OAuth 的 Responses SSE 和 Chat Completions（JSON、SSE）请求可以在同一上游 WS 上增量续接。
+网关先执行隐私规则，再按 Client Key、入口协议、模型、工具、推理等配置匹配历史。
+若本次输入前缀匹配上一轮已完成的输入和输出，网关使用 `previous_response_id` 和剩余输入续接。
+剩余输入可以为空，每轮元数据及额外的请求属性随本轮转发。换连接或历史不匹配时发送本次完整输入。
+此优化用于 `store=false` 的生成请求。显式续接和出站插件接管的帧沿用各自的传输合同
+
+Chat 仅在上一轮输出为一条纯文本助手消息或一次普通函数调用时尝试续接。
+消息正文须一致，函数调用须匹配调用 ID、名称和原始参数。输出中包含推理项、拒答、多项输出或无法回填的内容时，下一轮发送完整输入。
+连接内的历史匹配只保留响应 ID、项数和摘要。实际用量以当轮上游返回为准
 
 下游 SSE 或新 WS 用最近的响应 ID 接手原上游 WS 后，旧下游 WS 失去控制权，空闲时可能收到关闭码 1000。
 切回 WS 时可新建下游连接，使用接手后最近一轮的响应 ID。能否续接取决于原上游 WS 是否仍持有该响应
@@ -3482,6 +3492,8 @@ Dashboard 的当前账号摘要包含 `upstream`，结构与账号列表一致�
 | `GET` | `/api/admin/operations/errors` | 运维错误分页列表 |
 | `GET` | `/api/admin/diagnostics/export` | 按 `requestId` 或 `errorId` 下载诊断 ZIP 附件 |
 
+管理端用量查询的单次时间跨度最多 366 天，不限制历史起点
+
 用量汇总的 `averageLatencyMsValue` 为平均延迟毫秒数，无样本时为 `null`。`averageLatencyMs` 提供格式化文本
 
 ### Dashboard 趋势指标
@@ -3786,7 +3798,8 @@ Trace v3 为路由、账号选择、失败、重试、响应边界及终态事�
 
 OpenAI Responses 的 `provider.request.input` 与 `provider.request.outbound` 分别记录 Provider 收到的
 已解析正文和最终准备发送的正文指纹，包括指令、工具、缓存键、模型设置与有序输入。
-输入保留前 16 项的独立指纹、每 16 项一块的前 32 块指纹及全量输入指纹，超出分段范围明确计数。
+输入保留前 64 项的独立指纹和类别（消息、工具结果或其他），每 16 项一块保留前 32 块指纹，
+另存全量输入指纹并记录超出分块范围的项数。有轮次标识时，`trace.turnHash` 保存按客户端 Key 隔离的轮次摘要。
 出站关联头仅保存指纹，`provider.request.account_scope` 保存账号归属依据及状态处理前后的指纹。
 这些观测不重组转发正文，准备发送不等同于确认发送，指纹也不证明上游缓存仍存在
 
@@ -3810,14 +3823,39 @@ OAuth 字段依据 CPR 导出结构及官方 Codex `TokenData`，不按 `token /
 
 #### 自动恢复关联
 
-错误记录中的“已自动恢复”表示系统关联到了同一 Key 和会话的后续成功请求。后续请求须在原请求结束后 30 秒内开始
+错误记录中的“后续已恢复”表示系统关联到了同一 Key 和会话的后续成功请求。后续请求须在原请求结束后 30 秒内开始
 
-- 网关要求重放完整历史时，新链成功后关联最近一次待恢复的续接
+- 网关要求重放完整历史时，非预热的新链请求只关联唯一匹配的待恢复续接。双方的轮次摘要须相同或都缺失。
+  每次关联更新重放尝试次数，成功后记录恢复请求
 - OpenAI HTTP/SSE 请求成功后，关联同一 Provider 下所有符合条件的待恢复 WebSocket 失败。原请求须因上游不可用而失败、上游发送状态不明且尚未向下游交付
 
 原请求保留“失败”或“未完成”终态及已采集的上游错误。
 `upstreamSendState = ambiguous` 表示无法确认该次上游执行结果，不代表后续恢复请求失败；
 恢复关联也不等于逐字节验证过两次请求正文
+
+#### WebSocket 历史重放诊断
+
+在续写失败或恢复成功的请求上调用 `GET /api/admin/usage/records/detail?id=...`，
+可通过 `replay` 查看重放诊断。没有关联的重放尝试时返回 `null`。
+诊断包中的 `requests[].evidence.detail.replay` 使用相同结构
+
+| 字段 | 含义 |
+| --- | --- |
+| `failure`、`reason`、`recovery` | 续写失败请求、重放原因、后续成功请求。尚未成功时 `recovery` 为空 |
+| `verified` | 能否按轮次摘要、尝试次数和顺序确认首次重放。无法确认时，已有的恢复请求仅供跳转排查 |
+| `before`、`first`、`next` | 失败续写引用的父请求、首次重放、恢复成功后的直接续写。首次重放可能失败，无法唯一确定的样本为空 |
+| `accountChanged` | 续写失败时的账号与成功恢复账号是否不同。失败请求没有账号时使用已确认的父请求账号 |
+| `cacheKeyEqual` | 父请求和首次重放的出站 `prompt_cache_key` 是否相同。两边都未设置时无法比较 |
+| `history` | 已核对的前缀一致时为 `equal`。按顺序检查指令、工具定义和历史输入，首个变化返回 `instructions`、`tools`、`message`、`tool_result` 或无法细分的 `input` |
+
+每个请求样本包含 `id`、`logicalOutcome`、`inputTokens`、`cachedInputTokens` 和 `uncachedInputTokens`。
+未缓存输入等于输入减去缓存输入。缺少任一数值或缓存输入大于输入时返回 `null`，明确的零保留
+
+每次查找在同一客户端 Key 下按时间方向最多检查 256 条请求，再核对会话和轮次或响应标识。
+父子关系由 `previous_response_id` 与客户端收到的响应 ID 确认。多条续写引用同一恢复响应时，`next` 为空。
+缓存键和历史前缀只比较同一 Provider 下已确认发送的最终尝试。Provider 不支持比较时两项均为 `null`。
+历史比较要求两边都有完整输入，遇到增量请求或指纹不足时返回 `null`。
+详情只返回比较结果，前缀和缓存键一致也不能证明上游缓存命中
 
 ### 费用与服务档位
 
