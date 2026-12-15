@@ -567,17 +567,20 @@ pub(crate) fn login_from_notes(email: &str, notes: &str) -> Option<(String, Stri
     if email.trim().is_empty() || trimmed.chars().any(char::is_control) {
         return None;
     }
-    let parts = trimmed.split("----").collect::<Vec<_>>();
-    if !(3..=5).contains(&parts.len()) {
-        return None;
-    }
-    let first = parts.first()?.trim();
-    if !first.eq_ignore_ascii_case(email.trim()) {
-        return None;
-    }
-    let password = (*parts.get(1)?).to_owned();
-    let totp = parts.last()?.trim().replace(' ', "");
-    (!password.is_empty() && !totp.is_empty()).then_some((password, totp))
+    gateway_fleet_kit::credential_field_candidates(trimmed)
+        .into_iter()
+        .find_map(|parts| {
+            if !(3..=5).contains(&parts.len())
+                || !parts
+                    .first()
+                    .is_some_and(|first| first.trim().eq_ignore_ascii_case(email.trim()))
+            {
+                return None;
+            }
+            let password = parts.get(1)?.clone();
+            let totp = parts.last()?.trim().replace(' ', "");
+            (!password.is_empty() && !totp.is_empty()).then_some((password, totp))
+        })
 }
 
 fn set_child_gateway(st: &mut State, child_id: &str, summary: Value) {
@@ -3196,6 +3199,38 @@ mod tests {
         assert_eq!(login_from_notes("a@b.c", "a@b.c----p"), None);
         assert_eq!(login_from_notes("a@b.c", "a@b.c--------SECRET"), None);
         assert_eq!(login_from_notes("a@b.c", "a@b.c----p----\u{7}"), None);
+    }
+
+    #[test]
+    fn login_notes_recover_long_delimiter_runs() {
+        let totp = "JBSWY3DPEHPK3PXP";
+        for (notes, password) in [
+            (
+                format!("user@example.invalid----Ab+*&cDe-----{totp}"),
+                "Ab+*&cDe-",
+            ),
+            (
+                format!("user@example.invalid-----Ab+*&cDe----{totp}"),
+                "-Ab+*&cDe",
+            ),
+            (
+                format!("user@example.invalid----Ab+*&cDe----mail-secret-----{totp}"),
+                "Ab+*&cDe",
+            ),
+        ] {
+            assert_eq!(
+                login_from_notes("user@example.invalid", &notes),
+                Some((password.to_owned(), totp.to_owned()))
+            );
+        }
+        assert_eq!(
+            login_from_notes("user@example.invalid", "user@example.invalid----p-----bad"),
+            Some(("p-".to_owned(), "bad".to_owned()))
+        );
+        assert_eq!(
+            login_from_notes("user@example.invalid", "user@example.invalid----p"),
+            None
+        );
     }
 
     #[test]

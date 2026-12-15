@@ -226,7 +226,7 @@
       "formatEmailPasswordEmailPassword2fa": "電子郵件----密碼----電子郵件密碼----2FA",
       "formatEmailPasswordEmailPassword2faRt": "電子郵件----密碼----電子郵件密碼----2FA----RT",
       "formatOutlook": "outlook電子郵件----gpt密碼----電子郵件id----outlook電子郵件rt----2FA[----RT]",
-      "poolNote": "新帳號匯入會先透過代理池預留固定 IPv6，再走 RS 原生授權；新帳號行中的 RT 不參與匯入。未指定分組時，GMX Free 預設進入 GPT Free，Outlook Free 預設進入 ChatGPT Image",
+      "poolNote": "新帳號匯入會先透過代理池預留固定 IPv6，再走 RS 原生授權；新帳號行中的 RT 不參與匯入。未指定分組時，Plus 預設進入 GPT Pro（並行 5、權重 1），GMX Free 預設進入 GPT Free，Outlook Free 預設進入 ChatGPT Image",
       "updateNote": "既有帳號沒有在途請求時，即可使用含 RT 的格式更新，不受帳號狀態限制。保留備註、固定代理與啟停狀態",
       "textareaLabel": "帳號資料",
       "placeholder": "電子郵件----密碼----2FA\n電子郵件----密碼----電子郵件密碼----2FA----RT",

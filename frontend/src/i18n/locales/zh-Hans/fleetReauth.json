@@ -226,7 +226,7 @@
       "formatEmailPasswordEmailPassword2fa": "邮箱----密码----邮箱密码----2FA",
       "formatEmailPasswordEmailPassword2faRt": "邮箱----密码----邮箱密码----2FA----RT",
       "formatOutlook": "outlook邮箱----gpt密码----邮箱id----outlook邮箱rt----2FA[----RT]",
-      "poolNote": "新号导入通过代理池预留固定 IPv6，再走 RS 原生授权；新号行里的 RT 不参与导入。未指定分组时，GMX Free 默认入 GPT Free，Outlook Free 默认入 ChatGPT Image",
+      "poolNote": "新号导入通过代理池预留固定 IPv6，再走 RS 原生授权；新号行里的 RT 不参与导入。未指定分组时，Plus 默认入 GPT Pro（并发 5、权重 1），GMX Free 默认入 GPT Free，Outlook Free 默认入 ChatGPT Image",
       "updateNote": "已有账号无在途请求即可用含 RT 的格式更新，不受账号状态限制。保留备注、固定代理和启停状态",
       "textareaLabel": "账号资料",
       "placeholder": "邮箱----密码----2FA\n邮箱----密码----邮箱密码----2FA----RT",

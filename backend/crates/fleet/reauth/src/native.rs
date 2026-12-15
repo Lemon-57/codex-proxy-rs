@@ -832,7 +832,7 @@ async fn complete_new_account(
     crate::json::set(snapshot, "postAuthorizationSettings", verified_settings);
     let paid = account["planType"].as_str().is_some_and(paid_import_plan);
     let grouped_free = !paid
-        && (crate::import_profile::free_default_profile(&snapshot["postAuthorizationSettings"])
+        && (crate::import_profile::default_profile(&snapshot["postAuthorizationSettings"])
             .is_some()
             || snapshot["postAuthorizationSettings"]["groups"]
                 .as_array()

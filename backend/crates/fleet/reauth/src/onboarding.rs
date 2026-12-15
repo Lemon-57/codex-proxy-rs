@@ -13,6 +13,7 @@ use crate::{
     host::{fault, now},
     import_notes_valid, require_idle,
 };
+use gateway_fleet_kit::credential_field_candidates;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{collections::BTreeSet, sync::Arc};
@@ -68,57 +69,79 @@ impl Input {
 }
 
 pub fn parse(line: &str) -> Result<Input, PluginFault> {
-    let fields: Vec<_> = line.trim().split("----").collect();
-    if !matches!(fields.len(), 3..=6)
-        || fields
-            .iter()
-            .any(|v| v.is_empty() || v.chars().any(char::is_control))
-    {
-        return Err(fault(
-            "请输入 邮箱----密码----[邮箱密码----]2FA[----RT] 或 邮箱----密码----邮箱ID----邮箱RT----2FA[----RT]",
-        ));
+    const FORMAT_HINT: &str = "请输入 邮箱----密码----[邮箱密码----]2FA[----RT] 或 邮箱----密码----邮箱ID----邮箱RT----2FA[----RT]";
+    let mut format_error = None;
+    let mut validation_error = None;
+    for fields in credential_field_candidates(line) {
+        let parts = fields.iter().map(String::as_str).collect::<Vec<_>>();
+        if !matches!(parts.len(), 3..=6)
+            || parts
+                .iter()
+                .any(|value| value.is_empty() || value.chars().any(char::is_control))
+        {
+            format_error.get_or_insert_with(|| fault(FORMAT_HINT));
+            continue;
+        }
+        let field = |index: usize| parts.get(index).copied().unwrap_or("");
+        let note_fields = match parts.len() {
+            3 => 3,
+            6 if crate::totp_valid(field(4)) => 5,
+            6 => {
+                validation_error
+                    .get_or_insert_with(|| fault("未识别到有效 2FA 密钥，请核对六字段顺序"));
+                continue;
+            }
+            5 if crate::totp_valid(field(4)) => 5,
+            5 if crate::totp_valid(field(3)) => 4,
+            5 => {
+                validation_error
+                    .get_or_insert_with(|| fault("未识别到有效 2FA 密钥，请核对五字段顺序"));
+                continue;
+            }
+            4 if crate::totp_valid(field(3)) => 4,
+            4 if crate::totp_valid(field(2)) => 3,
+            4 => {
+                validation_error
+                    .get_or_insert_with(|| fault("未识别到有效 2FA 密钥，请核对字段顺序"));
+                continue;
+            }
+            _ => {
+                format_error.get_or_insert_with(|| fault(FORMAT_HINT));
+                continue;
+            }
+        };
+        let email = field(0).trim().to_owned();
+        let notes = match parts.get(..note_fields) {
+            Some(selected) => selected.join("----"),
+            None => {
+                format_error.get_or_insert_with(|| fault(FORMAT_HINT));
+                continue;
+            }
+        };
+        if email.len() > 254
+            || email.chars().any(char::is_whitespace)
+            || email.split('@').count() != 2
+            || !email
+                .split('@')
+                .nth(1)
+                .is_some_and(|host| host.contains('.'))
+            || !import_notes_valid(&email, &notes)
+            || parts
+                .get(note_fields)
+                .is_some_and(|value| value.len() > 32768 || value.chars().any(char::is_whitespace))
+        {
+            validation_error.get_or_insert_with(|| fault("导入格式或登录资料无效"));
+            continue;
+        }
+        return Ok(Input {
+            email,
+            notes,
+            refresh_token: parts.get(note_fields).map(|value| (*value).to_owned()),
+        });
     }
-    let email = fields
-        .first()
-        .ok_or_else(|| fault("导入格式或登录资料无效"))?
-        .trim()
-        .to_owned();
-    let field = |index: usize| fields.get(index).copied().unwrap_or("");
-    let note_fields = match fields.len() {
-        3 => 3,
-        6 if crate::totp_valid(field(4)) => 5,
-        6 => return Err(fault("未识别到有效 2FA 密钥，请核对六字段顺序")),
-        5 if crate::totp_valid(field(4)) => 5,
-        5 if crate::totp_valid(field(3)) => 4,
-        5 => return Err(fault("未识别到有效 2FA 密钥，请核对五字段顺序")),
-        4 if crate::totp_valid(field(3)) => 4,
-        4 if crate::totp_valid(field(2)) => 3,
-        4 => return Err(fault("未识别到有效 2FA 密钥，请核对字段顺序")),
-        _ => return Err(fault("导入格式或登录资料无效")),
-    };
-    let notes = fields
-        .get(..note_fields)
-        .ok_or_else(|| fault("导入格式或登录资料无效"))?
-        .join("----");
-    if email.len() > 254
-        || email.chars().any(char::is_whitespace)
-        || email.split('@').count() != 2
-        || !email
-            .split('@')
-            .nth(1)
-            .is_some_and(|host| host.contains('.'))
-        || !import_notes_valid(&email, &notes)
-        || fields
-            .get(note_fields)
-            .is_some_and(|v| v.len() > 32768 || v.chars().any(char::is_whitespace))
-    {
-        return Err(fault("导入格式或登录资料无效"));
-    }
-    Ok(Input {
-        email,
-        notes,
-        refresh_token: fields.get(note_fields).map(|v| (*v).to_owned()),
-    })
+    Err(validation_error
+        .or(format_error)
+        .unwrap_or_else(|| fault("导入格式或登录资料无效")))
 }
 
 pub(crate) fn transport(
@@ -1117,6 +1140,60 @@ mod tests {
         ] {
             let error = parse(text).err().expect("invalid input");
             assert!(!error.message.contains("secret"));
+        }
+    }
+
+    #[test]
+    fn long_hyphen_runs_round_trip_legacy_and_ambiguous_login_lines() {
+        let totp = "JBSWY3DPEHPK3PXP";
+        for (line, notes, refresh_token) in [
+            (
+                "user@example.invalid----Ab+*&cDe-----JBSWY3DPEHPK3PXP",
+                "user@example.invalid----Ab+*&cDe-----JBSWY3DPEHPK3PXP",
+                None,
+            ),
+            (
+                "user@example.invalid----Ab+*&cDe------JBSWY3DPEHPK3PXP",
+                "user@example.invalid----Ab+*&cDe------JBSWY3DPEHPK3PXP",
+                None,
+            ),
+            (
+                "user@example.invalid-----Ab+*&cDe----JBSWY3DPEHPK3PXP",
+                "user@example.invalid-----Ab+*&cDe----JBSWY3DPEHPK3PXP",
+                None,
+            ),
+            (
+                "user@example.invalid----Ab+*&cDe----mail-secret-----JBSWY3DPEHPK3PXP",
+                "user@example.invalid----Ab+*&cDe----mail-secret-----JBSWY3DPEHPK3PXP",
+                None,
+            ),
+            (
+                "user@example.invalid----Ab+*&cDe-----JBSWY3DPEHPK3PXP----fixture-rt",
+                "user@example.invalid----Ab+*&cDe-----JBSWY3DPEHPK3PXP",
+                Some("fixture-rt"),
+            ),
+            (
+                "user@example.invalid-----Ab+*&cDe-----JBSWY3DPEHPK3PXP",
+                "user@example.invalid-----Ab+*&cDe-----JBSWY3DPEHPK3PXP",
+                None,
+            ),
+        ] {
+            let parsed = parse(line).unwrap();
+            assert_eq!(parsed.notes, notes);
+            assert_eq!(parsed.refresh_token.as_deref(), refresh_token);
+            assert!(import_notes_valid(&parsed.email, &parsed.notes));
+            let reparsed = credential_field_candidates(&parsed.notes);
+            assert!(
+                reparsed
+                    .iter()
+                    .any(|fields| fields.last().is_some_and(|last| last == totp))
+            );
+        }
+        for invalid in [
+            "user@example.invalid----Ab+*&cDe----not-totp",
+            "user@example.invalid----Ab+*&cDe-----not-totp----fixture-rt",
+        ] {
+            assert!(parse(invalid).is_err());
         }
     }
 }

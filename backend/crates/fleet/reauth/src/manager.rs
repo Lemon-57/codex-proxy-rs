@@ -594,35 +594,39 @@ pub(crate) fn notes_valid(a: &Value) -> bool {
     let Some(notes) = a["notes"].as_str() else {
         return false;
     };
-    let parts: Vec<_> = notes.trim().split("----").collect();
-    let (Some(first), Some(second), Some(rest)) = (parts.first(), parts.get(1), parts.get(2..))
-    else {
+    if notes.chars().any(char::is_control) {
         return false;
-    };
-    matches!(parts.len(), 3..=5)
-        && a["email"]
-            .as_str()
-            .is_some_and(|email| first.trim().eq_ignore_ascii_case(email))
-        && !second.is_empty()
-        && rest.iter().all(|part| !part.trim().is_empty())
-        && !notes.chars().any(char::is_control)
+    }
+    gateway_fleet_kit::credential_field_candidates(notes)
+        .iter()
+        .any(|parts| {
+            let (Some(first), Some(second)) = (parts.first(), parts.get(1)) else {
+                return false;
+            };
+            matches!(parts.len(), 3..=5)
+                && a["email"]
+                    .as_str()
+                    .is_some_and(|email| first.trim().eq_ignore_ascii_case(email))
+                && !second.is_empty()
+                && parts.iter().skip(2).all(|part| !part.trim().is_empty())
+        })
 }
 
 pub(crate) fn import_notes_valid(email: &str, notes: &str) -> bool {
     if notes.len() > 2000 || notes.contains(['\r', '\n', '\0']) {
         return false;
     }
-    let parts: Vec<_> = notes.trim().split("----").collect();
-    let (Some(first), Some(rest)) = (parts.first(), parts.get(1..)) else {
-        return false;
-    };
-    if !matches!(parts.len(), 3..=5)
-        || !first.trim().eq_ignore_ascii_case(email.trim())
-        || rest.iter().any(|part| part.is_empty())
-    {
-        return false;
-    }
-    parts.last().is_some_and(|last| totp_valid(last))
+    gateway_fleet_kit::credential_field_candidates(notes)
+        .iter()
+        .any(|parts| {
+            let Some(first) = parts.first() else {
+                return false;
+            };
+            matches!(parts.len(), 3..=5)
+                && first.trim().eq_ignore_ascii_case(email.trim())
+                && parts.iter().skip(1).all(|part| !part.is_empty())
+                && parts.last().is_some_and(|last| totp_valid(last))
+        })
 }
 pub(crate) fn totp_valid(value: &str) -> bool {
     let secret = value.trim().replace(' ', "").to_ascii_uppercase();

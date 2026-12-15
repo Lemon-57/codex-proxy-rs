@@ -35,6 +35,86 @@ pub fn now_ms() -> u64 {
         })
 }
 
+/// 把账号资料按长度至少 4 的连续连字符切分，并按字典序给出全部字段候选。
+///
+/// 每段只消费 4 个连字符作为分隔符，多出的连字符整体附到相邻字段：通常附到左侧
+/// 字段末尾；左侧字段是第 0 个字段（邮箱）时优先附到右侧字段开头。只有恰好 4 个
+/// 连字符时只返回原有切分。
+#[must_use]
+pub fn credential_field_candidates(value: &str) -> Vec<Vec<String>> {
+    let trimmed = value.trim();
+    let bytes = trimmed.as_bytes();
+    let mut base = Vec::new();
+    let mut extras = Vec::new();
+    let mut start = 0usize;
+    let mut pos = 0usize;
+    while let Some(byte) = bytes.get(pos) {
+        if *byte == b'-' {
+            let run_start = pos;
+            while bytes.get(pos) == Some(&b'-') {
+                pos += 1;
+            }
+            let run_len = pos.saturating_sub(run_start);
+            if run_len >= 4 {
+                if let Some(field) = trimmed.get(start..run_start) {
+                    base.push(field);
+                }
+                let boundary = base.len().saturating_sub(1);
+                if run_len > 4 {
+                    extras.push((boundary, "-".repeat(run_len - 4)));
+                }
+                start = pos;
+            }
+        } else {
+            pos += 1;
+        }
+    }
+    if let Some(field) = trimmed.get(start..) {
+        base.push(field);
+    }
+    let mut fields = base.into_iter().map(str::to_owned).collect::<Vec<_>>();
+    let mut candidates = Vec::new();
+    expand_candidates(&mut fields, &extras, 0, &mut candidates);
+    candidates
+}
+
+fn expand_candidates(
+    fields: &mut [String],
+    extras: &[(usize, String)],
+    index: usize,
+    candidates: &mut Vec<Vec<String>>,
+) {
+    let Some((boundary, extra)) = extras.get(index) else {
+        candidates.push(fields.to_vec());
+        return;
+    };
+    let preferred_left = *boundary != 0;
+    for attach_left in [preferred_left, !preferred_left] {
+        let target = if attach_left {
+            *boundary
+        } else {
+            boundary.saturating_add(1)
+        };
+        let Some(field) = fields.get_mut(target) else {
+            continue;
+        };
+        if attach_left {
+            field.push_str(extra);
+        } else {
+            field.insert_str(0, extra);
+        }
+        expand_candidates(fields, extras, index + 1, candidates);
+        let Some(field) = fields.get_mut(target) else {
+            continue;
+        };
+        if attach_left {
+            field.truncate(field.len().saturating_sub(extra.len()));
+        } else {
+            field.drain(..extra.len());
+        }
+    }
+}
+
 /// 一条带版本的文档
 #[derive(Debug, Clone, PartialEq)]
 pub struct Doc {

@@ -16,11 +16,12 @@ pub fn supported(expected: &Value) -> bool {
     })
 }
 
-pub fn free_default_profile(expected: &Value) -> Option<(&'static str, Option<u64>, Option<u64>)> {
-    if !expected["planType"]
-        .as_str()
-        .is_some_and(|plan| plan.trim().eq_ignore_ascii_case("free"))
-    {
+pub fn default_profile(expected: &Value) -> Option<(&'static str, Option<u64>, Option<u64>)> {
+    let plan = expected["planType"].as_str()?.trim();
+    if plan.eq_ignore_ascii_case("plus") {
+        return Some(("GPT Pro", Some(5), Some(1)));
+    }
+    if !plan.eq_ignore_ascii_case("free") {
         return None;
     }
     let email = expected["email"].as_str()?.trim().to_ascii_lowercase();
@@ -79,24 +80,26 @@ pub async fn apply(
         .transpose()?;
     let expected = &apply_details(host, transport, id, expected, revision, started_at).await?;
     let Some((concurrency, weight)) = schedule else {
-        if let Some((free_group, free_concurrency, free_weight)) = free_default_profile(expected) {
+        if let Some((default_group, default_concurrency, default_weight)) =
+            default_profile(expected)
+        {
             let has_explicit_groups = expected["groups"]
                 .as_array()
                 .is_some_and(|groups| !groups.is_empty());
-            if !has_explicit_groups {
-                let group = crate::grouping::destination(host, free_group).await?;
+            if !has_explicit_groups && !crate::grouping::in_mother_group(expected) {
+                let group = crate::grouping::destination(host, default_group).await?;
                 let guard = detail(host, id).await?;
                 require_idle(&guard)?;
                 if settings(&guard) != *expected
                     || guard["_credentialRevision"].as_u64() != Some(revision)
                 {
-                    return Err(fault("Free 默认分组写入前配置或凭据变化，账号保持暂停"));
+                    return Err(fault("默认分组写入前配置或凭据变化，账号保持暂停"));
                 }
                 let mut update = json!({"accountIds":[id],"groupIds":[group]});
-                if let Some(c) = free_concurrency {
+                if let Some(c) = default_concurrency {
                     crate::json::set(&mut update, "concurrencyLimit", json!(c));
                 }
-                if let Some(w) = free_weight {
+                if let Some(w) = default_weight {
                     crate::json::set(&mut update, "weight", json!(w));
                 }
                 onboarding::request(host, transport, "/api/admin/accounts/batch-update", update)
@@ -104,10 +107,10 @@ pub async fn apply(
                 let after = detail(host, id).await?;
                 let saved = recovery::credential(host, id).await?;
                 let mut wanted = expected.clone();
-                if let Some(c) = free_concurrency {
+                if let Some(c) = default_concurrency {
                     crate::json::set(&mut wanted, "concurrencyLimit", json!(c));
                 }
-                if let Some(w) = free_weight {
+                if let Some(w) = default_weight {
                     crate::json::set(&mut wanted, "weight", json!(w));
                 }
                 let groups = after["groups"].as_array();
@@ -115,11 +118,11 @@ pub async fn apply(
                     groups.len() == 1
                         && groups.first().is_some_and(|item| {
                             item["id"] == group
-                                && item["name"] == free_group
+                                && item["name"] == default_group
                                 && item["enabled"] == true
                         })
                 }) {
-                    return Err(fault("Free 默认分组读回未确认，账号保持暂停"));
+                    return Err(fault("默认分组读回未确认，账号保持暂停"));
                 }
                 crate::json::set(&mut wanted, "groups", after["groups"].clone());
                 if settings(&after) != wanted
@@ -127,7 +130,7 @@ pub async fn apply(
                     || saved.credential_revision != revision
                     || saved.facts.material != credential.facts.material
                 {
-                    return Err(fault("Free 默认分组或凭据读回未确认，账号保持暂停"));
+                    return Err(fault("默认分组或凭据读回未确认，账号保持暂停"));
                 }
                 return Ok(wanted);
             }
@@ -393,21 +396,25 @@ mod tests {
     }
 
     #[test]
-    fn only_exact_pro_and_prolite_subscriptions_use_import_profile() {
+    fn import_profile_and_default_groups_cover_expected_plans() {
         assert_eq!(
-            free_default_profile(&json!({"planType":"free","email":"foo@gmx.com"})),
+            default_profile(&json!({"planType":"free","email":"foo@gmx.com"})),
             Some(("GPT Free", None, None))
         );
         assert_eq!(
-            free_default_profile(&json!({"planType":"Free","email":"Bar@Outlook.com"})),
+            default_profile(&json!({"planType":"Free","email":"Bar@Outlook.com"})),
             Some(("ChatGPT Image", Some(3), Some(1)))
         );
         assert_eq!(
-            free_default_profile(&json!({"planType":"pro","email":"bar@outlook.com"})),
+            default_profile(&json!({"planType":" Plus ","email":"bar@outlook.com"})),
+            Some(("GPT Pro", Some(5), Some(1)))
+        );
+        assert_eq!(
+            default_profile(&json!({"planType":"pro","email":"bar@outlook.com"})),
             None
         );
         assert_eq!(
-            free_default_profile(&json!({"planType":"free","email":"baz@gmail.com"})),
+            default_profile(&json!({"planType":"free","email":"baz@gmail.com"})),
             None
         );
         for plan in [

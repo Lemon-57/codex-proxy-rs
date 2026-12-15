@@ -1,5 +1,6 @@
 import type { FleetReauthAccount, FleetReauthJob } from '@/api'
 import { t } from '@/i18n'
+import { credentialFieldCandidates } from './credentialFields'
 import {
   displayTime,
   isActive,
@@ -88,10 +89,20 @@ function isValidEmail(value: string) {
   return parts.length === 2 && !!parts[0] && !!parts[1]?.includes('.')
 }
 
-function parseImportLine(line: string):
-  | { ok: true, email: string, hasRefreshToken: boolean }
+interface ParsedImportLine {
+  ok: true
+  email: string
+  hasRefreshToken: boolean
+}
+
+interface InvalidImportLine {
+  ok: false
+  code: 'format' | 'twoFactorOrRt'
+}
+
+function fieldLayout(fields: string[]):
+  | { ok: true, noteFields: number, twoFactor: string, refreshToken?: string }
   | { ok: false, code: 'format' | 'twoFactorOrRt' } {
-  const fields = line.split('----')
   if (![3, 4, 5, 6].includes(fields.length)
     || fields.some(value => !value || hasControlCharacter(value))
     || !isValidEmail(fields[0] ?? '')) {
@@ -123,27 +134,61 @@ function parseImportLine(line: string):
     else
       return { ok: false, code: 'twoFactorOrRt' }
   }
-
-  const twoFactor = fields[noteFields - 1] ?? ''
-  const refreshToken = fields[noteFields]
-  const notes = fields.slice(0, noteFields).join('----')
-  const noteParts = notes.trim().split('----')
-  const noteEmail = noteParts[0]?.trim() ?? ''
-  if (!validTwoFactor(twoFactor)
-    || utf8Length(notes) > MAX_NOTES_BYTES
-    || /[\r\n\0]/.test(notes)
-    || noteParts.length < 3
-    || noteParts.length > 5
-    || noteEmail.toLowerCase() !== (fields[0] ?? '').trim().toLowerCase()
-    || noteParts.slice(1).some(part => !part)
-    || (refreshToken !== undefined && (utf8Length(refreshToken) > MAX_REFRESH_TOKEN_BYTES || /\s/.test(refreshToken)))) {
-    return { ok: false, code: 'twoFactorOrRt' }
-  }
-
   return {
     ok: true,
-    email: (fields[0] ?? '').toLowerCase(),
-    hasRefreshToken: refreshToken !== undefined,
+    noteFields,
+    twoFactor: fields[noteFields - 1] ?? '',
+    refreshToken: fields[noteFields],
+  }
+}
+
+function notesMatch(
+  notes: string,
+  twoFactor: string,
+  email: string,
+) {
+  if (!validTwoFactor(twoFactor)
+    || utf8Length(notes) > MAX_NOTES_BYTES
+    || /[\r\n\0]/.test(notes)) {
+    return false
+  }
+  return credentialFieldCandidates(notes).some((parts) => {
+    const noteEmail = parts[0]?.trim() ?? ''
+    return parts.length >= 3
+      && parts.length <= 5
+      && noteEmail.toLowerCase() === email.trim().toLowerCase()
+      && parts.slice(1).every(part => !!part)
+  })
+}
+
+function refreshTokenValid(refreshToken: string | undefined) {
+  return refreshToken === undefined
+    || (utf8Length(refreshToken) <= MAX_REFRESH_TOKEN_BYTES && !/\s/.test(refreshToken))
+}
+
+function parseImportLine(line: string): ParsedImportLine | InvalidImportLine {
+  let sawStructurallyValid = false
+  for (const fields of credentialFieldCandidates(line)) {
+    const layout = fieldLayout(fields)
+    if (!layout.ok) {
+      if (layout.code === 'twoFactorOrRt')
+        sawStructurallyValid = true
+      continue
+    }
+    sawStructurallyValid = true
+    const notes = fields.slice(0, layout.noteFields).join('----')
+    if (notesMatch(notes, layout.twoFactor, fields[0] ?? '')
+      && refreshTokenValid(layout.refreshToken)) {
+      return {
+        ok: true,
+        email: (fields[0] ?? '').toLowerCase(),
+        hasRefreshToken: layout.refreshToken !== undefined,
+      }
+    }
+  }
+  return {
+    ok: false,
+    code: sawStructurallyValid ? 'twoFactorOrRt' : 'format',
   }
 }
 
