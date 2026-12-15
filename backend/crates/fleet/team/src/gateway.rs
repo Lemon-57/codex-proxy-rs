@@ -24,7 +24,7 @@ mod json {
     pub(crate) use crate::json::*;
 }
 
-pub(crate) const POOL_GROUP_NAME: &str = "ChatGPT Image";
+pub(crate) const POOL_GROUP_NAME: &str = gateway_fleet_kit::POOL_GROUP_NAME;
 pub(crate) const MEMBER_GROUP_NAME: &str = "GPT Pro";
 pub(crate) const MOTHER_GROUP_NAME: &str = "ChatGPT Team";
 const MOTHER_GROUP_COLOR: &str = "#2563EBFF";

@@ -9,6 +9,7 @@ use crate::{
     host::{admin, fault},
     recovery, require_idle, settings,
 };
+use gateway_fleet_kit::POOL_GROUP_NAME;
 use serde_json::{Value, json};
 
 pub(crate) const MOTHER_GROUP: &str = "ChatGPT Team";
@@ -38,7 +39,7 @@ impl crate::Manager {
             Some(json!({
                 "provider": "openai",
                 "sourceGroup": "GPT Pro",
-                "targetGroup": "Free Wait",
+                "targetGroup": POOL_GROUP_NAME,
                 "planType": "free",
             })),
         )
@@ -92,7 +93,7 @@ fn target(settings: &Value) -> Option<&'static str> {
     if team(settings) {
         Some("GPT Pro")
     } else if free_in_pro(settings) {
-        Some("Free Wait")
+        Some(POOL_GROUP_NAME)
     } else {
         None
     }
@@ -100,7 +101,7 @@ fn target(settings: &Value) -> Option<&'static str> {
 
 fn membership(existing: &[Value], name: &str, id: &str) -> Result<Vec<String>, PluginFault> {
     let mut ids = Vec::new();
-    if name == "Free Wait" {
+    if name == POOL_GROUP_NAME {
         for group in existing.iter().filter(|g| g["name"] != "GPT Pro") {
             let value = group["id"]
                 .as_str()
@@ -407,7 +408,7 @@ mod tests {
         }
     }
     #[test]
-    fn only_free_in_pro_moves_to_wait() {
+    fn only_free_in_pro_moves_to_pool() {
         assert_eq!(
             target(&json!({"planType":"self_serve_business_prolite","groups":[]})),
             Some("GPT Pro")
@@ -415,7 +416,7 @@ mod tests {
         for plan in ["free", " Free ", "FREE"] {
             assert_eq!(
                 target(&json!({"planType":plan,"groups":[{"id":"p","name":"GPT Pro"}]})),
-                Some("Free Wait")
+                Some("ChatGPT Image")
             );
         }
         for name in ["GPT Free", "Free Wait", "GPT Pro other"] {
@@ -434,15 +435,23 @@ mod tests {
         );
     }
     #[test]
-    fn free_move_preserves_other_groups_and_deduplicates_wait() {
+    fn free_move_preserves_other_groups_and_deduplicates_pool() {
         let groups = vec![
             json!({"id":"p","name":"GPT Pro"}),
             json!({"id":"custom","name":"Custom"}),
-            json!({"id":"w","name":"Free Wait"}),
+            json!({"id":"pool","name":"ChatGPT Image"}),
         ];
         assert_eq!(
-            membership(&groups, "Free Wait", "w").unwrap(),
-            vec!["custom", "w"]
+            membership(&groups, "ChatGPT Image", "pool").unwrap(),
+            vec!["custom", "pool"]
+        );
+        let without_pool = vec![
+            json!({"id":"p","name":"GPT Pro"}),
+            json!({"id":"custom","name":"Custom"}),
+        ];
+        assert_eq!(
+            membership(&without_pool, "ChatGPT Image", "pool").unwrap(),
+            vec!["custom", "pool"]
         );
         assert_eq!(membership(&groups, "GPT Pro", "p").unwrap(), vec!["p"]);
     }
@@ -478,9 +487,12 @@ mod tests {
         for plan in ["free", " Free "] {
             let settings = json!({"planType":plan,"groups":[{"id":"p","name":"GPT Pro"}]});
             assert!(!in_mother_group(&settings));
-            assert_eq!(target(&settings), Some("Free Wait"));
+            assert_eq!(target(&settings), Some("ChatGPT Image"));
         }
-        let free_mother = json!({"planType":"free","groups":[{"id":"m","name":"ChatGPT Team"}]});
+        let free_mother = json!({"planType":"free","groups":[
+            {"id":"m","name":"ChatGPT Team"},
+            {"id":"p","name":"GPT Pro"}
+        ]});
         assert!(in_mother_group(&free_mother));
         assert_eq!(target(&free_mother), None);
     }

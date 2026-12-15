@@ -16,6 +16,9 @@ use async_trait::async_trait;
 pub use gateway_plugin_sdk::{ErrorCode, PluginFault as Fault, SendState};
 use serde_json::Value;
 
+/// Free 池分组的默认名称
+pub const POOL_GROUP_NAME: &str = "ChatGPT Image";
+
 /// 以 `Rejected` 构造面向操作员的失败说明
 #[must_use]
 pub fn fault(message: &str) -> Fault {
