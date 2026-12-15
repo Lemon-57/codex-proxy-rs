@@ -30,6 +30,34 @@ fn final_status_confirmed(status: &Value) -> bool {
     )
 }
 
+#[derive(Clone, Copy)]
+struct ResumeFacts {
+    team: bool,
+    free: bool,
+    verified_free: bool,
+    in_image_group: bool,
+    in_mother_group: bool,
+    forced: bool,
+    automatic: bool,
+    original_enabled: bool,
+}
+
+fn resume_enabled(facts: ResumeFacts) -> bool {
+    if facts.forced || (facts.automatic && !facts.original_enabled) {
+        return false;
+    }
+    if facts.team {
+        return true;
+    }
+    if facts.free {
+        return facts.verified_free
+            && facts.in_image_group
+            && !facts.in_mother_group
+            && facts.original_enabled;
+    }
+    facts.original_enabled
+}
+
 async fn apply_team_schedule(
     host: &HostClient,
     id: &str,
@@ -621,8 +649,20 @@ pub async fn complete(
     };
     let recovered_team = recovered && crate::grouping::team(&expected);
     let free = free || (recovered && !recovered_team);
-    let resume = (team || recovered_team || (!free && !forced && original["enabled"] == true))
-        && !(job.automatic && original["enabled"] == false);
+    let verified_free = expected["planType"]
+        .as_str()
+        .is_some_and(|plan| plan.trim().eq_ignore_ascii_case("free"));
+    let resume = resume_enabled(ResumeFacts {
+        team: team || recovered_team,
+        free,
+        verified_free,
+        in_image_group: crate::grouping::in_pool_group(&expected),
+        in_mother_group: crate::grouping::in_mother_group(&original)
+            || crate::grouping::in_mother_group(&expected),
+        forced,
+        automatic: job.automatic,
+        original_enabled: original["enabled"] == true,
+    });
     crate::json::set(snapshot, "postAuthorizationSettings", expected.clone());
     crate::json::set(snapshot, "resumeEnabled", json!(resume));
     crate::json::set(
@@ -630,12 +670,12 @@ pub async fn complete(
         "authorizedCredentialRevision",
         json!(saved.credential_revision),
     );
-    let message = if recovered_team {
+    let base_message = if recovered_team {
         "RS 原生 OAuth 已补齐并验证唯一 Team 工作区"
     } else if team {
         "原生授权已切换到唯一 Team 工作区"
     } else if free {
-        "原生授权已退回同一用户 Free，已停止调度"
+        "原生授权已退回同一用户 Free"
     } else if forced {
         "管理员已确认，原生工作区授权已保存，已停止调度"
     } else if accept_current_profile
@@ -648,20 +688,29 @@ pub async fn complete(
     };
     let mother_group = crate::grouping::in_mother_group(&original);
     let message = if mother_group && (free_upgraded || crate::grouping::team(&expected)) {
-        format!("{message}；保留 ChatGPT Team 分组")
+        format!("{base_message}；保留 ChatGPT Team 分组")
     } else if free_upgraded || crate::grouping::team(&expected) {
-        format!("{message}；已移入 GPT Pro 分组")
+        format!("{base_message}；已移入 GPT Pro 分组")
     } else if !mother_group
-        && expected["planType"]
-            .as_str()
-            .is_some_and(|p| p.trim().eq_ignore_ascii_case("free"))
+        && verified_free
         && original["groups"]
             .as_array()
             .is_some_and(|groups| groups.iter().any(|g| g["name"] == "GPT Pro"))
     {
-        format!("{message}；已移入 {POOL_GROUP_NAME} 分组")
+        format!("{base_message}；已移入 {POOL_GROUP_NAME} 分组")
     } else {
-        message.into()
+        base_message.into()
+    };
+    let message = if free {
+        if resume {
+            format!("{message}；已按原状态恢复调度")
+        } else if original["enabled"] == true {
+            format!("{message}；已停止调度")
+        } else {
+            format!("{message}；保持停用")
+        }
+    } else {
+        message
     };
     Ok((message, free))
 }
@@ -814,8 +863,21 @@ async fn complete_new_account(
     clippy::panic
 )]
 mod tests {
-    use super::final_status_confirmed;
+    use super::{ResumeFacts, final_status_confirmed, resume_enabled};
     use serde_json::json;
+
+    fn resume_facts() -> ResumeFacts {
+        ResumeFacts {
+            team: false,
+            free: false,
+            verified_free: false,
+            in_image_group: false,
+            in_mother_group: false,
+            forced: false,
+            automatic: false,
+            original_enabled: false,
+        }
+    }
 
     #[test]
     fn new_account_accepts_an_implicit_workspace_but_checks_an_explicit_selection() {
@@ -884,5 +946,156 @@ mod tests {
             assert!(!final_status_confirmed(&json!(status)));
         }
         assert!(!final_status_confirmed(&json!(null)));
+    }
+
+    #[test]
+    fn free_in_image_restores_original_enabled_state() {
+        for automatic in [false, true] {
+            for originally_enabled in [false, true] {
+                for original_paid in [false, true] {
+                    let expected = originally_enabled;
+                    assert_eq!(
+                        resume_enabled(ResumeFacts {
+                            free: true,
+                            verified_free: true,
+                            in_image_group: true,
+                            automatic,
+                            original_enabled: originally_enabled,
+                            ..resume_facts()
+                        },),
+                        expected,
+                        "automatic={automatic}, original_enabled={originally_enabled}, became_free={original_paid}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn free_outside_image_or_in_mother_group_keeps_existing_stop_behavior() {
+        for (in_image_group, in_mother_group) in [(false, false), (true, true), (false, true)] {
+            for automatic in [false, true] {
+                for originally_enabled in [false, true] {
+                    for became_free in [false, true] {
+                        assert!(
+                            !resume_enabled(ResumeFacts {
+                                free: true,
+                                verified_free: true,
+                                in_image_group,
+                                in_mother_group,
+                                automatic,
+                                original_enabled: originally_enabled,
+                                ..resume_facts()
+                            },),
+                            "in_image={in_image_group}, in_mother={in_mother_group}, automatic={automatic}, original_enabled={originally_enabled}, became_free={became_free}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn free_restore_requires_a_verified_free_plan() {
+        for verified_free in [false, true] {
+            for originally_enabled in [false, true] {
+                assert_eq!(
+                    resume_enabled(ResumeFacts {
+                        free: true,
+                        verified_free,
+                        in_image_group: true,
+                        original_enabled: originally_enabled,
+                        ..resume_facts()
+                    },),
+                    verified_free && originally_enabled
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn forced_workspace_never_restores_scheduling() {
+        for team in [false, true] {
+            for free in [false, true] {
+                for verified_free in [false, true] {
+                    for in_image_group in [false, true] {
+                        for in_mother_group in [false, true] {
+                            for automatic in [false, true] {
+                                for originally_enabled in [false, true] {
+                                    assert!(!resume_enabled(ResumeFacts {
+                                        team,
+                                        free,
+                                        verified_free,
+                                        in_image_group,
+                                        in_mother_group,
+                                        forced: true,
+                                        automatic,
+                                        original_enabled: originally_enabled,
+                                    }));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn team_branch_preserves_manual_resume_and_automatic_protection() {
+        for automatic in [false, true] {
+            for originally_enabled in [false, true] {
+                for free in [false, true] {
+                    assert_eq!(
+                        resume_enabled(ResumeFacts {
+                            team: true,
+                            free,
+                            verified_free: free,
+                            in_image_group: true,
+                            automatic,
+                            original_enabled: originally_enabled,
+                            ..resume_facts()
+                        },),
+                        !automatic || originally_enabled,
+                        "automatic={automatic}, original_enabled={originally_enabled}, free={free}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn non_free_branch_restores_only_originally_enabled_accounts() {
+        for automatic in [false, true] {
+            for originally_enabled in [false, true] {
+                assert_eq!(
+                    resume_enabled(ResumeFacts {
+                        automatic,
+                        original_enabled: originally_enabled,
+                        ..resume_facts()
+                    },),
+                    originally_enabled,
+                    "automatic={automatic}, original_enabled={originally_enabled}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn normal_completion_outside_image_keeps_existing_behavior() {
+        for automatic in [false, true] {
+            for originally_enabled in [false, true] {
+                assert_eq!(
+                    resume_enabled(ResumeFacts {
+                        verified_free: true,
+                        automatic,
+                        original_enabled: originally_enabled,
+                        ..resume_facts()
+                    },),
+                    originally_enabled,
+                    "automatic={automatic}, original_enabled={originally_enabled}"
+                );
+            }
+        }
     }
 }

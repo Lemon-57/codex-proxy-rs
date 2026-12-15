@@ -75,6 +75,12 @@ pub fn free_in_pro(settings: &Value) -> bool {
             .is_some_and(|groups| groups.iter().any(|g| g["name"] == "GPT Pro"))
 }
 
+pub(crate) fn in_pool_group(settings: &Value) -> bool {
+    settings["groups"]
+        .as_array()
+        .is_some_and(|groups| groups.iter().any(|g| g["name"] == POOL_GROUP_NAME))
+}
+
 pub(crate) fn free_upgrade(original: &Value, verified: &Value) -> bool {
     original["planType"]
         .as_str()
@@ -495,5 +501,28 @@ mod tests {
         ]});
         assert!(in_mother_group(&free_mother));
         assert_eq!(target(&free_mother), None);
+    }
+
+    #[test]
+    fn pool_membership_matches_only_the_pool_group_name() {
+        assert!(in_pool_group(&json!({
+            "groups":[{"id":"pool","name":"ChatGPT Image"}]
+        })));
+        assert!(in_pool_group(&json!({
+            "groups":[
+                {"id":"custom","name":"Custom"},
+                {"id":"pool","name":"ChatGPT Image"}
+            ]
+        })));
+        for groups in [
+            vec![],
+            vec![json!({"id":"wait","name":"Free Wait"})],
+            vec![json!({"id":"free","name":"GPT Free"})],
+            vec![json!({"id":"custom","name":"ChatGPT Image Copy"})],
+        ] {
+            assert!(!in_pool_group(&json!({"groups":groups})));
+        }
+        assert!(!in_pool_group(&json!({})));
+        assert!(!in_pool_group(&json!({"groups":"ChatGPT Image"})));
     }
 }
