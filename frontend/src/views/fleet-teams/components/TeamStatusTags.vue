@@ -8,6 +8,7 @@ import { fleetTeamStatusKind } from '../utils/teams'
 
 const props = defineProps<{
   team: FleetTeamTeam
+  managementInvalid: boolean
   mother?: FleetTeamMother | null
 }>()
 
@@ -44,17 +45,13 @@ const status = computed(() => {
 })
 
 const management = computed(() => {
+  if (props.managementInvalid) {
+    return {
+      label: t('fleetTeams.status.managementInvalid'),
+      type: 'danger' as const,
+    }
+  }
   switch (props.mother?.managementStatus) {
-    case 'forbidden':
-      return {
-        label: t('fleetTeams.status.managementForbidden'),
-        type: 'danger' as const,
-      }
-    case 'auth_required':
-      return {
-        label: t('fleetTeams.status.credentialsInvalid'),
-        type: 'warning' as const,
-      }
     case 'degraded':
       return {
         label: t('fleetTeams.status.subscriptionBlocked'),

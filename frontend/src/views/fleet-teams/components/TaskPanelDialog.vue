@@ -6,7 +6,7 @@ import { CheckCircle2, CircleAlert, Clock3, LoaderCircle, RefreshCw, TriangleAle
 import { computed } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { formatFleetTeamDateTime } from '../utils/format'
-import { isSkippedManagementJob, skippedManagementJobCount } from '../utils/teams'
+import { isSkippedManagementJob, refillBatchCounts, skippedManagementJobCount } from '../utils/teams'
 
 const props = defineProps<{
   jobs: FleetTeamJob[]
@@ -34,7 +34,8 @@ function isPartialJob(job: FleetTeamJob) {
   if (isSkippedManagementJob(job))
     return true
   const result = asRecord(job.result)
-  return job.partial || result?.status === 'partial'
+  const counts = refillBatchCounts(job)
+  return job.partial || result?.status === 'partial' || Boolean(counts && (counts.skipped || counts.partial || counts.failed))
 }
 
 function statusMeta(job: FleetTeamJob) {
@@ -91,6 +92,9 @@ function jobError(job: FleetTeamJob) {
 }
 
 function jobMessage(job: FleetTeamJob) {
+  const counts = refillBatchCounts(job)
+  if (counts)
+    return t('fleetTeams.jobs.refillSummary', counts)
   if (isSkippedManagementJob(job)) {
     const skippedCount = skippedManagementJobCount(job)
     return skippedCount !== null && skippedCount > 0
@@ -366,7 +370,13 @@ function collectSkippedDetails(
     return output
   if (Array.isArray(record.skipped)) {
     for (const item of record.skipped) {
-      const text = detailItemText(item)
+      const entry = asRecord(item)
+      const text = entry?.motherId && entry.reason && String(entry.reason).endsWith('需要转移 Team')
+        ? detailItemText({
+            ...entry,
+            reason: t('fleetTeams.status.managementInvalid'),
+          })
+        : detailItemText(item)
       if (text)
         output.push(text)
     }

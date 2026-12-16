@@ -269,6 +269,77 @@ export function isSkippedManagementJob(job: Pick<FleetTeamJob, 'kind' | 'result'
   return single && record.skipped === true
 }
 
+export function refillBatchCounts(job: FleetTeamJob) {
+  if (job.kind !== 'refill-all' && job.kind !== 'fill-all')
+    return null
+  const result = job.result
+  if (!result || !Array.isArray(result.teams) || !Array.isArray(result.kicked))
+    return null
+  const joined = typeof result.acceptedSeats === 'number'
+    ? result.acceptedSeats
+    : Array.isArray(result.joined)
+      ? result.joined.length
+      : null
+  if (typeof joined !== 'number')
+    return null
+  const counts = {
+    success: 0,
+    partial: 0,
+    failed: 0,
+    skipped: Array.isArray(result.skipped)
+      ? result.skipped.length
+      : 0,
+    removed: result.kicked.length,
+    joined,
+  }
+  for (const team of result.teams) {
+    if (team?.status === 207 || team?.status === 'partial')
+      counts.partial++
+    else if (team?.ok === true)
+      counts.success++
+    else
+      counts.failed++
+  }
+  return counts
+}
+
+export function managementSkipTimes(jobs: FleetTeamJob[]) {
+  const times = new Map<string, number>()
+  for (const job of jobs) {
+    if (!job.result || !job.finishedAt)
+      continue
+    const batch = ['refill-all', 'fill-all', 'maintenance'].includes(job.kind)
+    const skipped = batch && Array.isArray(job.result.skipped)
+      ? job.result.skipped
+      : isSkippedManagementJob(job)
+        ? [job.result]
+        : []
+    const time = Date.parse(job.finishedAt)
+    for (const item of skipped) {
+      const id = resultRecord(item)?.motherId
+      if (typeof id === 'string' && time > (times.get(id) ?? 0))
+        times.set(id, time)
+    }
+  }
+  return times
+}
+
+export function managementIssue(mother: FleetTeamMother | null, team: FleetTeamTeam, skips: Map<string, number>) {
+  const progress = team.rotationProgress || mother?.rotationProgress
+  if (progress?.status === 'running')
+    return null
+  const skippedAt = skips.get(team.id)
+  if (skippedAt) {
+    const syncedAt = Date.parse(mother?.lastSuccessfulMembersSyncAt || '') || 0
+    const updatedAt = Date.parse(progress?.updatedAt || progress?.endedAt || progress?.startedAt || '') || 0
+    if (skippedAt > Math.max(syncedAt, updatedAt))
+      return 'skipped'
+  }
+  if (mother?.managementStatus === 'auth_required' || mother?.managementStatus === 'forbidden')
+    return 'invalid'
+  return null
+}
+
 /** 批量补位/自动维护全部跳过时的 Team 数；单 Team 跳过返回 null */
 export function skippedManagementJobCount(job: Pick<FleetTeamJob, 'kind' | 'result'>) {
   if (!isSkippedManagementJob(job))

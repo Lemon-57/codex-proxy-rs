@@ -52,6 +52,7 @@ import {
   fleetTeamStatusKind,
   fleetTeamWorkspaceId,
   isSkippedManagementJob,
+  refillBatchCounts,
   skippedManagementJobCount,
 } from '../utils/teams'
 
@@ -856,6 +857,9 @@ function isJobActive(job: FleetTeamJob) {
 function completedWarning(job: FleetTeamJob) {
   if (job.result?.warning)
     return job.result.warning
+  const counts = refillBatchCounts(job)
+  if (counts && (job.partial || counts.skipped || counts.failed || counts.partial))
+    return job.error || job.result?.message || t('fleetTeams.jobs.partial')
   if (job.partial)
     return job.error || job.result?.message || t('fleetTeams.jobs.unknownError')
   const resultStatus = job.result && typeof job.result === 'object'
@@ -871,6 +875,9 @@ function completionDetail(job: FleetTeamJob, contextText = '', omitSkippedTeams 
   if (!result)
     return ''
   const parts: string[] = []
+  const counts = refillBatchCounts(job)
+  if (counts)
+    parts.push(t('fleetTeams.jobs.refillSummary', counts))
   const releases = releaseOutcomeCounts(result, job.kind)
   if (releases.returned > 0)
     parts.push(t('fleetTeams.jobs.releasedReturned', { count: releases.returned }))
@@ -940,7 +947,7 @@ function completionDetail(job: FleetTeamJob, contextText = '', omitSkippedTeams 
   if (adminsReplaced > 0)
     parts.push(t('fleetTeams.jobs.adminsReplaced', { count: adminsReplaced }))
   const skipped = skippedTeamCount(result, job.kind)
-  if (skipped > 0 && !omitSkippedTeams)
+  if (skipped > 0 && !omitSkippedTeams && !counts)
     parts.push(t('fleetTeams.jobs.skippedTeams', { count: skipped }))
   const oldOwnerPool = asObject(result.poolAccount)
   if (oldOwnerPool) {
