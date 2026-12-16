@@ -786,6 +786,7 @@
       "googleVerificationHelp": "Open the Google verification link, finish verification, then complete authorization. Scheduling resumes after a successful verification or automatic retest.",
       "googleAppealHelp": "Use the Google appeal link if available. Scheduling resumes after successful reauthorization or an automatic retest.",
       "platformType": "Provider",
+      "proxy": "Proxy",
       "accountGrouping": "Groups",
       "usageSort": "Sort by total tokens in the retention period",
       "lastUsed": "Last used",

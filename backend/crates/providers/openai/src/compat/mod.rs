@@ -3,6 +3,7 @@
 
 mod chat;
 mod headers;
+mod interrupt;
 mod request;
 mod search_history;
 mod search_tools;
@@ -15,7 +16,10 @@ pub(crate) use chat::{
     normalize_translated_tool_names, shorten_translated_call_ids,
 };
 pub(crate) use headers::is_non_codex_request_header;
-pub(crate) use request::{normalize_codex_request_body, normalize_responses_lite_body};
+pub(crate) use interrupt::responses_api_interrupt_policy;
+pub(crate) use request::{
+    normalize_codex_outbound_input, normalize_codex_request_body, normalize_responses_lite_body,
+};
 pub(crate) use search_tools::declares_hosted_search;
 
 /// 选定 Codex/OAuth 上游后处理客户端正文兼容

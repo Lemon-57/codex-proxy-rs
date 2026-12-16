@@ -1044,6 +1044,9 @@ pub struct UsageListRecord {
     pub upstream_response_ms: Option<u64>,
     pub upstream_api_overhead_ms: Option<f64>,
     pub upstream_engine_ms: Option<f64>,
+    pub upstream_model_ttft_ms: Option<f64>,
+    pub upstream_model_generation_ms: Option<f64>,
+    pub upstream_pre_visible_inference_ms: Option<f64>,
     pub latency_ms: Option<u64>,
     pub admission_decision_ms: Option<u64>,
     pub account_selection_wait_ms: Option<u64>,
@@ -1153,6 +1156,9 @@ pub struct UsageRecord {
     pub upstream_response_ms: Option<u64>,
     pub upstream_api_overhead_ms: Option<f64>,
     pub upstream_engine_ms: Option<f64>,
+    pub upstream_model_ttft_ms: Option<f64>,
+    pub upstream_model_generation_ms: Option<f64>,
+    pub upstream_pre_visible_inference_ms: Option<f64>,
     pub latency_ms: Option<u64>,
     pub admission_decision_ms: Option<u64>,
     pub account_selection_wait_ms: Option<u64>,
@@ -1581,6 +1587,31 @@ pub struct DashboardWireProfile {
     pub attributes: Vec<DashboardWireAttribute>,
     pub verified_at: Option<DateTime<Utc>>,
     pub release: Option<DashboardDesktopRelease>,
+}
+
+impl DashboardWireProfile {
+    /// 入站身份随每次请求变化，仪表盘不展示虚构的版本或上次请求的 UA
+    pub fn passthrough(provider: &str) -> Self {
+        Self {
+            provider: provider.into(),
+            product: String::new(),
+            version: String::new(),
+            build: None,
+            target: DashboardWireTarget {
+                os_type: String::new(),
+                os_version: String::new(),
+                arch: String::new(),
+                terminal: String::new(),
+            },
+            user_agent: String::new(),
+            attributes: vec![DashboardWireAttribute {
+                key: "version_policy".into(),
+                value: "passthrough".into(),
+            }],
+            verified_at: None,
+            release: None,
+        }
+    }
 }
 
 /// Provider 画像的差异字段，以稳定标识传递语义，名称由前端本地化

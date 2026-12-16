@@ -111,6 +111,7 @@ export type {
   AccountModelAccess,
   AccountModelUsage,
   AccountProtectionRule,
+  AccountProxySummary,
   AccountQuota,
   AccountQuotaBucketSettings,
   AccountQuotaCredits,

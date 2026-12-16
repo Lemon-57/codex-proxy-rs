@@ -332,7 +332,7 @@ Caddy 与应用同在容器网络时，将回源地址改为 `codex-proxy-rs:808
 
 直接发送 HTTP 请求时，参见 [Messages 示例](../docs/api.md#messages-请求)和 [GenAI 接口与鉴权](../docs/api.md#antigravity-客户端原生生成)
 
-在密钥列表点「使用密钥」，或在密钥用量页点「配置」，按平台切换 Codex（OpenAI）、Grok Build（xAI）和 Antigravity，再选择操作系统复制配置。Codex 和 Grok Build 模板使用固定模型，可在复制后改为密钥可用的型号
+在密钥列表点「使用密钥」，或在密钥用量页点「配置」，选择 Codex（OpenAI）、Grok Build（xAI）或 Antigravity 后复制配置。Codex 和 Grok Build 模板使用固定模型，可在复制后改为密钥可用的型号
 
 [Antigravity](#antigravity) · [CC Switch](#导入-cc-switch) · [Codex 配置](#configtoml) · [生图与 WebSocket](#生图和-websocket) · [语音](#语音通话)
 
@@ -362,7 +362,7 @@ Antigravity 导入为 CC Switch 的 CLI 供应商卡片，模型使用显示名 
 
 ### config.toml
 
-使用 Codex 时，按操作系统复制 `config.toml`。
+选择 OpenAI 后复制 `config.toml`。
 已有配置先备份，合并后完全退出并重启 Codex。代理密钥由 Provider 配置提供，
 不需要另写 `auth.json`，已有官方登录文件可以保留
 
@@ -394,7 +394,6 @@ experimental_bearer_token = "<client-api-key>"
 [model_providers.OpenAI.capabilities]
 # V2 远程压缩
 remote_compaction = "v2"
-cyber_access_programs = true
 
 [model_providers.OpenAI.http_headers]
 # 服务端托管认证
@@ -417,7 +416,7 @@ goals = true
 V2 远程压缩通过 Responses 接口发送 `compaction_trigger`，网关和上游需支持该协议。
 若 Provider ID 改为 `custom`，相应能力配置也要改到 `[model_providers.custom.capabilities]`
 
-`cyber_access_programs = true` 声明代理支持转发 Daybreak 选档。支持该能力的 Codex CLI 可用 `/daybreak` 切换，具体档位由客户端根据模型目录选择。该设置不授予账号权限
+需要在 Codex CLI 中切换 Daybreak 时，请按 [Daybreak 命令认证指南](https://github.com/zyycn/codex-proxy-rs/wiki/Codex-CLI-切换-Daybreak) 调整配置
 
 需要指定完整模型目录时，在账号的模型列表中导出所选 Codex 模型，并在 `config.toml` 顶层设置
 `model_catalog_json = "/absolute/path/to/cpr-model-catalog.json"`。导出文件不含账号凭据；
@@ -510,7 +509,7 @@ metrics_exporter = "none"
 
 | 设置 | 入口与边界 |
 | --- | --- |
-| 上游客户端身份 | 在“系统设置 → 平台设置”选择平台后编辑“客户端身份”。Key 可按 Provider 覆盖，OpenAI Key 可独立配置[安装身份种子](../docs/api.md#key-客户端身份) |
+| 上游客户端身份 | 在“系统设置 → 平台设置”选择平台后编辑“客户端身份”。三个平台均可选择“透传”，保留请求携带的客户端标识和版本，缺失时不补发。Key 可独立选择透传或跟随全局设置，OpenAI Key 可独立配置[安装身份种子](../docs/api.md#key-客户端身份) |
 | 并发与排队 | “系统设置 → 通用设置 → 并发与排队”分别配置 Key 与账号的排队容量和超时。账号排队失败后的处理在同页“重试与换号”中设置，见[排队规则](../docs/api.md#并发与排队) |
 | 账号错误保护 | “系统设置 → 通用设置 → 错误保护”默认关闭，按[自定义规则](../docs/api.md#账号错误保护)暂停账号调度 |
 | 全局请求位置 | “系统设置 → 平台设置 → OpenAI → 请求位置覆盖”，默认关闭 |
@@ -522,7 +521,7 @@ metrics_exporter = "none"
 数据驻留与账号路由在“系统设置 → 平台设置 → OpenAI → 请求设置”中填写，支持自定义值，留空删除对应请求头。
 字段与适用范围见 [运行设置 API](../docs/api.md#数据驻留与路由)
 
-OAuth 续期和额度刷新等后台操作使用对应平台的全局客户端身份。发布资料刷新不改写用户选择或 `config.yaml`，见 [Provider 客户端身份](../docs/api.md#provider-客户端身份)
+OAuth 续期和额度刷新等后台操作使用对应平台的全局客户端身份。全局选择透传时，后台操作使用平台默认身份。发布资料刷新不改写用户选择或 `config.yaml`，见 [Provider 客户端身份](../docs/api.md#provider-客户端身份)
 
 ### CPR 互联
 
@@ -730,15 +729,26 @@ Provider schema 以明文 JSON 保存于 PostgreSQL。Redis 只保存可重建�
 检索时须同时读取 `.log` 与 `.log.gz`
 
 `host.logging.file.async_compression` 默认关闭，由写线程在轮转时完成压缩和清理。
-开启后每个文件通道使用独立归档线程，写线程同步旧分片并切换文件后即可继续写入。
+开启后每个文件通道使用独立归档线程，写线程默认同步旧分片并切换文件后继续写入。
 压缩跟不上写入时，待处理的 `.log` 会占用额外磁盘空间，正常退出也会等待归档完成。
 重启时会重新处理仍在保留期内的已关闭分片
+
+需要减少轮转时的磁盘同步等待，可在启用 `async_compression` 后设置 `host.logging.file.async_rotation: true`（默认关闭）。
+写线程仍要刷新用户态缓冲和打开新文件，将旧文件交给独立线程按序同步，成功后才允许压缩或清理。
+每个通道待同步队列长度为 `queue_size_mb / max_file_size_mb` 向上取整，最少 1、最多 32 个文件，另有一个正在同步的文件。
+队列满时写线程等待，持续慢写仍可能触发日志拒收。后台同步失败会报告 `Unhealthy`，保留失败的原卷，本次进程后续轮转回到同步模式。
+正常关闭会排空队列。异步轮转会扩大断电时未同步的数据窗口，要求每次轮转先完成磁盘同步时请保持关闭
 
 #### 请求转储与 OAuth 恢复记录
 
 报文开关为 `host.logging.request_dump`，默认关闭；开启时原始报文按块写入独立文件，
 缓冲拒收或写入失败可能造成缺块，需结合 `file_logging` 健康状态判断完整性。
 数据库请求诊断仍是有界摘要，不能用摘要事件数代替全量报文完整性
+
+`host.logging.request_dump_ingress` 默认开启，仅在 `request_dump` 开启时生效。
+设为 `false` 可跳过 `ingress.*` 的原始 HTTP 请求、响应及正文完成标记，减少重复编码和写盘。
+模型请求和上游报文仍按原规则转储，入口拒绝的运维事件仍保留。
+排查解码前失败、未消费的正文或入口与转发内容差异时需要开启入口转储。修改后重启生效
 
 OAuth 恢复开关为 `host.logging.oauth_recovery`，默认关闭，与普通文件日志开关分别控制：
 
@@ -752,7 +762,8 @@ OAuth 恢复开关为 `host.logging.oauth_recovery`，默认关闭，与普通�
 普通日志、OAuth 恢复日志和请求转储分别使用独立的非阻塞队列，共用 `host.logging.file` 下的配置，重启生效。
 `queue_capacity` 限制每个队列的普通记录数（默认 4096），`queue_size_mb` 限制普通额度大小（默认 64 MiB），两者均为正整数。
 写入中的记录仍占用额度，任一上限不足即拒收，WARN / ERROR 另有 512 条 / 8 MiB 预留。
-扩大队列会提高各通道的内存使用上限，无法消除持续过载。后台批量缓冲写文件，正常退出会排空已接收的队列并同步。
+管理员可通过[文件日志指标](../docs/api.md#文件日志指标)查看当前占用、峰值、拒收原因和同步耗时。
+若字节额度先耗尽，单独增大条数上限无效。扩大队列会提高各通道的内存使用上限，无法消除持续过载。后台批量缓冲写文件，正常退出会排空已接收的队列并同步。
 持续拥堵、超大记录或输出关闭导致的拒收会损失整条记录，所有接口均不会为日志等待；
 `file_logging` 健康探针在拒收或写入/同步失败后报告 `Unhealthy`，
 本次进程内恢复写入也不会清除已有缺口；压缩或清理失败报告 `Degraded`。
