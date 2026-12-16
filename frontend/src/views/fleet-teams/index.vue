@@ -43,6 +43,8 @@ import {
   fleetTeamDailyRotation,
   fleetTeamDisplayName,
   fleetTeamWorkspaceId,
+  managementIssue,
+  managementSkipTimes,
 } from './utils/teams'
 
 const { t, locale } = useI18n({ useScope: 'global' })
@@ -144,6 +146,12 @@ const detailOpen = computed({
 })
 function motherFor(team: FleetTeamTeam): FleetTeamMother | null {
   return mothers.value.find(mother => mother.id === team.id) || null
+}
+
+const managementSkips = computed(() => managementSkipTimes(jobs.value))
+
+function teamManagementIssue(team: FleetTeamTeam) {
+  return managementIssue(motherFor(team), team, managementSkips.value)
 }
 
 function teamName(team: FleetTeamTeam) {
@@ -310,7 +318,7 @@ function handleRecover(payload: Parameters<typeof recoverTeam>[0]) {
                 <TeamOwnerCell :team="row" :mother="motherFor(row)" />
               </template>
               <template #status="{ row }">
-                <TeamStatusTags :team="row" :mother="motherFor(row)" />
+                <TeamStatusTags :team="row" :mother="motherFor(row)" :management-invalid="!!teamManagementIssue(row)" />
               </template>
               <template #seats="{ row }">
                 <TeamSeatCell :team="row" />
@@ -344,7 +352,11 @@ function handleRecover(payload: Parameters<typeof recoverTeam>[0]) {
                 <span v-else class="text-z-text-quaternary">{{ t('fleetTeams.time.notChecked') }}</span>
               </template>
               <template #refillProgress="{ row }">
-                <TeamRefillProgressCell :progress="row.rotationProgress || motherFor(row)?.rotationProgress" />
+                <ZTag v-if="teamManagementIssue(row) === 'skipped'" type="warning">
+                  {{ t('fleetTeams.jobs.skipped') }}
+                </ZTag>
+                <span v-else-if="teamManagementIssue(row)">—</span>
+                <TeamRefillProgressCell v-else :progress="row.rotationProgress || motherFor(row)?.rotationProgress" />
               </template>
               <template #actions="{ row }">
                 <TeamRowActions
@@ -386,6 +398,7 @@ function handleRecover(payload: Parameters<typeof recoverTeam>[0]) {
       v-if="selectedTeam"
       v-model="detailOpen"
       :team="selectedTeam"
+      :management-invalid="!!teamManagementIssue(selectedTeam)"
       :mother="selectedMother"
       :children="children"
       :busy="actionBusy"

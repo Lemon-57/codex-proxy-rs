@@ -62,6 +62,7 @@ interface PendingConfirm {
 const props = defineProps<{
   team: FleetTeamTeam
   mother: FleetTeamMother | null
+  managementInvalid: boolean
   children: FleetTeamChild[]
   busy: boolean
 }>()
@@ -543,8 +544,11 @@ watch(() => props.team.id, () => {
       <p v-if="mother?.lastSubscriptionProbe?.ok === false" class="m-0 wrap-break-word text-z-sm text-z-warning">
         {{ t('fleetTeams.detail.seatError') }} · {{ mother.lastSubscriptionProbe.message }}
       </p>
+      <ZTag v-if="managementInvalid" type="danger">
+        {{ t('fleetTeams.status.managementInvalid') }}
+      </ZTag>
       <section
-        v-if="rotationProgress"
+        v-else-if="rotationProgress"
         class="flex flex-wrap items-center justify-between gap-3 rounded-z border border-z-border px-4 py-3"
       >
         <div class="min-w-0">
