@@ -162,8 +162,7 @@
       "joinedAt": "加入時間",
       "quota5h": "5h 額度",
       "quota7d": "7d 額度",
-      "gatewayAccount": "閘道帳號",
-      "localAccount": "本機帳號"
+      "gatewayAccount": "閘道帳號"
     },
     "filters": {
       "searchLabel": "搜尋 Team 空間",
@@ -183,7 +182,6 @@
         "other": "其它分組",
         "unknown": "未核對"
       },
-      "accountBanned": "閘道判定封禁",
       "credentialError": "憑證異常",
       "statusUnchecked": "閘道狀態未核對",
       "pendingRelease": "閘道帳號待處理（第 {count} 次失敗：{message}）",
@@ -279,16 +277,11 @@
       "inTeam": "在組",
       "account": "帳號狀態",
       "membership": "成員狀態",
-      "active": "使用中",
       "banned": "已封禁",
       "cooldown": "冷卻中",
       "exhausted": "額度耗盡",
-      "inactive": "未啟用",
       "invitePending": "邀請待接受",
       "manualRequired": "需人工處理",
-      "removed": "已移出",
-      "rsReauthBlocked": "RS 授權需人工",
-      "rsReauthDone": "RS 已重新授權",
       "rsReauthFailed": "RS 重新授權失敗",
       "rsReauthPending": "RS 重新授權中",
       "rsReauthRecheckFailed": "RS 已授權，複檢未通過",

@@ -162,8 +162,7 @@
       "joinedAt": "Joined",
       "quota5h": "5h quota",
       "quota7d": "7d quota",
-      "gatewayAccount": "Gateway account",
-      "localAccount": "Local account"
+      "gatewayAccount": "Gateway account"
     },
     "filters": {
       "searchLabel": "Search Team workspaces",
@@ -183,7 +182,6 @@
         "other": "Other group",
         "unknown": "Not checked"
       },
-      "accountBanned": "Banned by gateway",
       "credentialError": "Credential error",
       "statusUnchecked": "Gateway status not verified",
       "pendingRelease": "Gateway account cleanup pending ({count} failures: {message})",
@@ -279,16 +277,11 @@
       "inTeam": "In team",
       "account": "Account status",
       "membership": "Membership",
-      "active": "Active",
       "banned": "Banned",
       "cooldown": "Cooldown",
       "exhausted": "Exhausted",
-      "inactive": "Inactive",
       "invitePending": "Invitation pending",
       "manualRequired": "Needs attention",
-      "removed": "Removed",
-      "rsReauthBlocked": "RS reauth blocked",
-      "rsReauthDone": "RS reauthorized",
       "rsReauthFailed": "RS reauth failed",
       "rsReauthPending": "RS reauth running",
       "rsReauthRecheckFailed": "RS reauthorized, recheck failed",

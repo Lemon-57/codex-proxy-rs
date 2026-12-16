@@ -3,7 +3,6 @@
 use std::borrow::Cow;
 
 use crate::transport::client::{EndpointBody, EndpointResponse};
-use gateway_core::metering::{CalculatedCost, Usage};
 
 use super::*;
 use crate::credential::CodexSelectionModel;
@@ -1193,6 +1192,13 @@ async fn create_response_attempt(
     if deadline.is_elapsed() {
         return Err(CodexHandshakeAttemptError::Timeout);
     };
+    let downstream_id = request.downstream_websocket_connection_id.clone();
+    let previous = request
+        .previous_response_id()
+        .filter(|_| {
+            transport_requirement(request) == TransportRequirement::ExactWebSocketContinuation
+        })
+        .map(str::to_owned);
     tokio::select! {
         biased;
         _ = context.cancellation().cancelled() => Err(CodexHandshakeAttemptError::Cancelled),
@@ -1215,10 +1221,8 @@ async fn create_response_attempt(
                     select_attempt_egress(
                         lease,
                         context,
-                        egress_sticky_key(request.downstream_websocket_connection_id.as_deref(), exact_egress_affinity_hash),
-                        request.previous_response_id().filter(|_| {
-                            transport_requirement(request) == TransportRequirement::ExactWebSocketContinuation
-                        }),
+                        egress_sticky_key(downstream_id.as_deref(), exact_egress_affinity_hash),
+                        previous.as_deref(),
                         locator.or_else(|| client.downstream_state_locator()),
                     ).map_err(CodexClientError::Outbound)?
                 };
@@ -1397,7 +1401,7 @@ fn cold_json_response_stream(request: ColdJsonResponse) -> EventStream {
                 yield ProviderEvent::wire(wire);
             }
             EndpointBody::Sse(body) => {
-                let mut events = images::stream(body, &request.body, &request.context);
+                let mut events = images::stream(body, &request.body, &request.context, lease_egress_use(&request.lease));
                 while let Some(event) = events.next().await {
                     let event = event?;
                     if metrics.first_event_ms.is_none() {

@@ -162,8 +162,7 @@
       "joinedAt": "加入时间",
       "quota5h": "5h 额度",
       "quota7d": "7d 额度",
-      "gatewayAccount": "网关账号",
-      "localAccount": "本地账号"
+      "gatewayAccount": "网关账号"
     },
     "filters": {
       "searchLabel": "搜索 Team 空间",
@@ -183,7 +182,6 @@
         "other": "其它分组",
         "unknown": "未核对"
       },
-      "accountBanned": "网关判定封禁",
       "credentialError": "凭据异常",
       "statusUnchecked": "网关状态未核对",
       "pendingRelease": "网关账号待处理（第 {count} 次失败：{message}）",
@@ -279,16 +277,11 @@
       "inTeam": "在组",
       "account": "账号状态",
       "membership": "成员状态",
-      "active": "使用中",
       "banned": "已封禁",
       "cooldown": "冷却中",
       "exhausted": "额度耗尽",
-      "inactive": "未激活",
       "invitePending": "邀请待接受",
       "manualRequired": "需人工处理",
-      "removed": "已移出",
-      "rsReauthBlocked": "RS 授权需人工",
-      "rsReauthDone": "RS 已重新授权",
       "rsReauthFailed": "RS 重新授权失败",
       "rsReauthPending": "RS 重新授权中",
       "rsReauthRecheckFailed": "RS 已授权，复检未通过",
