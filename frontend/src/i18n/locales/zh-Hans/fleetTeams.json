@@ -19,14 +19,18 @@
       "deleteDetail": "不会删除远端 Team、Free 账号或网关账号，但会解除本地账号关联。"
     },
     "detail": {
+      "legacy": "历史快照，邀请待核实",
+      "seatError": "席位未核实",
+      "stale": "同步失败，快照已过期",
+      "checked": "账号检测 {time}",
       "title": "Team 详情 · {name}",
       "description": "查看成员、额度、网关账号并执行成员操作。",
       "dailyRemaining": "今日剩余 {count} 次",
-      "lastSync": "最近同步",
+      "lastSync": "最近同步成功",
       "memberCount": "{count} 个成员",
       "membersTitle": "成员",
-      "syncSource": "成员来源：{time}",
-      "syncSourceLocal": "成员来源：本地记录（尚无成功同步时间）",
+      "syncSource": "最近尝试 {time}",
+      "syncSourceLocal": "尚无成员快照",
       "syncMembers": "同步成员",
       "checkTeam": "检测 Team",
       "normalizeOwners": "整理所有者",
@@ -163,7 +167,7 @@
     },
     "filters": {
       "searchLabel": "搜索 Team 空间",
-      "searchPlaceholder": "搜索 Team、所有者或 ID",
+      "searchPlaceholder": "搜索 Team、母号或子号邮箱、ID",
       "statusLabel": "按 Team 状态筛选",
       "allStatuses": "全部状态"
     },
@@ -268,6 +272,13 @@
       "remote": "远端"
     },
     "memberStatus": {
+      "mismatch": "分组异常",
+      "disabled": "已禁用",
+      "unlinked": "未关联",
+      "normal": "正常",
+      "inTeam": "在组",
+      "account": "账号状态",
+      "membership": "成员状态",
       "active": "使用中",
       "banned": "已封禁",
       "cooldown": "冷却中",

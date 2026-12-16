@@ -286,6 +286,16 @@ pub(crate) async fn join_workspace(
                 "fallbackToInvite": false,
             });
         }
+        let roster = sync::read_back(ctx, st, &mother_id).await;
+        if !json::ok(&roster)
+            || !["items", "invitations"].iter().any(|key| {
+                json::arr(&roster, key)
+                    .iter()
+                    .any(|row| text(row, "email").eq_ignore_ascii_case(&email))
+            })
+        {
+            return json::fail(409, "roster_unconfirmed", "邀请已提交，成员或邀请尚未确认");
+        }
         let invite_id = {
             let from_result = text(&request_result, "inviteId");
             if !from_result.is_empty() {
@@ -762,6 +772,15 @@ pub(crate) async fn join_workspace(
         } else {
             format!("{mother_email_now} 已同意 {child_email_now} 以普通席位进入 {mother_team_now}")
         };
+        let roster = sync::read_back(ctx, st, &mother_id).await;
+        if !json::ok(&roster)
+            || !json::arr(&roster, "items").iter().any(|row| {
+                upstream::member_is_active(row)
+                    && text(row, "email").eq_ignore_ascii_case(&child_email_now)
+            })
+        {
+            return json!({"ok":false,"status":409,"code":"roster_unconfirmed","accepted":true,"message":"邀请已接受，成员尚未确认"});
+        }
         st.add_history("接受邀请进入空间", &history_detail, "success", &Value::Null);
         if promote_joined_child {
             let promoted = members::promote_joined_member_to_owner(
@@ -1147,6 +1166,14 @@ pub(crate) async fn cancel_child_invitation(
     if !json::ok(&result) {
         return result;
     }
+    let roster = sync::read_back(ctx, st, &mother_id).await;
+    if !json::ok(&roster)
+        || json::arr(&roster, "invitations")
+            .iter()
+            .any(|row| text(row, "email").eq_ignore_ascii_case(&text(&child, "email")))
+    {
+        return json::fail(409, "roster_unconfirmed", "取消邀请已提交，结果尚未确认");
+    }
     if let Some(claim) = model::seat_claim_for_child(st, &mother, &child) {
         model::release_seat_claim(st, &claim);
     }
@@ -1527,7 +1554,7 @@ async fn invite_with_manager(
                 "payload": payload,
             });
         }
-        InviteLookup::Missing => {}
+        InviteLookup::Missing | InviteLookup::All(_) => {}
     }
     let options = json!({
         "accessToken": text(manager, "accessToken"),
@@ -1638,6 +1665,7 @@ async fn invite_with_manager(
 }
 
 enum InviteLookup {
+    All(Vec<Value>),
     Found { invite_id: String, payload: Value },
     Missing,
     Failed(Value),
@@ -1653,6 +1681,7 @@ async fn list_target_invite(
     headers: &Value,
 ) -> InviteLookup {
     let access_token = text(manager, "accessToken");
+    let mut pending = Vec::new();
     let mut offset: i64 = 0;
     for page in 0..INVITES_MAX_PAGES {
         let params = format!(
@@ -1680,7 +1709,15 @@ async fn list_target_invite(
                 "payload": payload,
             }));
         };
-        if let Some(existing) = rows
+        if target_email.is_empty() {
+            for row in rows {
+                let email = invite_row_email(row);
+                if email.is_empty() {
+                    return InviteLookup::Failed(json::fail(502, "invalid_invite", "邀请缺少邮箱"));
+                }
+                pending.push(json!({"email":email,"inviteId":invite_row_id(row)}));
+            }
+        } else if let Some(existing) = rows
             .iter()
             .find(|item| invite_row_email(item) == target_email)
         {
@@ -1701,6 +1738,16 @@ async fn list_target_invite(
         let total = payload.get("total").and_then(invite_total_number);
         let complete = rows.is_empty() || total.is_some_and(|value| offset as f64 >= value);
         if complete {
+            if target_email.is_empty() {
+                if total.is_some_and(|value| offset as f64 != value) {
+                    return InviteLookup::Failed(json::fail(
+                        502,
+                        "incomplete_invites",
+                        "邀请列表不完整",
+                    ));
+                }
+                return InviteLookup::All(pending);
+            }
             return InviteLookup::Missing;
         }
         if page + 1 == INVITES_MAX_PAGES {
@@ -1713,6 +1760,20 @@ async fn list_target_invite(
         }
     }
     InviteLookup::Missing
+}
+
+pub(crate) async fn pending_invitations(ctx: &Ctx, manager: &Value) -> Result<Vec<Value>, Value> {
+    let workspace = text(manager, "accountId");
+    let base = format!(
+        "/backend-api/accounts/{}/invites",
+        encode_uri_component(&workspace)
+    );
+    let headers = manager_headers(manager, &text(manager, "deviceId"));
+    match list_target_invite(ctx, manager, &workspace, &base, "", &headers).await {
+        InviteLookup::All(rows) => Ok(rows),
+        InviteLookup::Failed(error) => Err(error),
+        _ => Err(json::fail(502, "incomplete_invites", "邀请列表不完整")),
+    }
 }
 
 fn invite_total_number(value: &Value) -> Option<f64> {

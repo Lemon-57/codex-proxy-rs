@@ -72,7 +72,27 @@ export function fleetTeamWorkspaceId(team: FleetTeamTeam, mother?: FleetTeamMoth
 }
 
 export function fleetTeamPrimaryOwnerEmail(team: FleetTeamTeam, mother?: FleetTeamMother | null) {
-  return String(team.primaryOwnerEmail || team.owner?.email || mother?.primaryOwnerEmail || mother?.email || '').trim()
+  return String(team.primaryOwnerEmail || mother?.primaryOwnerEmail || mother?.email || team.owner?.email || '').trim()
+}
+
+export function fleetTeamOwnerEmails(team: FleetTeamTeam, mother?: FleetTeamMother | null) {
+  const emails = new Map<string, string>()
+  const candidates = [
+    fleetTeamPrimaryOwnerEmail(team, mother),
+    ...(team.owners || []).map(owner => owner.email),
+    team.owner?.email,
+    ...(team.currentAccounts || [])
+      .filter(account => account.accountType === 'team-owner' || isFleetTeamOwnerRole(account.role))
+      .map(account => account.email),
+  ]
+  for (const email of candidates) {
+    const key = normalizeFleetTeamEmail(email)
+    if (key && email && !emails.has(key))
+      emails.set(key, email.trim())
+  }
+  return [
+    ...emails.values(),
+  ]
 }
 
 export function fleetTeamStatusKind(
@@ -123,13 +143,10 @@ export function fleetTeamSeatNumbers(team: FleetTeamTeam) {
 export function resolveFleetTeamMembers(
   team: FleetTeamTeam,
   children: FleetTeamChild[],
+  mother?: FleetTeamMother | null,
 ) {
   const rows = team.currentAccounts || []
-  const ownerEmails = new Set([
-    team.primaryOwnerEmail,
-    team.owner?.email,
-    ...(team.owners || []).map(owner => owner.email),
-  ].map(normalizeFleetTeamEmail).filter(Boolean))
+  const memberCount = rows.filter(row => row.status !== 'invite_pending').length
   const childById = new Map(children.map(child => [child.id, child]))
   const childByEmail = new Map(
     children
@@ -145,20 +162,19 @@ export function resolveFleetTeamMembers(
     const emailKey = normalizeFleetTeamEmail(email)
     const localChild = childById.get(account.id) || childByEmail.get(emailKey) || null
     const membership = activeMembership(team, localChild)
-    const isOwner = isFleetTeamOwnerRole(account.role)
-      || account.accountType === 'team-owner'
-      || ownerEmails.has(emailKey)
-    const status = String(account.status || localChild?.status || 'active')
-    const banned = status === 'banned'
-      || account.banStatus === 'banned'
-      || localChild?.banStatus === 'banned'
-    const pendingInvite = hasPendingInvite(localChild)
+    const isOwner = isFleetTeamOwnerRole(account.role) || account.accountType === 'team-owner'
+    const status = String(account.status || 'unknown')
+    const pendingInvite = status === 'invite_pending'
+    const gateway = account.gateway || localChild?.gateway || null
+    const banned = gateway?.errorReason === 'account_banned' && !gateway.stale
+    const showQuota = !pendingInvite && team.rosterVerified && mother?.lastMembersProbe?.ok !== false
+      && !gateway?.stale && membership?.quotaVerified && membership.quotaUpdatedAt
     const fixedPrimary = String(team.rotationMode || 'fixed') !== 'rotating'
       && Boolean(emailKey)
       && emailKey === normalizeFleetTeamEmail(team.primaryOwnerEmail || team.owner?.email)
     const canPromote = Boolean(localChild) && !isOwner && !banned && !pendingInvite
-    const canRemove = rows.length > 1 && !fixedPrimary && !['kicked', 'removed'].includes(status)
-    const canCancelInvite = Boolean(localChild) && pendingInvite
+    const canRemove = memberCount > 1 && !pendingInvite && !fixedPrimary && !['kicked', 'removed'].includes(status)
+    const canCancelInvite = Boolean(localChild && account.inviteId) && pendingInvite
     return {
       key: localChild?.id || account.memberId || account.id || `${emailKey}:${index}`,
       account,
@@ -168,16 +184,20 @@ export function resolveFleetTeamMembers(
       email: email || localChild?.email || '',
       name: String(account.name || localChild?.name || ''),
       role: isOwner ? 'owner' : 'member',
-      seatType: account.seatType || membership?.seatType || localChild?.seatType || null,
-      joinedAt: account.joinedAt || membership?.joinedAt || localChild?.joinedAt || null,
-      quota5h: finiteNumber(account.quota5h ?? membership?.quota5h ?? localChild?.quota5h),
-      quota7d: finiteNumber(account.quota7d ?? membership?.quota7d ?? localChild?.quota7d),
+      seatType: account.seatType || null,
+      joinedAt: account.joinedAt || null,
+      quota5h: !showQuota
+        ? null
+        : finiteNumber(membership.quota5h),
+      quota7d: !showQuota
+        ? null
+        : finiteNumber(membership.quota7d),
       status,
       banned,
       pendingInvite,
       fixedPrimary,
       isLocalChild: Boolean(localChild),
-      gateway: localChild?.gateway || account.gateway || null,
+      gateway,
       gatewayRelease: localChild?.gatewayRelease || null,
       authTerminal: membership?.teamAuthTerminal || null,
       rsReauth: membership?.rsReauth || null,
@@ -188,71 +208,7 @@ export function resolveFleetTeamMembers(
     }
   })
 
-  const seenChildren = new Set(currentAccounts.map(row => row.childId).filter(Boolean))
-  const seenEmails = new Set(currentAccounts.map(row => normalizeFleetTeamEmail(row.email)).filter(Boolean))
-  const workspaceKey = normalizeFleetTeamEmail(team.teamId)
-  const pendingRows = children
-    .filter((child) => {
-      const pending = hasPendingInvite(child)
-      if (!pending || seenChildren.has(child.id) || seenEmails.has(normalizeFleetTeamEmail(child.email)))
-        return false
-      return workspaceKey !== '' && (
-        normalizeFleetTeamEmail(child.pendingWorkspaceId) === workspaceKey
-        || normalizeFleetTeamEmail(child.team) === workspaceKey
-        || (child.joinedTeams || []).some(entry => normalizeFleetTeamEmail(entry.team) === workspaceKey)
-      )
-    })
-    .map((child): FleetTeamMemberView => {
-      const email = String(child.email || '').trim()
-      const status = String(child.status || 'invite_pending')
-      const account: FleetTeamAccount = {
-        id: child.id,
-        email,
-        name: child.name,
-        role: 'member',
-        status,
-        seatType: child.seatType,
-        joinedAt: child.joinedAt,
-        quota5h: child.quota5h,
-        quota7d: child.quota7d,
-        credentialsStatus: child.credentialsStatus,
-        gateway: child.gateway,
-        memberId: child.memberId,
-        accountType: 'team-member',
-      }
-      return {
-        key: child.id,
-        account,
-        localChild: child,
-        childId: child.id,
-        memberId: child.memberId || null,
-        email,
-        name: String(child.name || ''),
-        role: 'member',
-        seatType: child.seatType || null,
-        joinedAt: child.joinedAt || null,
-        quota5h: finiteNumber(child.quota5h),
-        quota7d: finiteNumber(child.quota7d),
-        status,
-        banned: status === 'banned' || child.banStatus === 'banned',
-        pendingInvite: true,
-        fixedPrimary: false,
-        isLocalChild: true,
-        gateway: child.gateway || null,
-        gatewayRelease: child.gatewayRelease || null,
-        authTerminal: null,
-        rsReauth: null,
-        canPromote: false,
-        canRemove: false,
-        canCancelInvite: true,
-        selectable: false,
-      }
-    })
-
-  return [
-    ...currentAccounts,
-    ...pendingRows,
-  ]
+  return currentAccounts
 }
 
 export function fleetTeamMemberTarget(row: FleetTeamMemberView): FleetTeamMemberTarget {
@@ -281,20 +237,16 @@ function activeMembership(team: FleetTeamTeam, child: FleetTeamChild | null): Fl
   return child.joinedTeams.find(entry => (
     normalizeFleetTeamEmail(entry.team) === workspaceId
     && entry.status === 'active'
-  )) || child.joinedTeams.find(entry => (
-    normalizeFleetTeamEmail(entry.team) === workspaceId
   )) || null
 }
 
 function finiteNumber(value: unknown) {
+  if (value === null || value === undefined || value === '')
+    return null
   const numeric = Number(value)
   return Number.isFinite(numeric)
     ? numeric
     : null
-}
-
-function hasPendingInvite(child: FleetTeamChild | null | undefined) {
-  return Boolean(child?.pendingInviteId) || child?.joinStatus === 'invite_pending'
 }
 
 function resultRecord(value: unknown) {

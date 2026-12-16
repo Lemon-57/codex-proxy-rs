@@ -1062,7 +1062,8 @@ fn public_joined_teams(child: &Value) -> Vec<Value> {
                 "quota5h": non_null_field(entry, "quota5h"),
                 "quota7d": non_null_field(entry, "quota7d"),
                 "quotaUpdatedAt": truthy_or_null(entry, "quotaUpdatedAt"),
-                "teamAuthTerminal": public_metadata(json::at(entry, "teamAuthTerminal")),
+                "quotaVerified": json::ok(json::at(entry,"lastProbe")),
+                "teamAuthTerminal": public_metadata(&crate::auth::active_team_auth_terminal(child,&team).unwrap_or(Value::Null)),
                 "rsReauth": public_metadata(json::at(entry, "rsReauth")),
             }))
         })
@@ -1110,6 +1111,8 @@ pub(crate) fn public_gateway(summary: &Value) -> Value {
         "groups": groups,
         "workspaceId": truthy_or_null(summary, "workspaceId"),
         "planType": truthy_or_null(summary, "planType"),
+        "healthy":gateway::summary_healthy(summary) && !json::s(summary,"status").is_empty(),
+        "groupMismatch":json::flag(summary,"groupMismatch"),
         "enabled": summary.get("enabled").and_then(Value::as_bool),
         "status": truthy_or_null(summary, "status"),
         "errorReason": truthy_or_null(summary, "errorReason"),
@@ -1893,11 +1896,7 @@ fn add_group_record(groups: &mut Vec<AccountGroup>, is_child: bool, record: &Val
     }
 }
 
-fn group_team_accounts(
-    members: &[Value],
-    children: &[Value],
-    authoritative: bool,
-) -> Vec<(Option<Value>, Option<Value>)> {
+fn group_team_accounts(members: &[Value], children: &[Value]) -> Vec<(Value, Option<Value>)> {
     let mut groups = Vec::new();
     for member in members {
         add_group_record(&mut groups, false, member);
@@ -1908,10 +1907,7 @@ fn group_team_accounts(
     groups
         .into_iter()
         .filter_map(|group| {
-            let member = merge_member_snapshots(&group.members);
-            if authoritative && member.is_none() {
-                return None;
-            }
+            let member = merge_member_snapshots(&group.members)?;
             Some((member, preferred_child(&group.children)))
         })
         .collect()
@@ -1927,13 +1923,6 @@ fn first_text_from_values<'a>(
         .find(|value| !value.is_empty())
         .unwrap_or(fallback)
         .to_owned()
-}
-
-fn public_member_owner(member: &Value, mother: &Value) -> bool {
-    let email = json::lower_at(member, "email");
-    let mother_email = json::lower_at(mother, "email");
-    (!email.is_empty() && !mother_email.is_empty() && email == mother_email)
-        || role_is_owner(member)
 }
 
 fn member_credentials_status(source: &Value, include_refresh: bool, include_secret: bool) -> Value {
@@ -1988,37 +1977,30 @@ pub(crate) fn public_team(st: &State, mother: &Value) -> Value {
     let reserved_seats = json::int(&reservations, "default")
         .unwrap_or(0)
         .saturating_add(json::int(&reservations, "prolite").unwrap_or(0));
-    let mut owner_emails = HashSet::new();
-    let mother_email = json::lower_at(mother, "email");
-    if !mother_email.is_empty() {
-        owner_emails.insert(mother_email);
-    }
-    for owner in json::arr(mother, "ownerAccounts") {
-        let email = json::lower_at(owner, "email");
-        if !email.is_empty() {
-            owner_emails.insert(email);
-        }
-    }
-    let authoritative_members = json::truthy(json::at(mother, "lastSuccessfulMembersSyncAt"))
-        || json::at(json::at(mother, "lastMembersProbe"), "ok").as_bool() == Some(true);
-    let active_members = json::arr(mother, "members")
+    let roster = json::at(mother, "officialRoster");
+    let verified =
+        roster.is_object() && json::s(roster, "workspace") == json::s(mother, "accountId");
+    let source = if verified {
+        roster
+    } else if roster.is_null()
+        && (json::truthy(json::at(mother, "lastSuccessfulMembersSyncAt"))
+            || json::ok(json::at(mother, "lastMembersProbe")))
+    {
+        mother
+    } else {
+        &Value::Null
+    };
+    let active_members = json::arr(source, "members")
         .iter()
         .filter(|member| team_member_is_active(member))
         .cloned()
         .collect::<Vec<_>>();
-    let groups = group_team_accounts(&active_members, &children, authoritative_members);
+    let groups = group_team_accounts(&active_members, &children);
     let mut current_accounts = Vec::new();
     for (member, child) in groups {
         if let Some(child) = child {
-            let member_snapshot = member
-                .clone()
-                .or_else(|| {
-                    let value = json::at(&child, "memberSnapshot");
-                    value.is_object().then(|| value.clone())
-                })
-                .unwrap_or_else(|| json!({}));
-            let owner = public_member_owner(&member_snapshot, mother)
-                || owner_emails.contains(&json::lower_at(&child, "email"));
+            let member_snapshot = member;
+            let owner = role_is_owner(&member_snapshot);
             let child_projection = public_child(&child, Some(&team_id));
             let owner_projection = owner
                 .then(|| public_team_owner_record(mother, &json::text(&child, "email")))
@@ -2030,13 +2012,7 @@ pub(crate) fn public_team(st: &State, mother: &Value) -> Value {
                     target.insert(key.clone(), value.clone());
                 }
             }
-            let email = first_text_from_values(
-                [
-                    child_projection.get("email").and_then(Value::as_str),
-                    member_snapshot.get("email").and_then(Value::as_str),
-                ],
-                "",
-            );
+            let email = json::text(&member_snapshot, "email");
             let owner_name = owner_projection
                 .as_ref()
                 .and_then(|owner| owner.get("name"))
@@ -2049,55 +2025,11 @@ pub(crate) fn public_team(st: &State, mother: &Value) -> Value {
                 ],
                 "",
             );
-            let member_id =
-                if json::truthy(child_projection.get("memberId").unwrap_or(&Value::Null)) {
-                    child_projection
-                        .get("memberId")
-                        .cloned()
-                        .unwrap_or(Value::Null)
-                } else if json::truthy(json::at(&member_snapshot, "id")) {
-                    json::at(&member_snapshot, "id").clone()
-                } else {
-                    Value::Null
-                };
-            let account_user_id = if json::truthy(json::at(&child_projection, "accountUserId")) {
-                json::at(&child_projection, "accountUserId").clone()
-            } else if json::truthy(json::at(&member_snapshot, "accountUserId")) {
-                json::at(&member_snapshot, "accountUserId").clone()
-            } else if json::truthy(json::at(&member_snapshot, "account_user_id")) {
-                json::at(&member_snapshot, "account_user_id").clone()
-            } else {
-                Value::Null
-            };
-            let role = if owner {
-                if json::truthy(json::at(&member_snapshot, "role")) {
-                    json::at(&member_snapshot, "role").clone()
-                } else {
-                    json!("account-owner")
-                }
-            } else if json::truthy(json::at(&member_snapshot, "role")) {
-                json::at(&member_snapshot, "role").clone()
-            } else {
-                Value::Null
-            };
-            let seat_type = if json::truthy(json::at(&member_snapshot, "seatType")) {
-                json::at(&member_snapshot, "seatType").clone()
-            } else if json::truthy(json::at(&member_snapshot, "seat_type")) {
-                json::at(&member_snapshot, "seat_type").clone()
-            } else if json::truthy(json::at(&child_projection, "seatType")) {
-                json::at(&child_projection, "seatType").clone()
-            } else {
-                Value::Null
-            };
-            let joined_at = if json::truthy(json::at(&child_projection, "joinedAt")) {
-                json::at(&child_projection, "joinedAt").clone()
-            } else if json::truthy(json::at(&member_snapshot, "createdTime")) {
-                json::at(&member_snapshot, "createdTime").clone()
-            } else if json::truthy(json::at(&member_snapshot, "created_time")) {
-                json::at(&member_snapshot, "created_time").clone()
-            } else {
-                Value::Null
-            };
+            let member_id = truthy_or_null(&member_snapshot, "id");
+            let account_user_id = truthy_or_null(&member_snapshot, "accountUserId");
+            let role = truthy_or_null(&member_snapshot, "role");
+            let seat_type = truthy_or_null(&member_snapshot, "seatType");
+            let joined_at = truthy_or_null(&member_snapshot, "createdTime");
             let credentials = if json::truthy(json::at(&child_projection, "credentialsStatus")) {
                 json::at(&child_projection, "credentialsStatus").clone()
             } else {
@@ -2140,8 +2072,8 @@ pub(crate) fn public_team(st: &State, mother: &Value) -> Value {
             json::set(&mut account, "seatType", seat_type);
             json::set(&mut account, "joinedAt", joined_at);
             current_accounts.push(account);
-        } else if let Some(member) = member {
-            let is_owner = public_member_owner(&member, mother);
+        } else {
+            let is_owner = role_is_owner(&member);
             let owner_projection = is_owner
                 .then(|| public_team_owner_record(mother, &json::text(&member, "email")))
                 .flatten();
@@ -2195,77 +2127,39 @@ pub(crate) fn public_team(st: &State, mother: &Value) -> Value {
                     target.insert(key.clone(), value.clone());
                 }
             }
+            json::set(
+                &mut account,
+                "joinedAt",
+                truthy_or_null(&member, "createdTime"),
+            );
             json::set(&mut account, "credentialsStatus", credentials_status);
             current_accounts.push(account);
         }
     }
-    if !authoritative_members {
-        for owner in json::arr(mother, "ownerAccounts") {
-            let email = json::text(owner, "email");
-            if email.is_empty()
-                || current_accounts
-                    .iter()
-                    .any(|account| json::lower_at(account, "email") == json::lower(&email))
-            {
-                continue;
-            }
-            let access_token = json::truthy(json::at(owner, "accessToken"));
-            current_accounts.push(json!({
-                "id": if json::truthy(json::at(owner, "chatgptUserId")) {
-                    json::at(owner, "chatgptUserId").clone()
-                } else {
-                    json!(format!("owner_{}", current_accounts.len()))
-                },
-                "email": email,
-                "name": json::text(owner, "name"),
-                "accountType": "team-owner",
-                "role": "account-owner",
-                "status": "active",
-                "token": if access_token { preview(&json::text(owner, "accessToken")) } else { String::new() },
-                "hasAccessToken": access_token,
-                "tokenScope": "team",
-                "quota5h": null,
-                "quota7d": null,
-                "credentialsStatus": member_credentials_status(owner, true, false),
-                "joinedTeams": [{
-                    "team": team_id,
-                    "status": "active",
-                    "joinedAt": null,
-                }],
-            }));
+    for account in &mut current_accounts {
+        let email = json::lower_at(account, "email");
+        if !email.is_empty() && email == json::lower_at(mother, "email") {
+            json::set(
+                account,
+                "gateway",
+                public_gateway(json::at(mother, "gateway")),
+            );
+        } else if verified && !json::at(account, "gateway").is_object() {
+            json::set(
+                account,
+                "gateway",
+                public_gateway(json::at(json::at(mother, "rosterGateways"), &email)),
+            );
         }
-        let mother_email = json::text(mother, "email");
-        if !mother_email.is_empty()
-            && !current_accounts
-                .iter()
-                .any(|account| json::lower_at(account, "email") == json::lower(&mother_email))
-        {
-            let mut account =
-                public_team_owner_record(mother, &mother_email).unwrap_or_else(|| json!({}));
-            json::set(
-                &mut account,
-                "id",
-                if json::truthy(json::at(mother, "chatgptUserId")) {
-                    json::at(mother, "chatgptUserId").clone()
-                } else {
-                    json!(format!("owner_{}", json::text(mother, "id")))
-                },
-            );
-            json::set(&mut account, "email", json!(mother_email));
-            json::set(&mut account, "accountType", json!("team-owner"));
-            json::set(&mut account, "status", json!("active"));
-            json::set(&mut account, "quota5h", Value::Null);
-            json::set(&mut account, "quota7d", Value::Null);
-            json::set(
-                &mut account,
-                "joinedTeams",
-                json!([{
-                    "team": team_id,
-                    "status": "active",
-                    "joinedAt": truthy_or_null(mother, "createdAt"),
-                }]),
-            );
-            current_accounts.insert(0, account);
+    }
+    let mut seen = current_accounts
+        .iter()
+        .map(|a| json::lower_at(a, "email"))
+        .collect::<HashSet<_>>();
+    for invite in json::arr(source, "invitations") {
+        let email = json::lower_at(invite, "email");
+        if !email.is_empty() && seen.insert(email.clone()) {
+            current_accounts.push(json!({"id":format!("invite_{email}"),"email":email,"status":"invite_pending","inviteId":truthy_or_null(invite,"inviteId")}));
         }
     }
     let primary_owner = current_accounts
@@ -2320,7 +2214,8 @@ pub(crate) fn public_team(st: &State, mother: &Value) -> Value {
         "seats": seats,
         "status": first_truthy_text(mother, &["status"], "unconfigured"),
         "lastCheck": truthy_or_null(mother, "lastCheck"),
-        "lastSync": truthy_or_null(mother, "lastWorkspaceSyncAt"),
+        "lastSync": if verified { truthy_or_null(roster,"at") } else { truthy_or_null(source,"lastSuccessfulMembersSyncAt") },
+        "rosterVerified": verified,
         "rotationProgress": rotation_progress,
         "currentAccounts": current_accounts,
     })

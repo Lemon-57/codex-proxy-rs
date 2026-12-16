@@ -19,14 +19,18 @@
       "deleteDetail": "The remote Team, Free accounts, and gateway accounts are not changed. Local account associations will be detached."
     },
     "detail": {
+      "legacy": "Previous snapshot, invites unverified",
+      "seatError": "Seats unverified",
+      "stale": "Sync failed, snapshot outdated",
+      "checked": "Account check {time}",
       "title": "Team details · {name}",
       "description": "Review members, quotas, gateway accounts, and member operations.",
       "dailyRemaining": "{count} remaining today",
-      "lastSync": "Last sync",
+      "lastSync": "Last successful sync",
       "memberCount": "{count} members",
       "membersTitle": "Members",
-      "syncSource": "Member source: {time}",
-      "syncSourceLocal": "Member source: local record (no successful sync time yet)",
+      "syncSource": "Last attempt {time}",
+      "syncSourceLocal": "No member snapshot",
       "syncMembers": "Sync members",
       "checkTeam": "Check Team",
       "normalizeOwners": "Normalize owners",
@@ -163,7 +167,7 @@
     },
     "filters": {
       "searchLabel": "Search Team workspaces",
-      "searchPlaceholder": "Search Team, owner, or ID",
+      "searchPlaceholder": "Search Team, owner or member email, ID",
       "statusLabel": "Filter by Team status",
       "allStatuses": "All statuses"
     },
@@ -268,6 +272,13 @@
       "remote": "Remote"
     },
     "memberStatus": {
+      "mismatch": "Group mismatch",
+      "disabled": "Disabled",
+      "unlinked": "Unlinked",
+      "normal": "Healthy",
+      "inTeam": "In team",
+      "account": "Account status",
+      "membership": "Membership",
       "active": "Active",
       "banned": "Banned",
       "cooldown": "Cooldown",

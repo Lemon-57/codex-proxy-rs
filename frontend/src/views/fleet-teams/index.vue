@@ -25,6 +25,7 @@ import TaskPanelDialog from './components/TaskPanelDialog.vue'
 import TeamDetailDialog from './components/TeamDetailDialog.vue'
 import TeamDiscoverDialog from './components/TeamDiscoverDialog.vue'
 import TeamEditorDialog from './components/TeamEditorDialog.vue'
+import TeamOwnerCell from './components/TeamOwnerCell.vue'
 import TeamRefillProgressCell from './components/TeamRefillProgressCell.vue'
 import TeamRowActions from './components/TeamRowActions.vue'
 import TeamSeatCell from './components/TeamSeatCell.vue'
@@ -41,9 +42,7 @@ import { formatFleetTeamDateTime } from './utils/format'
 import {
   fleetTeamDailyRotation,
   fleetTeamDisplayName,
-  fleetTeamPrimaryOwnerEmail,
   fleetTeamWorkspaceId,
-  normalizeFleetTeamEmail,
 } from './utils/teams'
 
 const { t, locale } = useI18n({ useScope: 'global' })
@@ -149,17 +148,6 @@ function motherFor(team: FleetTeamTeam): FleetTeamMother | null {
 
 function teamName(team: FleetTeamTeam) {
   return fleetTeamDisplayName(team, motherFor(team)) || t('fleetTeams.empty.unnamedTeam')
-}
-
-function teamOwner(team: FleetTeamTeam) {
-  return fleetTeamPrimaryOwnerEmail(team, motherFor(team))
-}
-
-function teamOwnerAlias(team: FleetTeamTeam) {
-  const name = String(motherFor(team)?.name || '').trim()
-  return normalizeFleetTeamEmail(name) === normalizeFleetTeamEmail(teamOwner(team))
-    ? ''
-    : name
 }
 
 function teamWorkspace(team: FleetTeamTeam) {
@@ -319,12 +307,7 @@ function handleRecover(payload: Parameters<typeof recoverTeam>[0]) {
                 </div>
               </template>
               <template #owner="{ row }">
-                <div class="grid min-w-0 gap-0.5">
-                  <span class="truncate text-z-sm text-z-text-secondary">{{ teamOwner(row) || '—' }}</span>
-                  <span v-if="teamOwnerAlias(row)" class="truncate text-z-xs text-z-text-quaternary">
-                    {{ teamOwnerAlias(row) }}
-                  </span>
-                </div>
+                <TeamOwnerCell :team="row" :mother="motherFor(row)" />
               </template>
               <template #status="{ row }">
                 <TeamStatusTags :team="row" :mother="motherFor(row)" />

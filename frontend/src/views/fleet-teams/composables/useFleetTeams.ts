@@ -48,7 +48,7 @@ import { notification as ZNotification } from '@/plugins/notification'
 import { formatFleetTeamDateTime } from '../utils/format'
 import {
   fleetTeamDisplayName,
-  fleetTeamPrimaryOwnerEmail,
+  fleetTeamOwnerEmails,
   fleetTeamStatusKind,
   fleetTeamWorkspaceId,
   isSkippedManagementJob,
@@ -135,11 +135,12 @@ export function useFleetTeams() {
         team.displayName,
         team.teamId,
         fleetTeamWorkspaceId(team, mother),
-        fleetTeamPrimaryOwnerEmail(team, mother),
+        ...fleetTeamOwnerEmails(team, mother),
+        ...(team.currentAccounts || []).map(account => account.email),
         mother?.email,
         mother?.name,
-      ].filter(Boolean).join(' ').toLowerCase()
-      return haystack.includes(keyword)
+      ]
+      return haystack.some(value => value?.toLowerCase().includes(keyword))
     })
   })
 
@@ -653,9 +654,34 @@ export function useFleetTeams() {
     return true
   }
 
+  const syncingDetails = new Set<string>()
+
+  async function refreshDetail(id: string) {
+    if (syncingDetails.has(id))
+      return
+    syncingDetails.add(id)
+    try {
+      const job = await submitJob(
+        `sync:${id}`,
+        () => fleetTeamSyncMother(id, { allowCredentialLogin: false }),
+        { announce: false, notifySubmitted: false },
+      )
+      if (job && isJobActive(job))
+        await waitForJob(job.id)
+    }
+    catch {
+      // 轮询超时由任务面板统一提示
+    }
+    finally {
+      syncingDetails.delete(id)
+    }
+  }
+
   function openDetail(team: FleetTeamTeam) {
     selectedTeamId.value = team.id
     showDetail.value = true
+    if (fleetTeamWorkspaceId(team, mothersById.value.get(team.id)))
+      void refreshDetail(team.id)
   }
 
   function closeDetail() {

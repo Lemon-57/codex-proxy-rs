@@ -1070,6 +1070,142 @@ pub(crate) async fn hydrate_team(ctx: &Ctx, st: &mut State, mother_id: &str) -> 
     })
 }
 
+fn confirmed_member(account: &Value, id: &str, email: &str, workspace: &str) -> bool {
+    !id.is_empty()
+        && !workspace.is_empty()
+        && !email.is_empty()
+        && json::s(account, "id") == id
+        && json::lower_at(account, "email") == email
+        && account_workspace(account) == workspace
+        && team_plan(json::s(account, "planType"))
+}
+
+async fn correct_group(
+    ctx: &Ctx,
+    account: &Value,
+    email: &str,
+    workspace: &str,
+    target: &GroupRef,
+) -> Result<Value, Value> {
+    let id = json::text(account, "id");
+    let unconfirmed = || json::fail(409, "group_unconfirmed", "网关订阅、工作区或分组尚未核实");
+    if id.is_empty() || json::lower_at(account, "email") != email || summary_banned(account) {
+        return Err(unconfirmed());
+    }
+    admin(
+        ctx,
+        "POST",
+        "/api/admin/accounts/refresh",
+        Some(&json!({"accountId":id})),
+        REPLACE_TIMEOUT,
+    )
+    .await?;
+    let current = detail(ctx, &id).await?.ok_or_else(unconfirmed)?;
+    if !confirmed_member(&current, &id, email, workspace) || summary_banned(&current) {
+        return Err(unconfirmed());
+    }
+    if !in_group(&current, &target.id) || json::arr(&current, "groups").len() != 1 {
+        set_groups(ctx, &id, &[&target.id], None).await?;
+    }
+    let checked = detail(ctx, &id).await?.ok_or_else(unconfirmed)?;
+    if !confirmed_member(&checked, &id, email, workspace)
+        || !in_group(&checked, &target.id)
+        || json::arr(&checked, "groups").len() != 1
+    {
+        return Err(unconfirmed());
+    }
+    Ok(checked)
+}
+
+// 仅完整同步得到的在组成员参与核对，邀请和仅存于历史记录的账号不参与
+pub(crate) async fn reconcile_roster(
+    ctx: &Ctx,
+    st: &mut State,
+    mother_id: &str,
+    members: &[Value],
+) {
+    let Some(mother) = st.mother(mother_id) else {
+        return;
+    };
+    let workspace = json::text(mother, "accountId");
+    let primary = json::lower_at(mother, "email");
+    let groups = resolve_groups(ctx, st, false).await.ok();
+    let mut summaries = json!({});
+    for member in members
+        .iter()
+        .filter(|item| crate::upstream::member_is_active(item))
+    {
+        let email = json::lower_at(member, "email");
+        if email.is_empty() || summaries.get(&email).is_some() {
+            continue;
+        }
+        let target = groups.as_ref().and_then(|g| {
+            if email == primary {
+                g.mother.as_ref()
+            } else {
+                Some(&g.member)
+            }
+        });
+        let summary = match accounts_by_email(ctx, &email).await {
+            Ok(found) if found.is_empty() => absent_summary(&Value::Null),
+            Ok(found) if found.len() == 1 => {
+                let Some(account) = found.first() else {
+                    continue;
+                };
+                let role = role_for(account, groups.as_ref(), &workspace);
+                let mut summary = checked_account_summary(ctx, account, role).await;
+                if let Some(target) = target {
+                    if !in_group(account, &target.id)
+                        || json::arr(account, "groups").len() != 1
+                        || account_workspace(account) != workspace
+                        || !team_plan(json::s(account, "planType"))
+                    {
+                        json::set(&mut summary, "groupMismatch", json!(true));
+                        if !summary_banned(&summary)
+                            && (email != primary
+                                || crate::policy::is_owner_role(json::at(member, "role")))
+                        {
+                            match correct_group(ctx, account, &email, &workspace, target).await {
+                                Ok(current) => {
+                                    summary = account_summary(
+                                        &current,
+                                        role_for(&current, groups.as_ref(), &workspace),
+                                    )
+                                }
+                                Err(error) => {
+                                    json::set(
+                                        &mut summary,
+                                        "checkError",
+                                        json!(rs::redact_message(&json::text(&error, "message"))),
+                                    );
+                                    json::set(&mut summary, "stale", json!(true));
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    summary = stale_summary(&summary, "目标分组未核实");
+                }
+                summary
+            }
+            Ok(_) => stale_summary(&Value::Null, "同邮箱存在多个网关账号"),
+            Err(_) => stale_summary(&Value::Null, "网关账号查询失败"),
+        };
+        if email == primary {
+            st.update_mother(mother_id, |mother| {
+                json::set(mother, "gateway", summary.clone())
+            });
+        } else if let Some(id) = child_id_by_email(st, &email) {
+            set_child_gateway(st, &id, summary.clone());
+        } else {
+            json::set(&mut summaries, &email, summary);
+        }
+    }
+    st.update_mother(mother_id, |mother| {
+        json::set(mother, "rosterGateways", summaries)
+    });
+}
+
 fn refreshed_account_role(st: &State, account: &Value, workspace: &str) -> &'static str {
     let gateway_settings = json::at(&st.settings, "gateway");
     let mother_group = json::text(gateway_settings, "motherGroupId");
@@ -3184,6 +3320,18 @@ mod tests {
             "status": "normal",
             "errorReason": "",
         })
+    }
+
+    #[test]
+    fn group_change_requires_same_gateway_account_subscription_and_workspace() {
+        let current = json!({"id":"a","email":"A@example.test","accountId":"ws","planType":"team"});
+        let matches = |account: &Value| confirmed_member(account, "a", "a@example.test", "ws");
+        assert!(matches(&current));
+        for key in ["id", "email", "accountId", "planType"] {
+            let mut changed = current.clone();
+            json::set(&mut changed, key, json!("free"));
+            assert!(!matches(&changed));
+        }
     }
 
     #[test]
