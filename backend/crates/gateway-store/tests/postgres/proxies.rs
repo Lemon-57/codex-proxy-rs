@@ -1352,6 +1352,8 @@ async fn automatic_proxy_location_projects_to_accounts_and_guards_refresh_result
                 group_filter: None,
                 search: None,
                 status: None,
+                plan_type: None,
+                supplier: None,
                 sort: None,
             },
             Default::default(),
