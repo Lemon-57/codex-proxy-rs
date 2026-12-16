@@ -62,13 +62,13 @@ const groupOptions = computed(() => [
     :aria-label="t('accounts.filters.label')"
   >
     <div
-      class="grid w-full min-w-0 grid-cols-2 items-center gap-2 @xl/page:grid-cols-[minmax(0,1fr)_minmax(0,1fr)_10.25rem] wide-page:flex wide-page:max-w-210 wide-page:flex-[1_1_42.5rem] wide-page:gap-3"
+      class="grid w-full min-w-0 grid-cols-2 items-center gap-2 @xl/page:grid-cols-[minmax(0,1fr)_minmax(0,1fr)_10.25rem] wide-page:flex wide-page:min-w-56 wide-page:flex-[1_1_34rem] wide-page:flex-wrap wide-page:gap-3"
     >
       <ZInput
         v-model="search"
         :aria-label="t('accounts.filters.searchLabel')"
         :placeholder="t('accounts.filters.searchLabel')"
-        class="col-span-2 min-w-0 @xl/page:col-span-3 wide-page:flex-1"
+        class="col-span-2 min-w-0 @xl/page:col-span-3 wide-page:min-w-56 wide-page:flex-[1_1_15rem]"
       >
         <template #prefix>
           <Search class="size-4.5 text-z-text-tertiary" />
@@ -95,7 +95,7 @@ const groupOptions = computed(() => [
         :options="subscriptionOptions"
         filterable
         aria-label="按订阅类型筛选"
-        class="w-full min-w-0 wide-page:w-40 wide-page:shrink-0"
+        class="col-span-2 w-full min-w-0 @xl/page:col-span-1 wide-page:w-40 wide-page:shrink-0"
       />
 
       <ZSelect
@@ -103,12 +103,12 @@ const groupOptions = computed(() => [
         :options="supplierOptions"
         aria-label="按供应商筛选"
         filterable
-        class="col-span-2 min-w-0 sm:col-span-3 wide-page:w-44 wide-page:flex-none"
+        class="w-full min-w-0 @xl/page:col-span-2 wide-page:w-44 wide-page:flex-none"
       />
 
       <ProviderFilter
         v-model="provider"
-        class="col-span-2 w-full @xl/page:col-span-1 wide-page:w-auto wide-page:shrink-0"
+        class="w-full min-w-0 wide-page:w-auto wide-page:shrink-0"
       />
     </div>
 
