@@ -21,18 +21,8 @@ pub fn default_profile(expected: &Value) -> Option<(&'static str, Option<u64>, O
     if plan.eq_ignore_ascii_case("plus") {
         return Some(("GPT Pro", Some(5), Some(1)));
     }
-    if !plan.eq_ignore_ascii_case("free") {
-        return None;
-    }
-    let email = expected["email"].as_str()?.trim().to_ascii_lowercase();
-    let domain = email.rsplit_once('@')?.1;
-    if domain == "gmx.com" {
-        Some(("GPT Free", None, None))
-    } else if domain == "outlook.com" {
-        Some(("ChatGPT Image", Some(3), Some(1)))
-    } else {
-        None
-    }
+    plan.eq_ignore_ascii_case("free")
+        .then_some(("GPT Free", None, None))
 }
 
 pub async fn apply(
@@ -397,24 +387,23 @@ mod tests {
 
     #[test]
     fn import_profile_and_default_groups_cover_expected_plans() {
-        assert_eq!(
-            default_profile(&json!({"planType":"free","email":"foo@gmx.com"})),
-            Some(("GPT Free", None, None))
-        );
-        assert_eq!(
-            default_profile(&json!({"planType":"Free","email":"Bar@Outlook.com"})),
-            Some(("ChatGPT Image", Some(3), Some(1)))
-        );
+        for email in [
+            "foo@gmx.com",
+            "Bar@Outlook.com",
+            "baz@gmail.com",
+            "new@icloud.com",
+        ] {
+            assert_eq!(
+                default_profile(&json!({"planType":" Free ","email":email})),
+                Some(("GPT Free", None, None))
+            );
+        }
         assert_eq!(
             default_profile(&json!({"planType":" Plus ","email":"bar@outlook.com"})),
             Some(("GPT Pro", Some(5), Some(1)))
         );
         assert_eq!(
             default_profile(&json!({"planType":"pro","email":"bar@outlook.com"})),
-            None
-        );
-        assert_eq!(
-            default_profile(&json!({"planType":"free","email":"baz@gmail.com"})),
             None
         );
         for plan in [

@@ -3,11 +3,8 @@ import type { SelectOption } from '@codex-proxy/ui'
 import type {
   FleetSettingsGateway,
   FleetSettingsGatewayGroupsResult,
-  FleetSettingsGatewayMigrateResult,
   FleetSettingsGatewayResolved,
   FleetSettingsGatewayRole,
-  FleetSettingsGatewayState,
-  FleetSettingsTeamJob,
 } from '@/api'
 import {
   ZButton,
@@ -15,33 +12,24 @@ import {
   ZFormItem,
   ZInputNumber,
   ZSelect,
-  ZTag,
 } from '@codex-proxy/ui'
 import { RefreshCw, Save } from '@lucide/vue'
-import { computed } from 'vue'
 import { useI18n } from 'vue-i18n'
 
 const props = defineProps<{
   overview: FleetSettingsGatewayGroupsResult | null
   groupsLoading: boolean
   groupsError: string
-  state: FleetSettingsGatewayState | null
   saving: boolean
   dirty: boolean
   disabled: boolean
   error: string
   conflict: boolean
-  migrateJob: FleetSettingsTeamJob<FleetSettingsGatewayMigrateResult> | null
-  migrateStarting: boolean
-  migrateCancelling: boolean
-  migrateError: string
 }>()
 
 const emit = defineEmits<{
   save: []
   refreshGroups: []
-  migrate: []
-  cancelMigration: []
 }>()
 
 const GROUP_KEYS = {
@@ -87,66 +75,6 @@ function setGroup(role: FleetSettingsGatewayRole, value: string | number | undef
 function resolvedGroup(role: FleetSettingsGatewayRole): FleetSettingsGatewayResolved | null {
   return props.overview?.resolved[role] ?? null
 }
-
-const migrateActive = computed(() => {
-  const status = props.migrateJob?.status
-  return status === 'queued' || status === 'running'
-})
-
-const migrateStatus = computed(() => {
-  const job = props.migrateJob
-  if (!job)
-    return null
-  if (job.status === 'queued') {
-    return {
-      label: t('fleetSettings.gateway.migrateQueued'),
-      type: 'default' as const,
-    }
-  }
-  if (job.status === 'running') {
-    return {
-      label: t('fleetSettings.gateway.migrateRunning'),
-      type: 'warning' as const,
-    }
-  }
-  if (job.status === 'failed') {
-    return {
-      label: t('fleetSettings.gateway.migrateFailed'),
-      type: 'danger' as const,
-    }
-  }
-  if (job.partial) {
-    return {
-      label: t('fleetSettings.gateway.migratePartial'),
-      type: 'warning' as const,
-    }
-  }
-  return {
-    label: t('fleetSettings.gateway.migrateDone'),
-    type: 'success' as const,
-  }
-})
-
-const progressPercent = computed(() => {
-  const total = Number(props.migrateJob?.progress?.total) || 0
-  const done = Number(props.migrateJob?.progress?.done) || 0
-  if (total <= 0)
-    return null
-  return Math.min(100, Math.max(0, Math.round((done / total) * 100)))
-})
-
-const progressMessage = computed(() => props.migrateJob?.progress?.message || '')
-
-const migrateMessage = computed(() => {
-  const job = props.migrateJob
-  if (!job || migrateActive.value)
-    return ''
-  return job.result?.message || job.error || ''
-})
-
-const migrateDisabled = computed(() => (
-  props.disabled || props.migrateStarting || migrateActive.value
-))
 </script>
 
 <template>
@@ -353,104 +281,5 @@ const migrateDisabled = computed(() => (
         </div>
       </section>
     </div>
-
-    <section class="mt-4 rounded-z border border-z-border bg-z-bg-container p-4">
-      <h3 class="m-0 text-z font-heavy text-z-text">
-        {{ t('fleetSettings.gateway.stateTitle') }}
-      </h3>
-      <div class="mt-2 flex flex-wrap items-center gap-2">
-        <ZTag size="small" type="default">
-          {{ t('fleetSettings.gateway.poolCount', { count: state?.pool ?? 0 }) }}
-        </ZTag>
-        <ZTag size="small" type="success">
-          {{ t('fleetSettings.gateway.readyCount', { count: state?.ready ?? 0 }) }}
-        </ZTag>
-      </div>
-
-      <div
-        v-if="state && state.legacy > 0"
-        class="mt-3 rounded-z border border-z-border bg-z-fill-quaternary p-3"
-      >
-        <div class="flex flex-wrap items-center justify-between gap-3">
-          <div class="min-w-0">
-            <strong class="block text-z-sm font-heavy text-z-text">
-              {{ t('fleetSettings.gateway.legacyCount', { count: state.legacy }) }}
-            </strong>
-            <p class="mt-1 mb-0 text-z-xs leading-relaxed text-z-text-tertiary">
-              {{ t('fleetSettings.gateway.legacyNote') }}
-            </p>
-          </div>
-          <ZButton
-            type="primary"
-            size="small"
-            :loading="migrateStarting"
-            :disabled="migrateDisabled"
-            @click="emit('migrate')"
-          >
-            {{ t('fleetSettings.gateway.migrate') }}
-          </ZButton>
-        </div>
-      </div>
-
-      <div v-if="migrateJob" class="mt-3 grid gap-2">
-        <div class="flex flex-wrap items-center justify-between gap-2">
-          <div class="flex flex-wrap items-center gap-2">
-            <ZTag v-if="migrateStatus" :type="migrateStatus.type" size="small">
-              {{ migrateStatus.label }}
-            </ZTag>
-            <span class="text-z-sm text-z-text-secondary">
-              {{ progressMessage }}
-            </span>
-          </div>
-          <div class="flex items-center gap-2">
-            <span
-              v-if="progressPercent !== null"
-              class="shrink-0 font-mono text-z-xs text-z-text-tertiary tabular-nums"
-            >
-              {{ t('fleetSettings.gateway.migrateProgress', {
-                done: migrateJob.progress?.done ?? 0,
-                total: migrateJob.progress?.total ?? 0,
-              }) }}
-            </span>
-            <ZButton
-              v-if="migrateActive"
-              size="small"
-              variant="plain"
-              :loading="migrateCancelling"
-              :disabled="migrateCancelling || migrateJob.cancelRequested === true"
-              @click="emit('cancelMigration')"
-            >
-              {{ migrateCancelling
-                ? t('fleetSettings.gateway.migrateCancelling')
-                : t('fleetSettings.gateway.cancelMigration') }}
-            </ZButton>
-          </div>
-        </div>
-        <div v-if="progressPercent !== null" class="h-1.5 overflow-hidden rounded-full bg-z-fill-tertiary">
-          <span
-            class="block h-full rounded-full bg-z-primary transition-[width]"
-            :style="{ width: `${progressPercent}%` }"
-          />
-        </div>
-        <p
-          v-if="migrateMessage"
-          class="m-0 rounded-z-sm px-3 py-2 text-z-sm"
-          :class="migrateJob.status === 'failed'
-            ? 'bg-z-error-container text-z-error-on-container'
-            : 'bg-z-fill-tertiary text-z-text-secondary'"
-          role="status"
-        >
-          {{ migrateMessage }}
-        </p>
-      </div>
-
-      <p
-        v-if="migrateError"
-        class="mt-3 mb-0 rounded-z bg-z-error-container px-3 py-2 text-z-sm text-z-error-on-container"
-        role="alert"
-      >
-        {{ migrateError }}
-      </p>
-    </section>
   </ZCard>
 </template>
