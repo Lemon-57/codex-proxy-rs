@@ -5,6 +5,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use gateway_core::engine::response_control::{InFlightInterruptPolicy, ResponseControl};
 use tokio::{
     sync::oneshot,
     time::{Instant as TokioInstant, timeout_at},
@@ -92,12 +93,16 @@ impl PoolBinding {
 
 impl PreparedWebSocket {
     /// 只有获得物理连接的独占租约后，才能使用其上一轮前缀
-    pub(crate) fn prepare_http_history(&mut self, request: Option<&mut CodexResponsesRequest>) {
+    pub(crate) fn prepare_http_history(
+        &mut self,
+        request: Option<&mut CodexResponsesRequest>,
+        prefix: &mut Vec<serde_json::Value>,
+    ) {
         let previous = std::mem::take(&mut self.connection.continuation);
         if let Some(request) = request
             && matches!(self.binding, PoolBinding::Pooled { .. })
         {
-            self.connection.continuation = previous.begin_http_request(request);
+            self.connection.continuation = previous.begin_http_request(request, prefix);
         }
     }
 
@@ -622,7 +627,7 @@ pub(crate) async fn execute_prepared_response_create_request_stream(
     request: &CodexWebSocketRequest,
     generate: bool,
     prepared: PreparedWebSocket,
-    response_control: Option<gateway_core::engine::response_control::ResponseControl>,
+    response_control: Option<(&ResponseControl, InFlightInterruptPolicy)>,
     egress_send_marker: Option<&crate::transport::client::EgressSendMarker>,
     trace: gateway_core::diagnostics::TraceContext,
 ) -> Result<CodexWebSocketStreamingExchange, CodexWebSocketExchangeError> {

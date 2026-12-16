@@ -209,6 +209,15 @@ pub(crate) async fn remove_workspace_member(
     };
     let payload = json::at(&result, "payload").clone();
     let success = json::at(&payload, "success").as_bool() != Some(false);
+    if json::ok(&result) && success {
+        let roster = sync::read_back(ctx, st, mother_id).await;
+        let observed = json::arr(&roster, "items")
+            .iter()
+            .find(|item| upstream::member_is_active(item) && json::s(item, "id") == member_id);
+        if !json::ok(&roster) || observed.is_some() {
+            return json::fail(409, "roster_unconfirmed", "操作已提交，成员变化尚未确认");
+        }
+    }
     json!({
         "ok": json::ok(&result) && success,
         "status": json::at(&result, "status").clone(),
@@ -352,18 +361,7 @@ pub(crate) async fn finalize_child_workspace_removal(
         };
         let reconciled = policy::reconcile_member_seat_usage(&snapshot, &members, &now);
         json::set(mother, "used", json!(active_count + claim_count));
-        json::set(mother, "lastSuccessfulMembersSyncAt", json!(now));
         json::set(mother, "seatSnapshot", reconciled);
-        json::set(
-            mother,
-            "lastMembersProbe",
-            json!({
-                "ok": true,
-                "status": 200,
-                "message": "ok",
-                "total": members.len(),
-            }),
-        );
     });
     let email = st
         .child(child_id)
@@ -869,18 +867,7 @@ pub(crate) async fn remove_workspace_member_target(
         };
         let reconciled = policy::reconcile_member_seat_usage(&snapshot, &remaining, &now);
         json::set(mother, "used", json!(active + claim_count));
-        json::set(mother, "lastSuccessfulMembersSyncAt", json!(now));
         json::set(mother, "seatSnapshot", reconciled);
-        json::set(
-            mother,
-            "lastMembersProbe",
-            json!({
-                "ok": true,
-                "status": 200,
-                "message": "ok",
-                "total": remaining.len(),
-            }),
-        );
     });
     let remaining = st
         .mother(mother_id)
@@ -980,6 +967,15 @@ pub(crate) async fn set_workspace_member_role(
     };
     let payload = json::at(&result, "payload").clone();
     let success = json::at(&payload, "success").as_bool() != Some(false);
+    if json::ok(&result) && success {
+        let roster = sync::read_back(ctx, st, mother_id).await;
+        let observed = json::arr(&roster, "items")
+            .iter()
+            .find(|item| upstream::member_is_active(item) && json::s(item, "id") == member_id);
+        if !json::ok(&roster) || observed.is_none_or(|item| json::s(item, "role") != role) {
+            return json::fail(409, "roster_unconfirmed", "操作已提交，成员变化尚未确认");
+        }
+    }
     json!({
         "ok": json::ok(&result) && success,
         "status": json::at(&result, "status").clone(),
@@ -1757,26 +1753,10 @@ pub(crate) async fn promote_selected_team_members(
             "email": child_email_value,
         }));
     }
-    let now = json::now_iso();
     let team_display = st
         .mother(mother_id)
         .map(model::team_display_name)
         .unwrap_or_default();
-    let total_members = members.len();
-    st.update_mother(mother_id, |mother| {
-        json::set(mother, "members", json!(members));
-        json::set(
-            mother,
-            "lastMembersProbe",
-            json!({
-                "ok": true,
-                "status": 200,
-                "message": "ok",
-                "total": total_members,
-            }),
-        );
-        json::set(mother, "lastWorkspaceSyncAt", json!(now));
-    });
     let ok_all = failed.is_empty();
     let detail = format!(
         "{team_display} 成功 {} 个，失败 {} 个，跳过 {} 个",

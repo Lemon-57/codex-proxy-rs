@@ -371,6 +371,7 @@ fn account_fixture(proxy: &OutboundProxy) -> AccountPageItem {
         last_error_message: None,
     };
     AccountPageItem {
+        outbound_proxy_summary: None,
         platform_icon: None,
         account: AccountRecord {
             quota_paused: false,

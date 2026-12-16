@@ -162,10 +162,6 @@ fn field_not_false(value: &Value, key: &str) -> bool {
     json::at(value, key).as_bool() != Some(false)
 }
 
-fn nested_not_false(value: &Value, key: &str) -> bool {
-    field_not_false(json::at(value, key), "ok")
-}
-
 fn mother_is_banned(mother: &Value) -> bool {
     matches!(json::text(mother, "status").as_str(), "banned")
         || matches!(json::text(mother, "accountStatus").as_str(), "banned")
@@ -204,7 +200,7 @@ fn is_management_unavailable(result: &Value) -> bool {
 }
 
 fn seat_source_ready(result: &Value) -> bool {
-    matches!(json::s(result, "seatSource"), "mother" | "admin" | "cached")
+    matches!(json::s(result, "seatSource"), "mother" | "admin")
 }
 
 fn all_teams_skipped(processed_teams: usize, skipped_count: usize, cancelled: bool) -> bool {
@@ -1139,9 +1135,8 @@ pub(crate) async fn refill_team_internal(
 
     // 0. 令牌与封禁以网关账号为准：母号、管理员、成员
     let gateway_check = gateway::hydrate_team(ctx, st, mother_id).await;
-    // D1: 上一轮远端已移出、但网关账号还没处理成功的子号，先重试
-    let gateway_retried = gateway::retry_pending_releases(ctx, st, mother_id).await;
-    let mut kick_failures = retry_release_failures(&gateway_retried);
+    let mut kick_failures = Vec::new();
+    let mut sync_failed = false;
 
     // B.3 1. 恢复管理凭据并同步空间。
     let _manager_recovery =
@@ -1157,27 +1152,8 @@ pub(crate) async fn refill_team_internal(
             workspace = sync::sync_mother_workspace(ctx, st, mother_id, &json!({})).await;
         }
     }
-    let member_sync_available = json::at(&workspace, "ok").as_bool() == Some(true)
-        || json::at(json::at(&workspace, "membersResult"), "ok").as_bool() == Some(true);
-    let workspace_warnings = if json::at(&workspace, "ok").as_bool() == Some(true) {
-        Vec::new()
-    } else {
-        vec![json!({
-            "id": null,
-            "email": "",
-            "ok": false,
-            "status": status_or(
-                json::at(&workspace, "subscriptionResult"),
-                status_or(&workspace, 502),
-            ),
-            "phase": "subscription_sync",
-            "message": message_or(
-                json::at(&workspace, "subscriptionResult"),
-                &message_or(&workspace, "workspace_subscription_sync_failed"),
-            ),
-        })]
-    };
-    let mut join_failures = workspace_warnings;
+    let member_sync_available = json::ok(&workspace);
+    let mut join_failures = Vec::new();
     // A5: 恢复管理凭据并同步成员之后，母号和管理员都不可用则不再踢出或补位
     let (mother_usable_after_sync, usable_admins_after_sync) =
         gateway::management_state(st, mother_id);
@@ -1193,7 +1169,7 @@ pub(crate) async fn refill_team_internal(
                 mother_usable: mother_usable_after_sync,
                 usable_admins: &usable_admins_after_sync,
                 gateway_check: &gateway_check,
-                gateway_retried: &gateway_retried,
+                gateway_retried: &Value::Null,
                 mother_gateway: &no_mother_gateway,
                 workspace: &workspace,
                 kick_failures: &kick_failures,
@@ -1242,6 +1218,9 @@ pub(crate) async fn refill_team_internal(
         });
     }
 
+    // 用本轮成员关系排除已重新入组的账号，再重试历史释放
+    let gateway_retried = gateway::retry_pending_releases(ctx, st, mother_id).await;
+    kick_failures.extend(retry_release_failures(&gateway_retried));
     // B.3 1b. 母号放进网关母号分组；失败记入 joinFailures，不阻止移除与补位
     let mother_gateway = gateway::ensure_mother_account(ctx, st, mother_id).await;
     if let Some(failure) = mother_gateway_failure(&mother_gateway) {
@@ -1658,6 +1637,10 @@ pub(crate) async fn refill_team_internal(
                 continue;
             }
             let verdict = gateway::ban_verdict(child);
+            if verdict == "banned" && !gateway::summary_banned(json::at(child, "gateway")) {
+                kick_failures.push(json!({"id":child_id,"ok":false,"code":"gateway_unverified","message":"网关未确认封禁，跳过移出"}));
+                continue;
+            }
             if verdict != "clear" {
                 let is_admin = gateway::is_team_admin(st, mother_id, child_id);
                 if let Some(failure) = ban_block_failure(
@@ -1671,6 +1654,13 @@ pub(crate) async fn refill_team_internal(
                 } else if verdict == "banned" {
                     banned_candidates.push(child_id.clone());
                 }
+                continue;
+            }
+            let summary = json::at(child, "gateway");
+            if !gateway::summary_known(summary)
+                || json::flag(summary, "groupMismatch")
+                || json::s(summary, "workspaceId") != account_id
+            {
                 continue;
             }
             let exhausted = rotate_exhausted
@@ -1736,7 +1726,8 @@ pub(crate) async fn refill_team_internal(
                 "status": 400,
                 "message": "workspace_credentials_required",
             }));
-            continue;
+            sync_failed = true;
+            break;
         }
         let latest_members = query_all_members(ctx, st, mother_id).await;
         if json::at(&latest_members, "ok").as_bool() != Some(true) {
@@ -1747,7 +1738,8 @@ pub(crate) async fn refill_team_internal(
                 "status": status_or(&latest_members, 502),
                 "message": message_or(&latest_members, "workspace_members_refresh_failed"),
             }));
-            continue;
+            sync_failed = true;
+            break;
         }
         let raw_members = json::arr(&latest_members, "items");
         let filtered_members = exclude_previously_removed_members(
@@ -1823,6 +1815,10 @@ pub(crate) async fn refill_team_internal(
                 json!({ "id": child_id, "email": email }),
                 &remote,
             ));
+            if json::s(&remote, "code") == "roster_unconfirmed" {
+                sync_failed = true;
+                break;
+            }
             continue;
         }
         push_unique(&mut removed_member_ids, json::at(&member, "id"));
@@ -1939,9 +1935,8 @@ pub(crate) async fn refill_team_internal(
     // B.3 5. 移出后刷新订阅并计算空位。
     let mut seat_source = json::at(&workspace, "seatSource").clone();
     let mut seat_snapshot_at = json::at(&workspace, "seatSnapshotAt").clone();
-    let mut seat_capacity_ready =
-        seat_source_ready(&workspace) || nested_not_false(&workspace, "subscriptionResult");
-    if !kicked.is_empty() {
+    let mut seat_capacity_ready = !sync_failed && seat_source_ready(&workspace);
+    if !sync_failed && !kicked.is_empty() {
         update_rotation_progress(
             st,
             mother_id,
@@ -1985,6 +1980,14 @@ pub(crate) async fn refill_team_internal(
     } else {
         0.0
     };
+    // 已发邀请与本地席位预留可能重合，按较大的占用数扣减
+    let roster = json::at(&mother, "officialRoster");
+    let occupied = json::arr(roster, "members")
+        .iter()
+        .filter(|item| upstream::member_is_active(item))
+        .count()
+        + json::arr(roster, "invitations").len();
+    let open = open.min((seats_entitled.unwrap_or_default() - occupied as f64).max(0.0));
     let join_target = max_joins.map_or(open, |limit| open.min(limit));
 
     // B.3 6. 候选只来自 Free 池（网关 Free 池分组里可用的 Free 账号），按 state.children 原顺序。
@@ -2008,8 +2011,15 @@ pub(crate) async fn refill_team_internal(
         .mother(mother_id)
         .cloned()
         .unwrap_or_else(|| initial_mother.clone());
-    let candidate_pool =
+    let mut candidate_pool =
         refill_candidate_pool(st, &mother, &identities, force_free_auth, pool_unavailable);
+    candidate_pool.retain(|id| {
+        st.child(id).is_some_and(|child| {
+            !json::arr(json::at(&mother, "officialRoster"), "invitations")
+                .iter()
+                .any(|row| json::lower_at(row, "email") == json::lower_at(child, "email"))
+        })
+    });
     let mut joined = Vec::new();
     let mut accepted_seats = 0_i64;
     let mut seat_selection_blocked = false;
@@ -2161,6 +2171,13 @@ pub(crate) async fn refill_team_internal(
                 }),
             )
             .await;
+            if json::s(&remote, "code") == "roster_unconfirmed"
+                || json::s(&remote, "phase") == "seat_capacity"
+            {
+                seat_selection_blocked = true;
+                join_failures.push(remote);
+                break;
+            }
             if json::truthy(json::at(&remote, "accepted")) {
                 update_rotation_progress(
                     st,
@@ -2407,18 +2424,13 @@ pub(crate) async fn refill_team_internal(
         "verify",
         &json!({ "message": "正在复核成员和席位" }),
     );
-    let synced = sync::sync_mother_workspace(
-        ctx,
-        st,
-        mother_id,
-        &json!({
-            "force": true,
-            "excludedMemberIds": removed_member_ids,
-            "excludedMemberEmails": removed_member_emails,
-        }),
-    )
-    .await;
-    let synced_members = json::arr(&synced, "members");
+    let synced = sync::sync_mother_workspace(ctx, st, mother_id, &json!({})).await;
+    let synced_members: &[Value] = if json::ok(&synced) {
+        json::arr(&synced, "members")
+    } else {
+        join_failures.push(json!({"phase":"read_back","ok":false,"message":message_or(&synced,"workspace_sync_failed")}));
+        &[]
+    };
     let joined_emails = synced_members
         .iter()
         .filter(|member| upstream::member_is_active(member))
@@ -3007,7 +3019,10 @@ mod tests {
 
     use super::*;
 
-    struct Offline;
+    #[derive(Default)]
+    struct Offline {
+        responses: std::sync::Mutex<std::collections::VecDeque<(&'static str, u16, Value)>>,
+    }
 
     #[async_trait]
     impl FleetHost for Offline {
@@ -3024,8 +3039,17 @@ mod tests {
         ) -> Result<HttpReply, Fault> {
             Err(fault("offline"))
         }
-        async fn http(&self, _: HttpRoute, _: HttpCall) -> Result<HttpReply, Fault> {
-            Err(fault("offline"))
+        async fn http(&self, _: HttpRoute, call: HttpCall) -> Result<HttpReply, Fault> {
+            let Some((path, status, body)) = self.responses.lock().unwrap().pop_front() else {
+                return Err(fault("offline"));
+            };
+            assert_eq!(call.method, "GET");
+            assert!(call.url.contains(path));
+            Ok(HttpReply {
+                status,
+                headers: vec![],
+                body: serde_json::to_vec(&body).unwrap(),
+            })
         }
         async fn doc_get(&self, _: &str, _: &str) -> Result<Option<Doc>, Fault> {
             Ok(None)
@@ -3072,11 +3096,34 @@ mod tests {
     }
 
     fn offline_ctx() -> Ctx {
-        let host: Arc<dyn FleetHost> = Arc::new(Offline);
-        let runner: Arc<dyn ProtocolRunner> = Arc::new(Offline);
-        let pusher: Arc<dyn RsPusher> = Arc::new(Offline);
-        let reauth: Arc<dyn RsReauthorizer> = Arc::new(Offline);
-        Ctx::new(host, runner, pusher, reauth)
+        let host = Arc::new(Offline::default());
+        Ctx::new(host.clone(), host.clone(), host.clone(), host)
+    }
+
+    #[tokio::test]
+    async fn owner_fallback_reads_both_lists_and_failed_invite_read_preserves_snapshot() {
+        let members =
+            json!({"items":[{"id":"a","email":"a@example.test","role":"account-owner"}],"total":1});
+        let host=Arc::new(Offline {responses:std::sync::Mutex::new([
+            ("/users?",401,json!({})),
+            ("/users?",200,members.clone()),
+            ("/invites?",200,json!({"items":[{"email_address":"new@example.test","id":"invite"}],"total":1})),
+            ("/users?",200,json!({"items":[],"total":0})),
+            ("/invites?",200,json!({"items":[],"total":1})),
+        ].into())});
+        let ctx = Ctx::new(host.clone(), host.clone(), host.clone(), host.clone());
+        let token = team_token("ws");
+        let mother = json!({"id":"m","accountId":"ws","team":"ws","email":"a@example.test","accessToken":token,
+            "ownerAccounts":[{"email":"other@example.test","accessToken":format!("{token}2")}]});
+        let mut st = State::for_test(json!({}), vec![mother], vec![]);
+        let result = sync::read_back(&ctx, &mut st, "m").await;
+        assert!(json::ok(&result), "{}", json::text(&result, "message"));
+        let roster = st.mothers[0]["officialRoster"].clone();
+        assert_eq!(roster["invitations"][0]["inviteId"], "invite");
+        assert!(!json::ok(&sync::read_back(&ctx, &mut st, "m").await));
+        assert_eq!(st.mothers[0]["officialRoster"], roster);
+        assert_eq!(st.mothers[0]["email"], "a@example.test");
+        assert!(host.responses.lock().unwrap().is_empty());
     }
 
     fn team_token(account_id: &str) -> String {

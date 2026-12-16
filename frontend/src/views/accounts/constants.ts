@@ -49,6 +49,14 @@ export const accountColumns = computed(() => (defineTableColumns<Account>([
       : null),
   },
   {
+    key: 'outboundProxy',
+    label: t('accounts.fields.proxy'),
+    kind: 'custom',
+    size: 'xs',
+    align: 'center',
+    defaultHidden: true,
+  },
+  {
     key: 'status',
     label: t('common.fields.status'),
     kind: 'status',
@@ -73,6 +81,7 @@ export const accountColumns = computed(() => (defineTableColumns<Account>([
     label: t('accounts.fields.accountGrouping'),
     kind: 'status',
     size: 'sm',
+    sortable: true,
   },
   {
     key: 'supplier',

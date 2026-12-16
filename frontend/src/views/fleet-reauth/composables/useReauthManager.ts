@@ -91,7 +91,7 @@ export function useReauthManager() {
   const search = ref('')
   const plan = ref('all')
   const supplier = ref('')
-  const accountFilter = ref<FleetReauthAccountFilter>('error')
+  const accountFilter = ref<FleetReauthAccountFilter>('all')
   const authFilter = ref<FleetReauthAuthFilter>('all')
   const page = ref(1)
   const pageSize = ref(20)
@@ -1359,16 +1359,21 @@ export function useReauthManager() {
     void readExecutorStatus()
     void readJobStatus(true).finally(() => schedulePoll())
     try {
-      const result = await fleetReauthAccountErrors({ silent: true })
-      if (!destroyed && !directoryComplete.value)
-        applyAccounts(result)
+      await readFullAccounts(true)
     }
-    catch {}
+    catch {
+      if (destroyed)
+        return
+      try {
+        const result = await fleetReauthAccountErrors({ silent: true })
+        if (!destroyed && !directoryComplete.value)
+          applyAccounts(result)
+      }
+      catch {}
+    }
     finally {
       loading.value = false
     }
-    if (!destroyed)
-      void readFullAccounts(true).catch(() => undefined)
   }
 
   async function load() {

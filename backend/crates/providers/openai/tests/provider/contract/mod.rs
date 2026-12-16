@@ -11,6 +11,7 @@ mod correlation;
 mod error_details;
 mod guardian_model;
 mod image_model_access;
+mod images;
 mod messages;
 mod model_account_eligibility;
 mod outbound;
@@ -774,6 +775,61 @@ const OFFICIAL_FIXTURE: &[u8] =
     include_bytes!("../../transport/fixtures/official_models_snapshot.json");
 
 #[tokio::test]
+async fn cache_breakpoints_are_omitted_only_at_codex_oauth_input_boundaries() {
+    let marker = json!({"mode":"explicit"});
+    let original = json!({
+        "model":"gpt-5.4","stream":true,"store":false,
+        "prompt_cache_options":{"ttl":"1h"},
+        "client_metadata":{"extension":{"prompt_cache_breakpoint":marker}},
+        "tools":[{"type":"function","name":"echo","parameters":{
+            "type":"object","properties":{"prompt_cache_breakpoint":{"type":"boolean"}}
+        }}],
+        "input":[
+            {"role":"user","prompt_cache_breakpoint":marker,"content":[
+                {"type":"input_text","text":"one","prompt_cache_breakpoint":marker},
+                {"type":"input_text","prompt_cache_breakpoint":null,"text":"two",
+                 "extension":{"prompt_cache_breakpoint":marker}}
+            ]},
+            {"type":"function_call","call_id":"call_1","name":"echo","arguments":"{\"prompt_cache_breakpoint\":true}"},
+            {"type":"function_call_output","call_id":"call_1","output":[
+                {"type":"input_text","text":"result","prompt_cache_breakpoint":marker}
+            ]},
+            {"type":"message","role":"user","content":"literal","prompt_cache_breakpoint":marker},
+            {"type":"future_item","output":{"prompt_cache_breakpoint":marker},"content":[null,"literal"]},
+            "opaque"
+        ]
+    });
+    let mut oauth_input = original["input"].clone();
+    for path in ["/0", "/0/content/0", "/0/content/1", "/2/output/0", "/3"] {
+        oauth_input
+            .pointer_mut(path)
+            .unwrap()
+            .as_object_mut()
+            .unwrap()
+            .shift_remove("prompt_cache_breakpoint");
+    }
+    for api_key in [false, true] {
+        for websocket in [false, true] {
+            let sent =
+                capture_downstream_request(original.clone(), api_key, websocket, false).await;
+            let expected = if api_key {
+                &original["input"]
+            } else {
+                &oauth_input
+            };
+            assert_eq!(sent["input"].to_string(), expected.to_string());
+            for path in [
+                "/tools",
+                "/client_metadata/extension",
+                "/prompt_cache_options",
+            ] {
+                assert_eq!(sent.pointer(path), original.pointer(path));
+            }
+        }
+    }
+}
+
+#[tokio::test]
 async fn replay_compatibility_should_remove_only_reasoning_status_on_both_transports() {
     let call_id = format!("call_{}", "x".repeat(102));
     let input = json!([
@@ -1147,6 +1203,7 @@ fn wire_profile() -> CodexWireProfileState {
         os_version: "6.8".to_owned(),
         arch: "x86_64".to_owned(),
         terminal: "provider-contract".to_owned(),
+        passthrough: false,
         exact_user_agent: None,
         installation_seed: None,
         residency: None,
@@ -5204,6 +5261,31 @@ async fn repeated_websocket_failures_exhaust_budget_then_use_http_and_report_htt
             ));
         }
     }
+    // 持续请求只刷新空闲时间，不能推迟临时降级的恢复期限
+    tokio::time::pause();
+    for (elapsed, transport, expected) in [
+        (240, AttemptTransport::Default, "http_sse"),
+        (60, AttemptTransport::Fallback, "http_sse"),
+        (0, AttemptTransport::Retry(NonZeroU32::MIN), "http_sse"),
+        (0, AttemptTransport::Default, "websocket"),
+    ] {
+        tokio::time::advance(Duration::from_secs(elapsed)).await;
+        let operation = Operation::Generate(generate_with_persisted_session_context(
+            "acct_websocket_close",
+            "conversation-repeated-close",
+            "repeated-close",
+            "turn",
+        ));
+        let stream = Arc::clone(&provider)
+            .execute(
+                planned_request("openai", operation),
+                context("req_retry_after_cooldown", CancellationToken::new())
+                    .with_transport(transport),
+            )
+            .await
+            .unwrap();
+        assert_eq!(stream.metadata().transport().as_str(), expected);
+    }
     server.await.expect("server");
 }
 
@@ -5735,6 +5817,8 @@ async fn oversized_websocket_http_response_continues_with_client_tool_history_re
         ("session_id".to_owned(), json!("large-ws-http-session")),
         ("store".to_owned(), json!(false)),
     ]);
+    let mut first_body = body.clone();
+    first_body["input"][0]["content"][0]["prompt_cache_breakpoint"] = json!({"type":"auto"});
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base_url = format!("http://{}", listener.local_addr().unwrap());
     let http_address = *server.address();
@@ -5761,7 +5845,7 @@ async fn oversized_websocket_http_response_continues_with_client_tool_history_re
     let provider = provider_with_base_url(&store, base_url);
     let mut first = Arc::clone(&provider)
         .execute(
-            planned_request("openai", ws_operation(body.clone(), "ws_first", None)),
+            planned_request("openai", ws_operation(first_body, "ws_first", None)),
             context("req_large_ws_first", CancellationToken::new()),
         )
         .await
@@ -5827,7 +5911,12 @@ async fn oversized_websocket_http_response_continues_with_client_tool_history_re
             Some(ContinuationRecoveryDisposition::ClientReplayRequired)
         );
     }
-    assert_eq!(server.received_requests().await.unwrap().len(), 1);
+    let first_requests = server.received_requests().await.unwrap();
+    assert_eq!(first_requests.len(), 1);
+    assert_eq!(
+        captured_request_body(&first_requests[0])["input"],
+        body["input"]
+    );
 
     let input = body.get_mut("input").unwrap().as_array_mut().unwrap();
     input.extend(output.unwrap().as_array().unwrap().iter().cloned());
@@ -12048,7 +12137,7 @@ async fn connection_limit_payload_survives_exhausted_retry_budget() {
     create_account(&store, "acct_provider_contract").await;
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("listener");
     let base_url = format!("http://{}", listener.local_addr().expect("address"));
-    let raw = r#"{ "type":"error", "status":400, "headers":{"x-request-id":"req-limit-final"}, "error":{"code":"websocket_connection_limit_reached","type":"invalid_request_error","message":"synthetic expired connection"}, "retry_after_seconds":99, "future":9007199254740993 }"#;
+    let raw = r#"{ "type":"error", "status":400, "headers":{"x-request-id":"req-limit-final","retry-after":"600"}, "error":{"code":"websocket_connection_limit_reached","type":"invalid_request_error","message":"synthetic expired connection"}, "retry_after_seconds":99, "future":9007199254740993 }"#;
     let server = tokio::spawn(async move {
         let (stream, _) = listener.accept().await.expect("accept WS");
         let mut ws = accept_codex_test_websocket(stream).await;
@@ -12064,9 +12153,11 @@ async fn connection_limit_payload_survives_exhausted_retry_budget() {
         );
     });
     let provider = provider_with_base_url_and_retry_budget(&store, base_url, 0);
-    let mut stream = provider
+    let operation =
+        || Operation::Generate(generate_with_session_context("session-limit", None, None));
+    let mut stream = Arc::clone(&provider)
         .execute(
-            planned_request("openai", generate_operation()),
+            planned_request("openai", operation()),
             context("req_limit_final", CancellationToken::new()),
         )
         .await
@@ -12125,6 +12216,19 @@ async fn connection_limit_payload_survives_exhausted_retry_budget() {
         observation.request_id().map(|id| id.as_str()),
         Some("req-limit-final")
     );
+    drop(stream);
+    tokio::time::pause();
+    for expected in ["http_sse", "websocket"] {
+        tokio::time::advance(Duration::from_mins(5)).await;
+        let stream = Arc::clone(&provider)
+            .execute(
+                planned_request("openai", operation()),
+                context("req_limit_later", CancellationToken::new()),
+            )
+            .await
+            .unwrap();
+        assert_eq!(stream.metadata().transport().as_str(), expected);
+    }
 }
 
 #[tokio::test]

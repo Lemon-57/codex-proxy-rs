@@ -92,58 +92,6 @@ export interface FleetSettingsTeamSettingsResult {
   state: FleetSettingsTeamState
 }
 
-export type FleetSettingsTeamJobStatus = 'queued' | 'running' | 'done' | 'failed'
-
-export interface FleetSettingsTeamJobProgress {
-  done: number
-  total: number
-  message: string
-}
-
-export interface FleetSettingsTeamJobResult {
-  ok?: boolean
-  status?: number | string
-  code?: string | null
-  message?: string | null
-  [key: string]: unknown
-}
-
-export interface FleetSettingsTeamJob<TResult = FleetSettingsTeamJobResult> {
-  id: string
-  kind: string
-  label: string
-  status: FleetSettingsTeamJobStatus
-  createdAt: string | null
-  startedAt: string | null
-  finishedAt: string | null
-  progress: FleetSettingsTeamJobProgress
-  partial: boolean
-  cancellable?: boolean
-  cancelRequested?: boolean
-  result: TResult | null
-  error: string | null
-}
-
-export interface FleetSettingsTeamJobResponse<TResult = FleetSettingsTeamJobResult> {
-  job: FleetSettingsTeamJob<TResult>
-}
-
-export interface FleetSettingsTeamJobsResponse<TResult = FleetSettingsTeamJobResult> {
-  jobs: FleetSettingsTeamJob<TResult>[]
-}
-
-export interface FleetSettingsGatewayMigrateResult extends FleetSettingsTeamJobResult {
-  poolGroup?: string
-  attempted?: number
-  loggedIn?: number
-  loginFailed?: number
-  imported?: number
-  importFailed?: number
-  skipped?: number
-  cancelled?: boolean
-  results?: unknown[]
-}
-
 export interface FleetSettingsReauthConfig {
   poolUrl?: string
   poolTokenSet: boolean
@@ -246,50 +194,6 @@ export function getFleetSettingsGatewayGroups(options: RequestOptions = {}) {
   return request<FleetSettingsGatewayGroupsResult>({
     url: `${TEAM_BASE_URL}/gateway/groups`,
     method: 'GET',
-    ...options,
-  })
-}
-
-export function fleetSettingsMigrateLegacy(options: RequestOptions = {}) {
-  return request<FleetSettingsTeamJobResponse<FleetSettingsGatewayMigrateResult>>({
-    url: `${TEAM_BASE_URL}/gateway/migrate-legacy`,
-    method: 'POST',
-    data: {},
-    retry: false,
-    ...options,
-  })
-}
-
-export function getFleetSettingsTeamJob<TResult = FleetSettingsTeamJobResult>(
-  id: string,
-  options: RequestOptions = {},
-) {
-  return request<FleetSettingsTeamJob<TResult>>({
-    url: `${TEAM_BASE_URL}/jobs/${encodeURIComponent(id)}`,
-    method: 'GET',
-    ...options,
-  })
-}
-
-export function getFleetSettingsTeamJobs<TResult = FleetSettingsTeamJobResult>(
-  options: RequestOptions = {},
-) {
-  return request<FleetSettingsTeamJobsResponse<TResult>>({
-    url: `${TEAM_BASE_URL}/jobs`,
-    method: 'GET',
-    ...options,
-  })
-}
-
-export function fleetSettingsCancelTeamJob<TResult = FleetSettingsTeamJobResult>(
-  id: string,
-  options: RequestOptions = {},
-) {
-  return request<FleetSettingsTeamJob<TResult>>({
-    url: `${TEAM_BASE_URL}/jobs/${encodeURIComponent(id)}/cancel`,
-    method: 'POST',
-    data: {},
-    retry: false,
     ...options,
   })
 }

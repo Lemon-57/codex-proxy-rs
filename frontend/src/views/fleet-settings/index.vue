@@ -57,7 +57,6 @@ const {
   gatewayGroupsLoading,
   gatewayGroupsError,
   gatewayError,
-  gatewayState,
   gatewayGroups,
   gatewayGroupsLoaded,
   gatewayGroupConflict,
@@ -79,10 +78,6 @@ const {
   savingGateway,
   savingReauth,
   savingActivation,
-  migrateJob,
-  migrateStarting,
-  migrateCancelling,
-  migrateError,
   loadAll,
   loadHistory,
   changeHistoryPage,
@@ -90,8 +85,6 @@ const {
   loadGatewayGroups,
   saveTeamSettings,
   saveGatewaySettings,
-  startLegacyMigration,
-  cancelLegacyMigration,
   saveReauthSettings,
   saveActivation,
 } = useFleetSettings()
@@ -268,20 +261,13 @@ async function confirmActivationChange() {
         :overview="gatewayGroups"
         :groups-loading="gatewayGroupsLoading"
         :groups-error="gatewayGroupsError"
-        :state="gatewayState"
         :saving="savingGateway"
         :dirty="gatewayDirty"
         :disabled="gatewayDisabled"
         :error="gatewayError || teamError"
         :conflict="gatewayGroupConflict"
-        :migrate-job="migrateJob"
-        :migrate-starting="migrateStarting"
-        :migrate-cancelling="migrateCancelling"
-        :migrate-error="migrateError"
         @save="saveGatewaySettings"
         @refresh-groups="loadGatewayGroups(false)"
-        @migrate="startLegacyMigration"
-        @cancel-migration="cancelLegacyMigration"
       />
 
       <ReauthSettingsCard

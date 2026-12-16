@@ -19,14 +19,18 @@
       "deleteDetail": "不會刪除遠端 Team、Free 帳號或閘道帳號，但會解除本機帳號關聯。"
     },
     "detail": {
+      "legacy": "歷史快照，邀請待核實",
+      "seatError": "席位未核實",
+      "stale": "同步失敗，快照已過期",
+      "checked": "帳號檢測 {time}",
       "title": "Team 詳情 · {name}",
       "description": "查看成員、額度、閘道帳號並執行成員操作。",
       "dailyRemaining": "今日剩餘 {count} 次",
-      "lastSync": "最近同步",
+      "lastSync": "最近同步成功",
       "memberCount": "{count} 個成員",
       "membersTitle": "成員",
-      "syncSource": "成員來源：{time}",
-      "syncSourceLocal": "成員來源：本機記錄（尚無成功同步時間）",
+      "syncSource": "最近嘗試 {time}",
+      "syncSourceLocal": "尚無成員快照",
       "syncMembers": "同步成員",
       "checkTeam": "檢測 Team",
       "normalizeOwners": "整理所有者",
@@ -158,12 +162,11 @@
       "joinedAt": "加入時間",
       "quota5h": "5h 額度",
       "quota7d": "7d 額度",
-      "gatewayAccount": "閘道帳號",
-      "localAccount": "本機帳號"
+      "gatewayAccount": "閘道帳號"
     },
     "filters": {
       "searchLabel": "搜尋 Team 空間",
-      "searchPlaceholder": "搜尋 Team、所有者或 ID",
+      "searchPlaceholder": "搜尋 Team、母號或子號信箱、ID",
       "statusLabel": "依 Team 狀態篩選",
       "allStatuses": "全部狀態"
     },
@@ -179,7 +182,6 @@
         "other": "其它分組",
         "unknown": "未核對"
       },
-      "accountBanned": "閘道判定封禁",
       "credentialError": "憑證異常",
       "statusUnchecked": "閘道狀態未核對",
       "pendingRelease": "閘道帳號待處理（第 {count} 次失敗：{message}）",
@@ -268,16 +270,18 @@
       "remote": "遠端"
     },
     "memberStatus": {
-      "active": "使用中",
+      "mismatch": "分組異常",
+      "disabled": "已停用",
+      "unlinked": "未關聯",
+      "normal": "正常",
+      "inTeam": "在組",
+      "account": "帳號狀態",
+      "membership": "成員狀態",
       "banned": "已封禁",
       "cooldown": "冷卻中",
       "exhausted": "額度耗盡",
-      "inactive": "未啟用",
       "invitePending": "邀請待接受",
       "manualRequired": "需人工處理",
-      "removed": "已移出",
-      "rsReauthBlocked": "RS 授權需人工",
-      "rsReauthDone": "RS 已重新授權",
       "rsReauthFailed": "RS 重新授權失敗",
       "rsReauthPending": "RS 重新授權中",
       "rsReauthRecheckFailed": "RS 已授權，複檢未通過",

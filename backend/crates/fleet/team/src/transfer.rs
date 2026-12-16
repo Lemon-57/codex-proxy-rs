@@ -1064,7 +1064,6 @@ pub(crate) async fn finalize_team_transfer(
             .filter(|member| upstream::member_is_active(member))
             .count();
         json::set(mother, "used", json!(active.saturating_add(claims)));
-        json::set(mother, "lastSuccessfulMembersSyncAt", json!(checked_at));
         let snapshot = first_truthy(&[
             json::at(mother, "seatSnapshot"),
             json::at(mother, "subscription"),
@@ -1073,16 +1072,6 @@ pub(crate) async fn finalize_team_transfer(
         .unwrap_or_else(|| json!({}));
         let reconciled = policy::reconcile_member_seat_usage(&snapshot, &members, &checked_at);
         json::set(mother, "seatSnapshot", reconciled);
-        json::set(
-            mother,
-            "lastMembersProbe",
-            json!({
-                "ok": true,
-                "status": 200,
-                "message": "ok",
-                "total": members.len(),
-            }),
-        );
     }
     st.children
         .retain(|item| json::text(item, "id") != child_id);

@@ -109,7 +109,13 @@ const gateway = computed(() => {
 
 <template>
   <div class="flex flex-wrap items-center gap-1.5">
-    <ZTag :type="status.type" :title="mother?.banReason || undefined">
+    <ZTag v-if="mother?.lastMembersProbe?.ok === false" type="warning">
+      {{ t('fleetTeams.detail.stale') }}
+    </ZTag>
+    <ZTag v-else-if="mother?.lastSubscriptionProbe?.ok === false" type="warning">
+      {{ t('fleetTeams.detail.seatError') }}
+    </ZTag>
+    <ZTag v-else :type="status.type" :title="mother?.banReason || undefined">
       {{ status.label }}
     </ZTag>
     <ZTag v-if="management" :type="management.type">

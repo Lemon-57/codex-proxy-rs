@@ -25,6 +25,8 @@ export interface FleetTeamGatewayGroup {
 
 /** 网关账号摘要：只含账号 ID、角色、分组与状态，不含凭据 */
 export interface FleetTeamGatewayAccount {
+  healthy?: boolean
+  groupMismatch?: boolean
   accountId?: string | null
   role?: FleetTeamGatewayRole | null
   groups?: FleetTeamGatewayGroup[]
@@ -82,6 +84,7 @@ export interface FleetTeamMembership {
   quota5h?: number | null
   quota7d?: number | null
   quotaUpdatedAt?: string | null
+  quotaVerified?: boolean
   teamAuthTerminal?: FleetTeamAuthTerminal | null
   rsReauth?: FleetTeamRsReauth | null
 }
@@ -118,6 +121,7 @@ export interface FleetTeamLoginState {
 }
 
 export interface FleetTeamAccount {
+  inviteId?: string | null
   id: string
   email?: string | null
   name?: string | null
@@ -222,6 +226,7 @@ export interface FleetTeamTeam {
   gateway?: FleetTeamGatewayAccount | null
   lastCheck?: string | null
   lastSync?: string | null
+  rosterVerified?: boolean
   rotationProgress?: FleetTeamRotationProgress | null
   currentAccounts?: FleetTeamAccount[]
 }

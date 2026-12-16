@@ -175,28 +175,6 @@ fn records_share_identity(left: &Value, right: &Value) -> bool {
         .any(|key| right_keys.iter().any(|other| other == key))
 }
 
-fn exclude_removed_members(
-    members: &[Value],
-    removed_ids: &[String],
-    removed_emails: &[String],
-) -> Vec<Value> {
-    members
-        .iter()
-        .filter(|member| {
-            let ids = ["id", "accountUserId"]
-                .into_iter()
-                .filter_map(|key| truthy_value(member, key))
-                .map(|value| json::text_of(&value))
-                .collect::<Vec<_>>();
-            let email = json::lower_at(member, "email");
-            !ids.iter()
-                .any(|id| removed_ids.iter().any(|item| item == id))
-                && !(email.is_empty() || removed_emails.iter().any(|item| item == &email))
-        })
-        .cloned()
-        .collect()
-}
-
 fn imported_owner_token(st: &State, mother: &Value, child: &Value, workspace_id: &str) -> String {
     let email = json::lower_at(child, "email");
     if email.is_empty() || workspace_id.is_empty() {
@@ -238,8 +216,22 @@ fn imported_owner_token(st: &State, mother: &Value, child: &Value, workspace_id:
 
 async fn query_members_with_managers(ctx: &Ctx, st: &State, mother_id: &str, query: &str) -> Value {
     let mut attempted = None;
-    for manager in managers::team_manager_contexts(st, mother_id, "") {
-        let result = upstream::query_all_workspace_members(ctx, &manager, query).await;
+    let mut contexts = managers::team_manager_contexts(st, mother_id, "");
+    contexts.sort_by_key(|context| json::s(context, "managerSource") != "team_primary");
+    for manager in contexts {
+        let mut result = upstream::query_all_workspace_members(ctx, &manager, query).await;
+        if json::ok(&result) {
+            match crate::join::pending_invitations(ctx, &manager).await {
+                Ok(invites) => json::set(&mut result, "invitations", json!(invites)),
+                Err(error) => {
+                    result = json::fail(
+                        json::status(&error),
+                        "invitations_failed",
+                        &format!("邀请同步失败：{}", json::text(&error, "message")),
+                    );
+                }
+            }
+        }
         let retry = managers::manager_retryable(&result, true);
         attempted = Some(result);
         if !retry {
@@ -688,38 +680,48 @@ pub(crate) async fn refresh_mother_subscription(
         );
         return result;
     }
-    // 所有管理者的订阅查询都失败：本轮成员列表能读到且母号记录里有上次成功的订阅快照时，用快照的席位容量
-    let members_result = query_members_with_managers(ctx, st, mother_id, "").await;
-    if json::flag(&members_result, "ok")
-        && let Some((cached, snapshot_at)) =
-            st.mother(mother_id).and_then(cached_subscription_snapshot)
-    {
-        let now = json::now_iso();
-        let members = json::arr(&members_result, "items").to_vec();
-        apply_member_usage_snapshot(st, mother_id, &cached, &members, &now);
-        let account_id = st
-            .mother(mother_id)
-            .map_or_else(String::new, |mother| json::text(mother, "accountId"));
-        return json!({
-            "ok": true,
-            "status": 200,
-            "message": "seat_snapshot_cached",
-            "accountId": account_id,
-            "subscription": Value::Null,
-            "cached": true,
-            "seatSource": "cached",
-            "seatSnapshotAt": snapshot_at,
-            "upstream": {
-                "status": json::at(&result, "status").clone(),
-                "message": json::at(&result, "message").clone(),
-            },
-        });
-    }
     if json::text(&result, "message").is_empty() {
         json::set(&mut result, "message", json!("seat_capacity_unavailable"));
     }
     json::set(&mut result, "seatSource", Value::Null);
     json::set(&mut result, "seatSnapshotAt", Value::Null);
+    result
+}
+
+// 独立保存完整读回结果，操作过程中的席位预估不能覆盖它
+fn save_roster(mother: &mut Value, result: &Value, now: &str) {
+    json::set(mother, "lastWorkspaceSyncAt", json!(now));
+    json::set(
+        mother,
+        "lastMembersProbe",
+        json!({
+            "ok": json::ok(result),
+            "message": json::text(result,"message"),
+            "status": json::status(result),
+            "latencyMs": json::at(result,"latencyMs"),
+            "total": json::arr(result,"items").len(),
+        }),
+    );
+    if json::ok(result) {
+        json::set(mother, "members", json::at(result, "items").clone());
+        json::set(
+            mother,
+            "officialRoster",
+            json!({
+                "workspace": json::text(mother,"accountId"),
+                "members": json::at(result,"items"),
+                "invitations": json::at(result,"invitations"),
+                "at":now,
+            }),
+        );
+        json::set(mother, "lastSuccessfulMembersSyncAt", json!(now));
+    }
+}
+
+pub(crate) async fn read_back(ctx: &Ctx, st: &mut State, mother_id: &str) -> Value {
+    let result = query_members_with_managers(ctx, st, mother_id, "").await;
+    let now = json::now_iso();
+    st.update_mother(mother_id, |mother| save_roster(mother, &result, &now));
     result
 }
 
@@ -734,17 +736,6 @@ pub(crate) async fn sync_mother_workspace(
     }
     let allow_credential_login = option_bool(options, "allowCredentialLogin", true);
     let query = json::text(options, "query");
-    let excluded_ids = json::arr(options, "excludedMemberIds")
-        .iter()
-        .map(json::text_of)
-        .filter(|value| !value.is_empty())
-        .collect::<Vec<_>>();
-    let excluded_emails = json::arr(options, "excludedMemberEmails")
-        .iter()
-        .map(json::text_of)
-        .map(|value| json::lower(&value))
-        .filter(|value| !value.is_empty())
-        .collect::<Vec<_>>();
     if managers::team_manager_context(st, mother_id).is_none() {
         let _ = managers::recover_team_manager_token(
             ctx,
@@ -773,11 +764,11 @@ pub(crate) async fn sync_mother_workspace(
         }
     }
     let subscription = json::at(&subscription_result, "subscription").clone();
-    let members = exclude_removed_members(
-        json::arr(&members_result, "items"),
-        &excluded_ids,
-        &excluded_emails,
-    );
+    let members = if json::ok(&members_result) {
+        json::arr(&members_result, "items").to_vec()
+    } else {
+        Vec::new()
+    };
     let last_sync = json::now_iso();
     let subscription_probe = json!({
         "ok": json::flag(&subscription_result, "ok"),
@@ -785,27 +776,15 @@ pub(crate) async fn sync_mother_workspace(
         "message": json::at(&subscription_result, "message").clone(),
         "latencyMs": json::at(&subscription_result, "latencyMs").clone(),
     });
-    let members_probe = json!({
-        "ok": json::flag(&members_result, "ok"),
-        "status": json::at(&members_result, "status").clone(),
-        "message": json::at(&members_result, "message").clone(),
-        "latencyMs": json::at(&members_result, "latencyMs").clone(),
-        "total": members.len(),
-    });
     st.update_mother(mother_id, |mother| {
-        json::set(mother, "lastWorkspaceSyncAt", json!(last_sync));
         json::set(mother, "lastSubscriptionProbe", subscription_probe);
-        json::set(mother, "lastMembersProbe", members_probe);
-        if json::flag(&members_result, "ok") {
-            json::set(mother, "members", json!(members));
-            json::set(mother, "lastSuccessfulMembersSyncAt", json!(last_sync));
-        }
+        save_roster(mother, &members_result, &last_sync);
     });
     if json::flag(&members_result, "ok") {
         model::reconcile_seat_claims_with_members(st, mother_id, &json!(members));
         reconcile_missing_workspace_members(st, mother_id, &members);
     }
-    let mut capacity_from_cache = false;
+
     let mut resolved_seat_source = Value::Null;
     let mut seat_snapshot_at = Value::Null;
     if subscription.is_object() {
@@ -820,7 +799,7 @@ pub(crate) async fn sync_mother_workspace(
                 st.mother(mother_id).and_then(cached_subscription_snapshot)
         {
             apply_member_usage_snapshot(st, mother_id, &cached, &members, &last_sync);
-            capacity_from_cache = true;
+
             resolved_seat_source = json!("cached");
             seat_snapshot_at = cached_at;
         } else if let Some(mother_now) = st.mother(mother_id).cloned() {
@@ -1002,19 +981,16 @@ pub(crate) async fn sync_mother_workspace(
     };
     let used_text = display_or_dash(json::at(mother, "used"));
     let seats_text = display_or_dash(json::at(mother, "seats"));
-    let synced = (json::flag(&subscription_result, "ok") || capacity_from_cache)
-        && json::flag(&members_result, "ok");
+    let synced = json::ok(&subscription_result) && json::ok(&members_result);
+    if synced {
+        gateway::reconcile_roster(ctx, st, mother_id, &active_members).await;
+    }
     let detail = if synced {
-        if capacity_from_cache {
-            format!(
-                "席位 {used_text} / {seats_text}（使用上次订阅快照），成员 {}",
-                members.len()
-            )
-        } else {
-            format!("席位 {used_text} / {seats_text}，成员 {}", members.len())
-        }
+        format!("席位 {used_text} / {seats_text}，成员 {}", members.len())
+    } else if json::ok(&members_result) {
+        "成员已同步，订阅席位未核实".to_owned()
     } else {
-        format!("席位 {used_text} / {seats_text}，上游查询未全部成功，成员列表未更新")
+        "成员或邀请同步失败，保留上次快照".to_owned()
     };
     st.add_history(
         "同步空间",
@@ -1039,7 +1015,7 @@ pub(crate) async fn sync_mother_workspace(
     };
     let subscription_ok = json::flag(&subscription_result, "ok");
     let members_ok = json::flag(&members_result, "ok");
-    let ok = (subscription_ok || capacity_from_cache) && members_ok;
+    let ok = subscription_ok && members_ok;
     let failed_result = if subscription_ok {
         &members_result
     } else {
@@ -1372,6 +1348,9 @@ pub(crate) fn membership_quota_is_exhausted(
     let Some(membership) = model::latest_membership_history_for(child, team_id) else {
         return false;
     };
+    if !json::ok(json::at(&membership, "lastProbe")) {
+        return false;
+    }
     if json::text(&membership, "quotaStatus") == "exhausted"
         && json::text(&membership, "quotaStatusWindow") == window
     {
@@ -1645,11 +1624,14 @@ pub(crate) fn apply_quota_result(
             );
         }
     }
-    let membership = if team_id.is_empty() {
+    let mut membership = if team_id.is_empty() {
         None
     } else {
         model::membership_for_mut(&mut child, team_id, create_membership)
     };
+    if let Some(entry) = membership.as_deref_mut() {
+        json::set(entry, "lastProbe", result.clone());
+    }
     if let Some(membership) = membership.filter(|_| has_measured) {
         let previous_membership_snapshot = json::at(membership, "quotaSnapshot").clone();
         let previous_primary = json::at(&previous_membership_snapshot, "primary");
@@ -1687,7 +1669,6 @@ pub(crate) fn apply_quota_result(
             "quotaUpdatedAt",
             json::at(&membership_snapshot, "updatedAt").clone(),
         );
-        json::set(membership, "lastProbe", result.clone());
         json::set(membership, "quota5hResetAfterSeconds", next_reset5h);
         json::set(membership, "quota7dResetAfterSeconds", next_reset7d);
         if primary_has_reset || primary_has_reset_at {
@@ -2428,6 +2409,29 @@ pub(crate) async fn check_all_teams(ctx: &Ctx, st: &mut State, job: &Job) -> Val
 #[allow(clippy::unwrap_used, clippy::indexing_slicing)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn roster_survives_partial_reads_and_hides_local_only_accounts() {
+        let mut mother =
+            json!({"id":"m","accountId":"ws","team":"ws","email":"primary@example.test"});
+        let mut state = State::for_test(json!({}), vec![], vec![]);
+        state
+            .children
+            .push(json!({"id":"old","team":"ws","email":"old@example.test","status":"active"}));
+        let roster = json!({"ok":true,"items":[{"id":"a","email":"a@example.test","role":"standard-user"}],"invitations":[{"email":"A@example.test"},{"email":"b@example.test"}]});
+        save_roster(&mut mother, &roster, "first");
+        save_roster(&mut mother, &json!({"ok":false,"items":[]}), "failed");
+        let team = model::public_team(&state, &mother);
+        assert_eq!(team["lastSync"], "first");
+        assert_eq!(json::arr(&team, "currentAccounts").len(), 2);
+        assert_eq!(team["currentAccounts"][1]["status"], "invite_pending");
+        save_roster(
+            &mut mother,
+            &json!({"ok":true,"items":[],"invitations":[]}),
+            "empty",
+        );
+        assert!(json::arr(&model::public_team(&state, &mother), "currentAccounts").is_empty());
+    }
 
     #[test]
     fn banned_rows_explain_where_the_ban_was_confirmed() {

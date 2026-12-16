@@ -17,6 +17,7 @@ import {
   ZConfirmDialog,
   ZDialog,
   ZIconButton,
+  ZPopover,
   ZTable,
   ZTag,
 } from '@codex-proxy/ui'
@@ -82,7 +83,11 @@ const selectedKeys = shallowRef<Set<string>>(new Set())
 const pendingConfirm = shallowRef<PendingConfirm | null>(null)
 const confirmOpen = shallowRef(false)
 
-const memberRows = computed(() => resolveFleetTeamMembers(props.team, props.children))
+const memberRows = computed(() => resolveFleetTeamMembers(props.team, props.children, props.mother).map(row => ({
+  ...row,
+  availability: accountStatus(row),
+})))
+const memberCount = computed(() => memberRows.value.filter(row => !row.pendingInvite).length)
 const teamName = computed(() => fleetTeamDisplayName(props.team, props.mother) || props.team.id)
 const workspaceId = computed(() => fleetTeamWorkspaceId(props.team, props.mother))
 const ownersLabel = computed(() => {
@@ -175,54 +180,6 @@ function seatTypeLabel(type: string | null | undefined) {
   return t('fleetTeams.seatTypes.other', { value: type })
 }
 
-function memberStatusMeta(row: FleetTeamMemberView) {
-  if (row.banned) {
-    return {
-      label: t('fleetTeams.memberStatus.banned'),
-      type: 'danger' as const,
-    }
-  }
-  if (row.pendingInvite) {
-    return {
-      label: t('fleetTeams.memberStatus.invitePending'),
-      type: 'info' as const,
-    }
-  }
-  switch (row.status) {
-    case 'active':
-      return {
-        label: t('fleetTeams.memberStatus.active'),
-        type: 'success' as const,
-      }
-    case 'cooldown':
-      return {
-        label: t('fleetTeams.memberStatus.cooldown'),
-        type: 'warning' as const,
-      }
-    case 'exhausted':
-      return {
-        label: t('fleetTeams.memberStatus.exhausted'),
-        type: 'warning' as const,
-      }
-    case 'kicked':
-    case 'removed':
-      return {
-        label: t('fleetTeams.memberStatus.removed'),
-        type: 'default' as const,
-      }
-    case 'inactive':
-      return {
-        label: t('fleetTeams.memberStatus.inactive'),
-        type: 'default' as const,
-      }
-    default:
-      return {
-        label: t('fleetTeams.memberStatus.unknown'),
-        type: 'default' as const,
-      }
-  }
-}
-
 // 与后端 reauth_link::MANUAL_CODES 一致：RS 侧明确不能自动重新授权的原因
 const manualReauthCodes = new Set([
   'attempted',
@@ -236,71 +193,58 @@ const manualReauthCodes = new Set([
   'full',
 ])
 
-interface MemberFollowUpTag {
-  key: string
-  label: string
-  type: 'success' | 'warning' | 'danger' | 'info'
-  title?: string
-}
-
-// 自动重登停止与 Team 检测触发的 RS 重新授权结果；已封禁的成员不再显示
-function memberFollowUpTags(row: FleetTeamMemberView): MemberFollowUpTag[] {
-  const tags: MemberFollowUpTag[] = []
-  if (row.banned)
-    return tags
-  if (row.authTerminal) {
-    tags.push({
-      key: 'manual',
-      label: t('fleetTeams.memberStatus.manualRequired'),
-      type: 'warning',
-      title: row.authTerminal.message || undefined,
-    })
-  }
+function accountStatus(row: FleetTeamMemberView) {
+  const gateway = row.gateway
   const reauth = row.rsReauth
-  switch (reauth?.status) {
-    case 'submitted':
-      tags.push({
-        key: 'rs',
-        label: t('fleetTeams.memberStatus.rsReauthPending'),
-        type: 'info',
-        title: reauth.message || undefined,
-      })
-      break
-    case 'success': {
-      const recheckFailed = reauth.recheck?.ok === false
-      tags.push({
-        key: 'rs',
-        label: recheckFailed
-          ? t('fleetTeams.memberStatus.rsReauthRecheckFailed')
-          : t('fleetTeams.memberStatus.rsReauthDone'),
-        type: recheckFailed ? 'warning' : 'success',
-        title: reauth.recheck?.message || reauth.message || undefined,
-      })
-      break
+  const warning = (label: string, reason?: string | null) => ({ label, reason, type: 'warning' as const })
+  if (row.banned) {
+    return {
+      label: t('fleetTeams.memberStatus.banned'),
+      type: 'danger' as const,
+      reason: null,
     }
-    case 'failed':
-    case 'review':
-    case 'unknown':
-    case 'cancelled':
-      tags.push({
-        key: 'rs',
-        label: t('fleetTeams.memberStatus.rsReauthFailed'),
-        type: 'danger',
-        title: reauth.message || undefined,
-      })
-      break
-    case 'skipped':
-      if (reauth.code && manualReauthCodes.has(reauth.code)) {
-        tags.push({
-          key: 'rs',
-          label: t('fleetTeams.memberStatus.rsReauthBlocked'),
-          type: 'warning',
-          title: reauth.message || undefined,
-        })
-      }
-      break
   }
-  return tags
+  if (reauth?.status === 'submitted')
+    return warning(t('fleetTeams.memberStatus.rsReauthPending'), reauth.message)
+  if (row.authTerminal || (reauth?.status === 'skipped' && manualReauthCodes.has(reauth.code || '')))
+    return warning(t('fleetTeams.memberStatus.manualRequired'), row.authTerminal?.message || reauth?.message)
+  if (reauth && [
+    'failed',
+    'unknown',
+    'review',
+    'cancelled',
+  ].includes(reauth.status || '')) {
+    return warning(t('fleetTeams.memberStatus.rsReauthFailed'), reauth.message)
+  }
+  if (reauth?.recheck?.ok === false)
+    return warning(t('fleetTeams.memberStatus.rsReauthRecheckFailed'), reauth.recheck.message)
+  if (gateway?.groupMismatch)
+    return warning(t('fleetTeams.memberStatus.mismatch'), gateway.checkError)
+  if (!gateway || gateway.stale || gateway.role === 'unknown')
+    return warning(t('fleetTeams.memberStatus.unknown'), gateway?.checkError)
+  if (!gateway.accountId || ['missing', 'deleted'].includes(gateway.role || ''))
+    return warning(t('fleetTeams.memberStatus.unlinked'))
+  if (gateway.errorReason === 'account_unverified')
+    return warning(t('accounts.fields.identityUnconfirmed'))
+  if (gateway.errorReason === 'upstream_not_found')
+    return warning(t('accounts.fields.upstreamNotFound'))
+  if (gateway.status === 'error' || gateway.errorReason)
+    return warning(t('fleetTeams.gateway.credentialError'), gateway.errorReason)
+  if (gateway.enabled === false || gateway.status === 'disabled')
+    return warning(t('fleetTeams.memberStatus.disabled'))
+  if (gateway.status === 'quota_paused')
+    return warning(t('accounts.quotaSettings.badge'))
+  if (row.status === 'cooldown' || gateway.status === 'rate_limited')
+    return warning(t('fleetTeams.memberStatus.cooldown'))
+  if (gateway.status === 'quota_exhausted' || row.quota5h === 0 || row.quota7d === 0)
+    return warning(t('fleetTeams.memberStatus.exhausted'))
+  if (!gateway.healthy || gateway.status !== 'normal' || props.mother?.lastMembersProbe?.ok === false || !props.team.rosterVerified)
+    return warning(t('fleetTeams.memberStatus.unknown'))
+  return {
+    label: t('fleetTeams.memberStatus.normal'),
+    type: 'success' as const,
+    reason: null,
+  }
 }
 
 function gatewayRoleMeta(role: FleetTeamGatewayRole | null | undefined) {
@@ -488,8 +432,8 @@ function requestCancelInvite(row: FleetTeamMemberView) {
     cancelPayload.motherId = props.mother.id
   if (inviteWorkspaceId)
     cancelPayload.workspaceId = inviteWorkspaceId
-  if (row.localChild?.pendingInviteId)
-    cancelPayload.inviteId = row.localChild.pendingInviteId
+  if (row.account.inviteId)
+    cancelPayload.inviteId = row.account.inviteId
   if (row.localChild?.deviceId)
     cancelPayload.deviceId = row.localChild.deviceId
   pendingConfirm.value = {
@@ -553,7 +497,7 @@ watch(() => props.team.id, () => {
     v-model="open"
     :title="t('fleetTeams.detail.title', { name: teamName })"
     :description="t('fleetTeams.detail.description')"
-    width="72rem"
+    width="86rem"
   >
     <div class="grid gap-5">
       <section class="grid gap-3 rounded-z bg-z-fill-quaternary p-4 sm:grid-cols-2 lg:grid-cols-4">
@@ -582,14 +526,23 @@ watch(() => props.team.id, () => {
         <div class="min-w-0">
           <span class="text-z-xs font-emphasis text-z-text-tertiary">{{ t('fleetTeams.detail.lastSync') }}</span>
           <strong class="mt-1 block text-z-sm text-z-text">
-            {{ formatFleetTeamDateTime(team.lastSync || mother?.lastWorkspaceSyncAt || mother?.lastSuccessfulMembersSyncAt, locale) || t('fleetTeams.time.notSynced') }}
+            {{ formatFleetTeamDateTime(team.lastSync, locale) || t('fleetTeams.time.notSynced') }}
           </strong>
           <span class="mt-0.5 block text-z-xs text-z-text-tertiary">
-            {{ t('fleetTeams.detail.memberCount', { count: memberRows.length }) }}
+            {{ t('fleetTeams.detail.memberCount', { count: memberCount }) }}
           </span>
         </div>
       </section>
 
+      <p v-if="mother?.lastMembersProbe?.ok === false" class="m-0 wrap-break-word text-z-sm text-z-warning">
+        {{ team.lastSync ? t('fleetTeams.detail.stale') : t('fleetTeams.detail.syncSourceLocal') }} · {{ mother.lastMembersProbe.message }}
+      </p>
+      <p v-else-if="!team.rosterVerified" class="m-0 text-z-sm text-z-warning">
+        {{ team.lastSync ? t('fleetTeams.detail.legacy') : t('fleetTeams.detail.syncSourceLocal') }}
+      </p>
+      <p v-if="mother?.lastSubscriptionProbe?.ok === false" class="m-0 wrap-break-word text-z-sm text-z-warning">
+        {{ t('fleetTeams.detail.seatError') }} · {{ mother.lastSubscriptionProbe.message }}
+      </p>
       <section
         v-if="rotationProgress"
         class="flex flex-wrap items-center justify-between gap-3 rounded-z border border-z-border px-4 py-3"
@@ -611,11 +564,8 @@ watch(() => props.team.id, () => {
             {{ t('fleetTeams.detail.membersTitle') }}
           </h3>
           <p class="mt-1 mb-0 text-z-xs text-z-text-tertiary">
-            {{ mother?.lastSuccessfulMembersSyncAt
-              ? t('fleetTeams.detail.syncSource', {
-                time: formatFleetTeamDateTime(mother.lastSuccessfulMembersSyncAt, locale),
-              })
-              : t('fleetTeams.detail.syncSourceLocal') }}
+            {{ t('fleetTeams.detail.syncSource', { time: formatFleetTeamDateTime(mother?.lastWorkspaceSyncAt, locale) || '—' }) }}
+            · {{ t('fleetTeams.detail.checked', { time: formatFleetTeamDateTime(team.lastCheck, locale) || '—' }) }}
           </p>
         </div>
         <div class="flex flex-wrap items-center gap-2">
@@ -714,16 +664,19 @@ watch(() => props.team.id, () => {
                   {{ t('fleetTeams.detail.fixedPrimary') }}
                 </ZTag>
               </div>
-              <span v-if="row.name" class="truncate text-z-xs text-z-text-tertiary">{{ row.name }}</span>
+              <span class="truncate text-z-xs text-z-text-tertiary">
+                {{ row.isLocalChild ? t('fleetTeams.local.local') : t('fleetTeams.local.remote') }}<template v-if="row.name && row.name !== row.email"> · {{ row.name }}</template>
+              </span>
             </div>
           </template>
           <template #role="{ row }">
-            <ZTag :type="row.role === 'owner' ? 'primary' : 'default'">
+            <span v-if="row.pendingInvite">—</span>
+            <ZTag v-else :type="row.role === 'owner' ? 'primary' : 'default'">
               {{ row.role === 'owner' ? t('fleetTeams.roles.owner') : t('fleetTeams.roles.member') }}
             </ZTag>
           </template>
           <template #seatType="{ row }">
-            <span class="text-z-xs text-z-text-secondary">{{ seatTypeLabel(row.seatType) }}</span>
+            <span class="text-z-xs text-z-text-secondary">{{ row.seatType ? seatTypeLabel(row.seatType) : '—' }}</span>
           </template>
           <template #joinedAt="{ row }">
             <span class="text-z-xs text-z-text-secondary">
@@ -758,20 +711,27 @@ watch(() => props.team.id, () => {
               </span>
             </div>
           </template>
+          <template #membership="{ row }">
+            <ZTag :type="row.pendingInvite ? 'info' : 'default'">
+              {{ row.pendingInvite ? t('fleetTeams.memberStatus.invitePending') : t('fleetTeams.memberStatus.inTeam') }}
+            </ZTag>
+          </template>
           <template #status="{ row }">
-            <div class="flex flex-wrap items-center gap-1">
-              <ZTag :type="memberStatusMeta(row).type">
-                {{ memberStatusMeta(row).label }}
-              </ZTag>
-              <ZTag
-                v-for="tag in memberFollowUpTags(row)"
-                :key="tag.key"
-                :type="tag.type"
-                :title="tag.title"
-              >
-                {{ tag.label }}
-              </ZTag>
-            </div>
+            <ZPopover v-if="row.availability.reason" trigger="hover-click" placement="top">
+              <template #reference>
+                <button type="button" class="cursor-help border-0 bg-transparent p-0">
+                  <ZTag :type="row.availability.type">
+                    {{ row.availability.label }}
+                  </ZTag>
+                </button>
+              </template>
+              <div class="max-w-72 wrap-break-word text-z-sm">
+                {{ row.availability.reason }}
+              </div>
+            </ZPopover>
+            <ZTag v-else :type="row.availability.type">
+              {{ row.availability.label }}
+            </ZTag>
           </template>
           <template #gateway="{ row }">
             <div class="grid min-w-0 gap-0.5">
@@ -780,26 +740,20 @@ watch(() => props.team.id, () => {
                   {{ gatewayRoleMeta(row.gateway?.role).label }}
                 </ZTag>
                 <ZTag
-                  v-if="row.gateway?.stale || row.gateway?.checkError"
+                  v-if="row.gateway?.groupMismatch && row.availability.label !== t('fleetTeams.memberStatus.mismatch')"
                   type="warning"
                   :title="row.gateway?.checkError || undefined"
                 >
-                  {{ t('fleetTeams.gateway.statusUnchecked') }}
+                  {{ t('fleetTeams.memberStatus.mismatch') }}
                 </ZTag>
                 <span
                   v-if="gatewayGroupsText(row.gateway)"
-                  class="truncate text-z-xs text-z-text-tertiary"
+                  class="w-full wrap-break-word text-z-xs text-z-text-secondary"
                   :title="gatewayGroupsText(row.gateway)"
                 >
                   {{ gatewayGroupsText(row.gateway) }}
                 </span>
               </div>
-              <span v-if="row.gateway?.errorReason === 'account_banned'" class="text-z-xs text-z-error">
-                {{ t('fleetTeams.gateway.accountBanned') }}
-              </span>
-              <span v-else-if="row.gateway?.status === 'error'" class="text-z-xs text-z-warning">
-                {{ t('fleetTeams.gateway.credentialError') }}
-              </span>
               <ZTag
                 v-if="row.gatewayRelease"
                 type="warning"
@@ -808,11 +762,6 @@ watch(() => props.team.id, () => {
                 {{ gatewayReleaseLabel(row.gatewayRelease) }}
               </ZTag>
             </div>
-          </template>
-          <template #localAccount="{ row }">
-            <ZTag :type="row.isLocalChild ? 'success' : 'default'">
-              {{ row.isLocalChild ? t('fleetTeams.local.local') : t('fleetTeams.local.remote') }}
-            </ZTag>
           </template>
           <template #actions="{ row }">
             <div class="flex items-center gap-0.5">

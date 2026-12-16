@@ -1,15 +1,39 @@
 //! 管理账号目录的数据库分页 read model
 
 use super::*;
+use gateway_admin::model::proxies::AccountProxySummary;
 use gateway_admin::ports::provider::{AccountPlan, AccountPlanSort};
+
+pub(crate) struct AdminAccountRow {
+    pub(crate) summary: ProviderAccountSummary,
+    pub(crate) platform_icon: Option<String>,
+    pub(crate) outbound_proxy_summary: Option<AccountProxySummary>,
+}
 
 pub(crate) struct AdminAccountPageRows {
     pub(crate) config_revision: AdminRevision,
     pub(crate) default_concurrency: u64,
     pub(crate) default_concurrency_rules: gateway_core::account::AccountConcurrencyDefaults,
-    pub(crate) accounts: Vec<(ProviderAccountSummary, Option<String>)>,
+    pub(crate) accounts: Vec<AdminAccountRow>,
     pub(crate) total: u64,
     pub(crate) summary: AccountSummary,
+}
+
+pub(super) fn account_proxy_summary(
+    row: &sqlx::postgres::PgRow,
+) -> StoreResult<Option<AccountProxySummary>> {
+    let Some(name) = get(row, "proxy_name")? else {
+        return Ok(None);
+    };
+    Ok(Some(AccountProxySummary {
+        name,
+        enabled: get(row, "outbound_proxy_enabled")?,
+        detected_location: super::super::proxies::detected_location_from_row(row)?,
+        last_test_success: get(row, "last_test_success")?,
+        exit_ipv4: get(row, "last_test_ipv4")?,
+        exit_ipv6: get(row, "last_test_ipv6")?,
+        location_status: get(row, "location_status")?,
+    }))
 }
 
 // 目录筛选同时用于普通分页和需要额外事实的排序，分页前按相同条件确定集合
@@ -116,6 +140,7 @@ pub(crate) async fn load_admin_account_page(
     let needs_usage = sort_field.is_some_and(AdminAccountSortField::uses_retained_usage);
     let candidates = match sort_field {
         Some(AdminAccountSortField::PlanType) => "plan_values",
+        Some(AdminAccountSortField::Groups) => "group_values",
         _ if needs_usage => "usage_values",
         _ => "filtered",
     };
@@ -126,6 +151,14 @@ pub(crate) async fn load_admin_account_page(
          plan_values as (
            select id, created_at, label from filtered
              join unnest($14::text[], $17::text[]) as plans(id, label) using (id)
+         ),
+         group_values as (
+           select a.id, a.created_at,
+                  array_agg(lower(g.name) order by lower(g.name)) filter (where g.id is not null) as label
+             from filtered a
+             left join account_group_accounts m on m.provider_account_id = a.id
+             left join account_groups g on g.id = m.account_group_id
+            group by a.id, a.created_at
          ),
          global_summary as (
            select count(*)::bigint as summary_total,
@@ -149,6 +182,8 @@ pub(crate) async fn load_admin_account_page(
             where id = 1
          )
          select coalesce(p.enabled, true) as outbound_proxy_enabled, coalesce(p.max_websocket_connections, 0) as outbound_proxy_max_websocket_connections, p.auto_location, p.detected_location_json, p.location_country, p.location_region, p.location_city, p.location_timezone, a.outbound_proxy_id, a.outbound_proxy_url, a.id, a.provider_kind, a.name, a.notes, a.supplier, a.manual_starts_at, a.manual_expires_at, a.scheduling_ends_at, a.platform_icon as platform_icon, a.email, a.upstream_user_id,
+                p.name as proxy_name, p.last_test_success, p.last_test_ipv4, p.last_test_ipv6,
+                p.last_location_detection_json->>'status' as location_status,
                 a.upstream_account_id, a.plan_type, a.authentication_kind,
                 a.credential_revision, a.has_refresh_token, a.access_token_expires_at,
                 a.next_refresh_at, a.enabled, a.quota_settings, a.quota_paused, a.auto_use_quota_credits, a.concurrency_limit, a.weight, a.model_access_json,
@@ -311,8 +346,11 @@ pub(crate) async fn load_admin_account_page(
                 .map(|_| row)
         })
         .map(|row| {
-            let icon = get(&row, "platform_icon")?;
-            Ok((ProviderAccountSummary::try_from(row)?, icon))
+            Ok(AdminAccountRow {
+                platform_icon: get(&row, "platform_icon")?,
+                outbound_proxy_summary: account_proxy_summary(&row)?,
+                summary: ProviderAccountSummary::try_from(row)?,
+            })
         })
         .collect::<StoreResult<Vec<_>>>()
         .map_err(|error| admin_store_error(ENTITY, error))?;
@@ -369,10 +407,14 @@ fn admin_account_order(sort: Option<AdminAccountSort>) -> String {
         AdminAccountSortField::Status => {
             "case a.admin_status when 'normal' then 0 when 'rate_limited' then 1 when 'quota_exhausted' then 2 when 'quota_paused' then 3 when 'error' then 4 else 5 end"
         }
-        AdminAccountSortField::PlanType => {
+        AdminAccountSortField::PlanType | AdminAccountSortField::Groups => {
             return match sort.direction {
-                AdminSortDirection::Asc => "a.label asc, a.created_at asc, a.id asc".to_owned(),
-                AdminSortDirection::Desc => "a.label desc, a.created_at desc, a.id desc".to_owned(),
+                AdminSortDirection::Asc => {
+                    "a.label asc nulls first, a.created_at asc, a.id asc".to_owned()
+                }
+                AdminSortDirection::Desc => {
+                    "a.label desc nulls last, a.created_at desc, a.id desc".to_owned()
+                }
             };
         }
         AdminAccountSortField::Usage => "a.total_tokens",

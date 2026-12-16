@@ -3,21 +3,17 @@ import type {
   FleetSettingsActivation,
   FleetSettingsGateway,
   FleetSettingsGatewayGroupsResult,
-  FleetSettingsGatewayMigrateResult,
   FleetSettingsGatewayRole,
   FleetSettingsGatewaySchedule,
   FleetSettingsHistoryItem,
   FleetSettingsReauthConfig,
   FleetSettingsStatus,
-  FleetSettingsTeamJob,
   FleetSettingsTeamSettings,
   FleetSettingsTeamState,
 } from '@/api'
 import { cloneDeep, isEqual } from 'es-toolkit'
-import { computed, onBeforeUnmount, reactive, shallowRef } from 'vue'
+import { computed, reactive, shallowRef } from 'vue'
 import {
-  fleetSettingsCancelTeamJob,
-  fleetSettingsMigrateLegacy,
   fleetSettingsSaveActivation,
   fleetSettingsSaveReauthConfig,
   fleetSettingsUpdateGateway,
@@ -28,8 +24,6 @@ import {
   getFleetSettingsReauthConfig,
   getFleetSettingsState,
   getFleetSettingsStatus,
-  getFleetSettingsTeamJob,
-  getFleetSettingsTeamJobs,
 } from '@/api'
 import { useAsyncAction } from '@/composables/useAsyncAction'
 import { t } from '@/i18n'
@@ -48,8 +42,6 @@ const GATEWAY_GROUP_KEYS = {
   member: 'memberGroupId',
   mother: 'motherGroupId',
 } as const
-const MIGRATE_POLL_INTERVAL_MS = 2500
-const MIGRATE_MAX_POLL_MS = 12 * 60 * 60 * 1000
 
 function boundedNumber(
   value: unknown,
@@ -143,9 +135,6 @@ export function useFleetSettings() {
   const historyTotal = shallowRef(0)
   const historyPage = shallowRef(1)
   const historyPageSize = shallowRef(20)
-  const migrateJob = shallowRef<FleetSettingsTeamJob<FleetSettingsGatewayMigrateResult> | null>(null)
-  const migrateError = shallowRef('')
-  let disposed = false
 
   const teamForm = reactive<FleetSettingsTeamSettings>(defaultTeamSettings())
   const gatewayForm = reactive<FleetSettingsGateway>(defaultGatewaySettings())
@@ -163,8 +152,6 @@ export function useFleetSettings() {
   const saveReauthAction = useAsyncAction()
   const saveActivationAction = useAsyncAction()
   const gatewayGroupsAction = useAsyncAction()
-  const migrateStartAction = useAsyncAction()
-  const migrateCancelAction = useAsyncAction()
 
   const teamDirty = computed(() => !isEqual(teamForm, savedTeam.value))
   const gatewayDirty = computed(() => !isEqual(gatewayForm, savedGateway.value))
@@ -190,8 +177,6 @@ export function useFleetSettings() {
     || activationLoading.value
     || historyLoading.value
   ))
-  const gatewayState = computed(() => teamState.value?.gateway ?? null)
-
   function effectiveGatewayGroupId(role: FleetSettingsGatewayRole) {
     const explicit = gatewayForm[GATEWAY_GROUP_KEYS[role]]
     if (explicit)
@@ -247,15 +232,6 @@ export function useFleetSettings() {
     }
     finally {
       teamLoading.value = false
-    }
-  }
-
-  async function refreshGatewayState() {
-    try {
-      teamState.value = await getFleetSettingsState({ silent: true })
-    }
-    catch (cause) {
-      gatewayError.value = errorMessage(cause)
     }
   }
 
@@ -419,144 +395,6 @@ export function useFleetSettings() {
     )) === true
   }
 
-  let migrateTimer: ReturnType<typeof setInterval> | undefined
-  let migrateDeadline = 0
-  let migratePolling = false
-  let migrateTimerJobId = ''
-
-  function stopMigratePolling() {
-    migrateTimerJobId = ''
-    if (!migrateTimer)
-      return
-    clearInterval(migrateTimer)
-    migrateTimer = undefined
-  }
-
-  function startMigratePolling(jobId: string) {
-    if (disposed)
-      return
-    if (migrateTimer && migrateTimerJobId === jobId)
-      return
-    stopMigratePolling()
-    migrateTimerJobId = jobId
-    migrateDeadline = Date.now() + MIGRATE_MAX_POLL_MS
-    migrateTimer = setInterval(() => {
-      void pollMigrateJob(jobId)
-    }, MIGRATE_POLL_INTERVAL_MS)
-  }
-
-  async function pollMigrateJob(jobId: string) {
-    if (migratePolling || disposed)
-      return
-    if (Date.now() > migrateDeadline) {
-      stopMigratePolling()
-      migrateError.value = t('fleetSettings.gateway.migrateTimeout')
-      return
-    }
-    migratePolling = true
-    try {
-      const job = await getFleetSettingsTeamJob<FleetSettingsGatewayMigrateResult>(
-        jobId,
-        { silent: true },
-      )
-      if (disposed || migrateJob.value?.id !== jobId)
-        return
-      migrateJob.value = job
-      if (job.status === 'done' || job.status === 'failed') {
-        stopMigratePolling()
-        await refreshGatewayState()
-        void loadGatewayGroups(true)
-      }
-    }
-    catch (cause) {
-      migrateError.value = errorMessage(cause)
-    }
-    finally {
-      migratePolling = false
-    }
-  }
-
-  async function loadMigrateJob(silent = false) {
-    try {
-      const response = await getFleetSettingsTeamJobs<FleetSettingsGatewayMigrateResult>({ silent })
-      if (disposed)
-        return
-      const jobs = Array.isArray(response.jobs)
-        ? response.jobs
-        : []
-      const migrateJobs = jobs.filter(job => job.kind === 'gateway-migrate')
-      const activeJob = migrateJobs.find(job => job.status === 'running')
-        || migrateJobs.find(job => job.status === 'queued')
-      if (activeJob) {
-        migrateError.value = ''
-        migrateJob.value = activeJob
-        startMigratePolling(activeJob.id)
-        return
-      }
-      const localJob = migrateJob.value
-      if (localJob && (localJob.status === 'queued' || localJob.status === 'running')) {
-        if (!migrateTimer)
-          startMigratePolling(localJob.id)
-        return
-      }
-      if (migrateJobs.length > 0) {
-        migrateError.value = ''
-        migrateJob.value = migrateJobs[0]
-        stopMigratePolling()
-        return
-      }
-      migrateError.value = ''
-      migrateJob.value = null
-      stopMigratePolling()
-    }
-    catch (cause) {
-      if (!silent)
-        migrateError.value = errorMessage(cause)
-    }
-  }
-
-  async function startLegacyMigration() {
-    migrateError.value = ''
-    return (await migrateStartAction.run(
-      async () => {
-        const response = await fleetSettingsMigrateLegacy()
-        migrateJob.value = response.job
-        startMigratePolling(response.job.id)
-        ZNotification.success({
-          message: t('fleetSettings.gateway.migrateStarted'),
-        })
-        return true
-      },
-      {
-        onError: (cause) => {
-          migrateError.value = errorMessage(cause)
-        },
-      },
-    )) === true
-  }
-
-  async function cancelLegacyMigration() {
-    const job = migrateJob.value
-    if (!job)
-      return
-    migrateError.value = ''
-    await migrateCancelAction.run(
-      async () => {
-        migrateJob.value = await fleetSettingsCancelTeamJob<FleetSettingsGatewayMigrateResult>(job.id)
-      },
-      {
-        onError: (cause) => {
-          migrateError.value = errorMessage(cause)
-        },
-      },
-    )
-  }
-
-  onBeforeUnmount(() => {
-    disposed = true
-    stopMigratePolling()
-  })
-
   async function saveReauthSettings() {
     configError.value = ''
     return (await saveReauthAction.run(
@@ -618,7 +456,6 @@ export function useFleetSettings() {
       loadStatus(silent),
       loadActivation(silent),
       loadHistory(silent),
-      loadMigrateJob(silent),
     ])
   }
 
@@ -637,7 +474,6 @@ export function useFleetSettings() {
     gatewayGroupsError,
     gatewayError,
     teamState,
-    gatewayState,
     gatewayGroups,
     gatewayGroupsLoaded,
     gatewayGroupConflict,
@@ -660,10 +496,6 @@ export function useFleetSettings() {
     savingReauth: saveReauthAction.loading,
     savingActivation: saveActivationAction.loading,
     loadingGatewayGroups: gatewayGroupsAction.loading,
-    migrateJob,
-    migrateStarting: migrateStartAction.loading,
-    migrateCancelling: migrateCancelAction.loading,
-    migrateError,
     loadAll,
     loadTeamState,
     loadReauthConfig,
@@ -673,11 +505,8 @@ export function useFleetSettings() {
     changeHistoryPage,
     changeHistoryPageSize,
     loadGatewayGroups,
-    loadMigrateJob,
     saveTeamSettings,
     saveGatewaySettings,
-    startLegacyMigration,
-    cancelLegacyMigration,
     saveReauthSettings,
     saveActivation,
   }

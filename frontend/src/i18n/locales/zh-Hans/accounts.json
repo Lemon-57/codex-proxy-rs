@@ -786,6 +786,7 @@
       "googleVerificationHelp": "打开 Google 验证链接并完成最终授权，验证或自动复测成功后恢复调度。",
       "googleAppealHelp": "如有 Google 申诉链接，请通过链接提交申诉。重新授权或自动复测成功后恢复调度。",
       "platformType": "平台",
+      "proxy": "代理",
       "accountGrouping": "分组",
       "usageSort": "按保留期内的累计 Token 排序",
       "lastUsed": "最后使用",

@@ -1169,6 +1169,7 @@ pub(crate) async fn route(
                     "同步 Team 空间",
                     move |ctx, st, _job| {
                         Box::pin(async move {
+                            gateway::hydrate_team(ctx,st,&mother_id).await;
                             let query_value = if json::truthy(json::at(&body, "query")) {
                                 json::at(&body, "query").clone()
                             } else {

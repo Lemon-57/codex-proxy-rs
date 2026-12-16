@@ -17,9 +17,9 @@ export const fleetTeamColumns = computed(() => defineTableColumns<FleetTeamTeam>
   },
   {
     key: 'owner',
-    label: t('fleetTeams.fields.owner'),
+    label: t('fleetTeams.editor.ownerEmail'),
     kind: 'text',
-    size: 'xl',
+    size: '2xl',
   },
   {
     key: 'status',
@@ -91,7 +91,7 @@ export const fleetTeamMemberColumns = computed(() => defineTableColumns<FleetTea
     key: 'joinedAt',
     label: t('fleetTeams.fields.joinedAt'),
     kind: 'datetime',
-    size: 'lg',
+    size: 'md',
   },
   {
     key: 'quota5h',
@@ -106,20 +106,22 @@ export const fleetTeamMemberColumns = computed(() => defineTableColumns<FleetTea
     size: 'sm',
   },
   {
-    key: 'status',
-    label: t('fleetTeams.fields.status'),
+    key: 'membership',
+    label: t('fleetTeams.memberStatus.membership'),
     kind: 'status',
+    size: 'md',
+  },
+  {
+    key: 'status',
+    label: t('fleetTeams.memberStatus.account'),
+    kind: 'status',
+    size: 'md',
   },
   {
     key: 'gateway',
     label: t('fleetTeams.fields.gatewayAccount'),
     kind: 'custom',
-    size: 'lg',
-  },
-  {
-    key: 'localAccount',
-    label: t('fleetTeams.fields.localAccount'),
-    kind: 'status',
+    size: 'xl',
   },
   {
     key: 'actions',
