@@ -62,8 +62,6 @@
       "authPlaceholderDefault": "授權狀態",
       "authPlaceholderBatchSuccess": "最近批次成功",
       "authPlaceholderBatchUnfinished": "最近批次未完成",
-      "supplierAria": "依供應商篩選",
-      "allSuppliers": "全部供應商",
       "accountStatusError": "狀態異常",
       "accountStatusNormal": "已啟用且正常",
       "accountStatusQuotaExhausted": "已啟用但額度耗盡",
@@ -91,6 +89,7 @@
       "unknown": "未知"
     },
     "accountStatus": {
+      "syncing": "同步中",
       "errorDisabled": "異常（已停用）",
       "disabled": "已停用",
       "normal": "正常",
@@ -126,7 +125,6 @@
         "plan": "訂閱",
         "groups": "分組",
         "status": "帳號狀態",
-        "supplier": "供應商",
         "expiry": "到期時間",
         "lastUsed": "最後使用",
         "result": "授權結果",

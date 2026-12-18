@@ -30,6 +30,7 @@ import {
 import { ApiError } from '@/api/request'
 import { t } from '@/i18n'
 import { notification as ZNotification } from '@/plugins/notification'
+import { useFleetPages } from '@/stores/modules/fleet-pages'
 import { errorMessage, generateRequestId } from '@/utils/operation'
 import { FLEET_REAUTH_DELETE_BATCH, FLEET_REAUTH_ENABLE_BATCH, fleetReauthConcurrencyPresets } from '../constants'
 import {
@@ -49,7 +50,6 @@ import {
   previewImportText,
   visibleImportJobs,
 } from '../utils/import'
-import { supplierMatches, supplierNames } from '../utils/suppliers'
 
 const ACCOUNT_REFRESH_INTERVAL = 5 * 60 * 1000
 const STATUS_POLL_INTERVAL = 15 * 1000
@@ -61,11 +61,23 @@ function finishedJobStatus(status: FleetReauthJobStatus): FleetReauthAccountOutc
 }
 
 export function useReauthManager() {
-  const accounts = ref<FleetReauthAccount[]>([])
+  const cache = useFleetPages()
+  const cachedAccounts = cache.accounts()
+  const directory = ref<FleetReauthAccount[]>(cachedAccounts ?? [])
+  const syncingIds = ref(new Set<string>())
+  // 任务已写回，上一份目录里的异常状态需等新的 RS 读回确认
+  const accounts = computed(() => syncingIds.value.size
+    ? directory.value.map(account => account.status === 'error' && syncingIds.value.has(account.id)
+        ? { ...account, status: 'syncing' }
+        : account)
+    : directory.value)
+  const initialRequest = new AbortController()
+  let retryDirectory = false
+  let directoryRequest: AbortController | undefined
   const jobs = ref<FleetReauthJob[]>([])
   const selected = ref<string[]>([])
   const confirmedDeletedIds = new Set<string>()
-  const accountReadState = ref<'loading' | 'partial' | 'unavailable' | 'ready'>('loading')
+  const accountReadState = ref<'loading' | 'partial' | 'unavailable' | 'ready'>(cachedAccounts ? 'ready' : 'loading')
   const directoryComplete = computed(() => accountReadState.value === 'ready')
   const directoryCompleting = ref(false)
   const directoryWarning = ref('')
@@ -90,7 +102,6 @@ export function useReauthManager() {
   const showStopConfirm = ref(false)
   const search = ref('')
   const plan = ref('all')
-  const supplier = ref('')
   const accountFilter = ref<FleetReauthAccountFilter>('all')
   const authFilter = ref<FleetReauthAuthFilter>('all')
   const page = ref(1)
@@ -123,6 +134,8 @@ export function useReauthManager() {
   let destroyed = false
   let polling = false
   let ticking = false
+  let lastTick = 0
+  let lastExecutorRead = 0
   const hasDocument = typeof document !== 'undefined'
   const pageHidden = () => hasDocument && document.visibilityState === 'hidden'
 
@@ -135,7 +148,7 @@ export function useReauthManager() {
   }
 
   function applyAccounts(result: { accounts: FleetReauthAccount[], complete: boolean }) {
-    accounts.value = result.accounts.filter(account => !confirmedDeletedIds.has(account.id))
+    directory.value = result.accounts.filter(account => !confirmedDeletedIds.has(account.id))
     accountReadState.value = result.complete ? 'ready' : 'partial'
     lastAccountsRead = Date.now()
   }
@@ -145,17 +158,27 @@ export function useReauthManager() {
       return fullAccountsRequest
     directoryCompleting.value = true
     lastAccountsRead = Date.now()
-    fullAccountsRequest = fleetReauthAccounts({ silent })
+    const revision = cache.revision()
+    const controller = new AbortController()
+    directoryRequest = controller
+    fullAccountsRequest = fleetReauthAccounts({ silent, signal: controller.signal })
       .then((result) => {
-        if (destroyed)
+        if (destroyed || controller.signal.aborted)
           return
         if (!result.complete)
           throw new Error(t('fleetReauth.table.notComplete'))
         applyAccounts(result)
+        syncingIds.value.clear()
+        retryDirectory = false
+        cache.saveAccounts(directory.value, revision)
         directoryWarning.value = ''
       })
       .catch((error: unknown) => {
+        if (controller.signal.aborted)
+          return
         if (!destroyed) {
+          retryDirectory = true
+          syncingIds.value.clear()
           if (accountReadState.value === 'loading')
             accountReadState.value = 'unavailable'
           directoryWarning.value = t('fleetReauth.table.directoryReadFailed', {
@@ -165,21 +188,23 @@ export function useReauthManager() {
         throw error
       })
       .finally(() => {
-        directoryCompleting.value = false
-        fullAccountsRequest = null
+        if (controller === directoryRequest) {
+          directoryCompleting.value = false
+          fullAccountsRequest = null
+          directoryRequest = undefined
+        }
       })
     return fullAccountsRequest
   }
 
   async function readAccounts() {
-    if (fullAccountsRequest) {
-      try {
-        await fullAccountsRequest
-      }
-      catch {}
-    }
-    if (!destroyed)
-      await readFullAccounts(true)
+    if (destroyed)
+      return
+    cache.invalidate()
+    initialRequest.abort()
+    directoryRequest?.abort()
+    fullAccountsRequest = null
+    await readFullAccounts(true)
   }
 
   const latestByAccount = computed(() => {
@@ -282,7 +307,7 @@ export function useReauthManager() {
   }
 
   function isAuthSuccessDisabled(account: FleetReauthAccount) {
-    return !account.enabled && account.status !== 'error' && isAuthSuccess(account)
+    return !account.enabled && account.status !== 'syncing' && account.status !== 'error' && isAuthSuccess(account)
   }
 
   const concurrencyOptions = computed<SelectOption<string>[]>(() => {
@@ -392,6 +417,7 @@ export function useReauthManager() {
     }
 
     const requestId = generateRequestId()
+    cache.invalidate()
     busy.value = true
     importError.value = ''
     batchId.value = requestId
@@ -470,11 +496,11 @@ export function useReauthManager() {
   }
 
   function ready(account: FleetReauthAccount) {
-    return account.notesValid && !!account.proxy && !isActive(jobOf(account))
+    return account.status !== 'syncing' && account.notesValid && !!account.proxy && !isActive(jobOf(account))
   }
 
   function enableable(account: FleetReauthAccount) {
-    return !account.enabled && account.status !== 'error' && !!account.proxy && !isActive(latestJobOf(account))
+    return !account.enabled && account.status !== 'syncing' && account.status !== 'error' && !!account.proxy && !isActive(latestJobOf(account))
   }
 
   function canForce(account: FleetReauthAccount) {
@@ -516,6 +542,7 @@ export function useReauthManager() {
       return
     }
     const requestId = generateRequestId()
+    cache.invalidate()
     busy.value = true
     batchId.value = requestId
     batchJobs.value = []
@@ -533,8 +560,7 @@ export function useReauthManager() {
           message: errorMessage(error, t('fleetReauth.errors.operation')),
         })
       }
-      if (receiveState(await fleetReauthJobs({ silent: true })))
-        await readAccounts().catch(() => undefined)
+      receiveState(await fleetReauthJobs({ silent: true }))
     }
     catch (error) {
       notifyUnexpectedError(error)
@@ -554,6 +580,7 @@ export function useReauthManager() {
     if (!source || !workspaceId || busy.value)
       return
     const requestId = generateRequestId()
+    cache.invalidate()
     busy.value = true
     try {
       const result = await fleetReauthForceSubmit(source.requestId, workspaceId, requestId)
@@ -799,14 +826,6 @@ export function useReauthManager() {
     return ''
   })
 
-  const supplierOptions = computed<SelectOption<string>[]>(() => [
-    {
-      value: '',
-      label: t('fleetReauth.filters.allSuppliers'),
-    },
-    ...supplierNames(accounts.value).map(value => ({ value, label: value })),
-  ])
-
   function matchesAccountFilter(account: FleetReauthAccount) {
     if (accountFilter.value === 'all')
       return true
@@ -855,8 +874,6 @@ export function useReauthManager() {
   }
 
   const filtered = computed(() => accounts.value.filter((account) => {
-    if (!supplierMatches(account, supplier.value))
-      return false
     if (plan.value !== 'all' && planKey(account.planType) !== plan.value)
       return false
     const query = search.value.trim().toLowerCase()
@@ -884,7 +901,7 @@ export function useReauthManager() {
   const pageIndeterminate = computed(() => !pageSelected.value && pageCandidates.value.some(account => selectedIds.value.has(account.id)))
   const allSelected = computed(() => !!filtered.value.length && filtered.value.every(account => selectedIds.value.has(account.id)))
   const allIndeterminate = computed(() => !allSelected.value && filtered.value.some(account => selectedIds.value.has(account.id)))
-  const chosen = computed(() => accounts.value.filter(account => selectedIds.value.has(account.id)))
+  const chosen = computed(() => filtered.value.filter(account => selectedIds.value.has(account.id)))
   const reauthChosen = computed(() => chosen.value.filter(ready))
   const enableChosen = computed(() => chosen.value.filter(enableable))
   const enableTargets = computed(() => enableChosen.value.slice(0, FLEET_REAUTH_ENABLE_BATCH))
@@ -892,15 +909,19 @@ export function useReauthManager() {
   watch([
     search,
     plan,
-    supplier,
     accountFilter,
     authFilter,
-    pageSize,
   ], () => {
+    selected.value = []
+    page.value = 1
+  }, { flush: 'sync' })
+  watch(pageSize, () => {
     page.value = 1
   })
-  watch(() => filtered.value.length, (length) => {
-    page.value = Math.min(page.value, Math.max(1, Math.ceil(length / pageSize.value)))
+  watch(filtered, (rows) => {
+    if (selected.value.length && chosen.value.length !== selected.value.length)
+      selected.value = chosen.value.map(account => account.id)
+    page.value = Math.min(page.value, Math.max(1, Math.ceil(rows.length / pageSize.value)))
   })
 
   function updateSelection(ids: string[], checked: boolean) {
@@ -934,8 +955,6 @@ export function useReauthManager() {
   }
 
   function receiveJobs(next: FleetReauthJob[]) {
-    const activeIds = new Set(jobs.value.filter(isActive).map(job => job.requestId))
-    const changed = next.some(job => !isActive(job) && activeIds.has(job.requestId))
     jobs.value = next
     jobsLoaded.value = true
     lastUpdated.value = Date.now()
@@ -949,10 +968,33 @@ export function useReauthManager() {
         ...records.values(),
       ]
     }
-    return changed
   }
 
   function receiveState(state: FleetReauthJobsState, updateConcurrency = true) {
+    if (destroyed)
+      return false
+    const previousBatch = batchSummary.value
+    const previousJobs = new Map(jobs.value.map(job => [job.requestId, job.status]))
+    const ended = jobsLoaded.value
+      ? state.jobs.filter(job => !isActive(job) && previousJobs.get(job.requestId) !== job.status)
+      : []
+    const written = new Set(ended.filter(job => job.accountId && job.status === 'success').map(job => job.accountId))
+    // 快速完成的任务可能跨过两次轮询，汇总和逐账号结果也要参与判断
+    const summary = state.batchSummary
+    if (summary) {
+      for (const [id, status] of Object.entries(summary.results)) {
+        if (status === 'success' && (summary.requestId !== previousBatch?.requestId || previousBatch.results[id] !== 'success'))
+          written.add(id)
+      }
+    }
+    if (jobsLoaded.value) {
+      for (const [id, outcome] of Object.entries(state.latestOutcomes ?? {})) {
+        const previous = latestOutcomes.value[id]
+        if (outcome.status === 'success' && (!previous || outcome.at > previous.at || (outcome.requestId === previous.requestId && previous.status !== 'success')))
+          written.add(id)
+      }
+    }
+    const firstRead = !jobsLoaded.value
     jobsRevision += 1
     if (state.loginFailures !== undefined)
       loginFailureIds.value = state.loginFailures
@@ -964,7 +1006,22 @@ export function useReauthManager() {
       latestOutcomes.value = state.latestOutcomes
     if (updateConcurrency && state.concurrency !== undefined && !concurrencyBusy.value)
       concurrency.value = state.concurrency
-    return receiveJobs(state.jobs)
+    receiveJobs(state.jobs)
+    if (firstRead) {
+      // 首次进入时只覆盖尚未刷新的缓存，历史成功不能掩盖最新异常
+      if (fullAccountsRequest && cachedAccounts) {
+        for (const id of written)
+          syncingIds.value.add(id)
+      }
+      return false
+    }
+    if (!written.size && !ended.length)
+      return false
+    for (const id of written)
+      syncingIds.value.add(id)
+    selected.value = selected.value.filter(id => !written.has(id))
+    void readAccounts().catch(() => undefined)
+    return true
   }
 
   function readJobStatus(silent = true): Promise<boolean> {
@@ -1001,6 +1058,7 @@ export function useReauthManager() {
   function readExecutorStatus() {
     if (executorRequest)
       return executorRequest
+    lastExecutorRead = Date.now()
     executorRequest = fleetReauthExecutorStatus({ silent: true })
       .then((status) => {
         if (destroyed)
@@ -1024,7 +1082,6 @@ export function useReauthManager() {
   function showResults(value: FleetReauthMetricView['key']) {
     search.value = ''
     plan.value = 'all'
-    supplier.value = ''
     page.value = 1
     if (value === 'error') {
       accountFilter.value = 'error'
@@ -1131,6 +1188,7 @@ export function useReauthManager() {
       ...new Set(chosen.value.map(account => account.id)),
     ]
     let confirmedCount = 0
+    cache.invalidate()
     busy.value = true
     deleting.value = true
     try {
@@ -1144,7 +1202,7 @@ export function useReauthManager() {
           throw new Error(t('fleetReauth.notifications.deleteMismatch'))
         for (const id of batch)
           confirmedDeletedIds.add(id)
-        accounts.value = accounts.value.filter(account => !batchIds.has(account.id))
+        directory.value = directory.value.filter(account => !batchIds.has(account.id))
         selected.value = selected.value.filter(id => !batchIds.has(id))
         batchJobs.value = batchJobs.value.filter(job => !batchIds.has(job.accountId))
         receiveState(result)
@@ -1190,6 +1248,7 @@ export function useReauthManager() {
       return
     const ids = enableTargets.value.map(account => account.id)
     const remaining = Math.max(0, enableChosen.value.length - ids.length)
+    cache.invalidate()
     busy.value = true
     enabling.value = true
     try {
@@ -1224,6 +1283,7 @@ export function useReauthManager() {
   async function cancel(job?: FleetReauthJob) {
     if (busy.value)
       return
+    cache.invalidate()
     busy.value = true
     try {
       receiveState(await fleetReauthCancel(job?.requestId ?? null))
@@ -1254,12 +1314,13 @@ export function useReauthManager() {
     if (busy.value || !directoryActionsReady.value)
       return
     const requested = new Set(rows.map(account => account.id))
-    const accountIds = accounts.value
+    const accountIds = filtered.value
       .filter(account => requested.has(account.id) && ready(account))
       .map(account => account.id)
     if (!accountIds.length)
       return
     const requestId = generateRequestId()
+    cache.invalidate()
     busy.value = true
     batchId.value = requestId
     batchJobs.value = []
@@ -1278,8 +1339,7 @@ export function useReauthManager() {
           message: errorMessage(error, t('fleetReauth.errors.operation')),
         })
       }
-      if (receiveState(await fleetReauthJobs({ silent: true })))
-        await readAccounts().catch(() => undefined)
+      receiveState(await fleetReauthJobs({ silent: true }))
     }
     catch (error) {
       notifyUnexpectedError(error)
@@ -1293,7 +1353,12 @@ export function useReauthManager() {
     }
   }
 
-  function schedulePoll(delay = STATUS_POLL_INTERVAL) {
+  watch(active, (count) => {
+    if (count && !polling)
+      schedulePoll()
+  })
+
+  function schedulePoll(delay = active.value ? 2000 : STATUS_POLL_INTERVAL) {
     clearTimeout(timer)
     timer = undefined
     if (destroyed || pageHidden())
@@ -1306,9 +1371,11 @@ export function useReauthManager() {
       return
     polling = true
     try {
-      void readExecutorStatus()
+      if (Date.now() - lastExecutorRead >= STATUS_POLL_INTERVAL)
+        void readExecutorStatus()
       if (!busy.value && !automationBusy.value && !concurrencyBusy.value) {
-        if (active.value && !ticking) {
+        if (active.value && !ticking && Date.now() - lastTick >= STATUS_POLL_INTERVAL) {
+          lastTick = Date.now()
           ticking = true
           void fleetReauthTick({ silent: true })
             .then(() => {
@@ -1329,9 +1396,7 @@ export function useReauthManager() {
         if (destroyed || busy.value)
           return
         const accountsDue = !loading.value && Date.now() - lastAccountsRead >= ACCOUNT_REFRESH_INTERVAL
-        if (ended)
-          void readAccounts().catch(() => undefined)
-        else if (accountsDue)
+        if (!ended && (accountsDue || retryDirectory))
           void readFullAccounts(true).catch(() => undefined)
       }
     }
@@ -1355,21 +1420,24 @@ export function useReauthManager() {
   }
 
   async function loadInitial() {
-    loading.value = true
+    loading.value = !cachedAccounts
     void readExecutorStatus()
     void readJobStatus(true).finally(() => schedulePoll())
+    // 首次进入先显示异常账号，完整列表先返回时丢弃迟到的部分结果
+    const preview = cachedAccounts
+      ? undefined
+      : fleetReauthAccountErrors({
+          silent: true,
+          signal: initialRequest.signal,
+        }).then((result) => {
+          if (!destroyed && !initialRequest.signal.aborted && !directoryComplete.value && result.accounts.length)
+            applyAccounts(result)
+        }).catch(() => undefined)
     try {
       await readFullAccounts(true)
     }
     catch {
-      if (destroyed)
-        return
-      try {
-        const result = await fleetReauthAccountErrors({ silent: true })
-        if (!destroyed && !directoryComplete.value)
-          applyAccounts(result)
-      }
-      catch {}
+      await preview
     }
     finally {
       loading.value = false
@@ -1401,6 +1469,8 @@ export function useReauthManager() {
   onUnmounted(() => {
     importText.value = ''
     destroyed = true
+    initialRequest.abort()
+    directoryRequest?.abort()
     clearTimeout(timer)
     if (hasDocument)
       document.removeEventListener('visibilitychange', onVisibilityChange)
@@ -1500,8 +1570,6 @@ export function useReauthManager() {
     submit,
     submitForce,
     submitImport,
-    supplier,
-    supplierOptions,
     visible,
   }
 }

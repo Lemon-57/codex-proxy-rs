@@ -14,6 +14,7 @@ import type {
 } from '@/api'
 import type { RequestOptions } from '@/api/request'
 
+import { useIntervalFn, useTimestamp } from '@vueuse/core'
 import { computed, onBeforeUnmount, onMounted, shallowRef, watch } from 'vue'
 import {
   fleetTeamBatchRemoveMembers,
@@ -45,15 +46,18 @@ import { useAsyncAction } from '@/composables/useAsyncAction'
 import { useRequestState } from '@/composables/useRequestState'
 import { locale, t } from '@/i18n'
 import { notification as ZNotification } from '@/plugins/notification'
+import { useFleetPages } from '@/stores/modules/fleet-pages'
 import { formatFleetTeamDateTime } from '../utils/format'
 import {
   fleetTeamDisplayName,
   fleetTeamOwnerEmails,
-  fleetTeamStatusKind,
   fleetTeamWorkspaceId,
   isSkippedManagementJob,
+  managementIssue,
+  managementSkipTimes,
   refillBatchCounts,
   skippedManagementJobCount,
+  spaceStatus,
 } from '../utils/teams'
 
 const JOB_POLL_INTERVAL_MS = 2000
@@ -70,7 +74,12 @@ interface JobWaiter {
 }
 
 export function useFleetTeams() {
-  const state = shallowRef<FleetTeamState | null>(null)
+  const now = useTimestamp({
+    scheduler: tick => useIntervalFn(tick, 1000),
+  })
+  const cache = useFleetPages()
+  const state = shallowRef<FleetTeamState | null>(cache.overview() ?? null)
+  const detailLoading = shallowRef(false)
   const stateRequest = useRequestState()
   const loading = stateRequest.loading
   const loadError = stateRequest.error
@@ -94,7 +103,8 @@ export function useFleetTeams() {
   const showRefillTeam = shallowRef(false)
   const pendingRefillTeam = shallowRef<FleetTeamTeam | null>(null)
   const showDeleteTeam = shallowRef(false)
-  const pendingDeleteTeam = shallowRef<FleetTeamTeam | null>(null)
+  const pendingDeleteTeams = shallowRef<FleetTeamTeam[]>([])
+  const checkedIds = shallowRef(new Set<string>())
 
   const jobs = shallowRef<FleetTeamJob[]>([])
   const jobsLoading = shallowRef(false)
@@ -114,7 +124,7 @@ export function useFleetTeams() {
   const deleteAction = useAsyncAction()
   const saving = saveAction.loading
   const deleting = deleteAction.loading
-  const actionBusy = computed(() => submittingKeys.value.size > 0)
+  const actionBusy = computed(() => deleting.value || submittingKeys.value.size > 0)
   const activeJobCount = computed(() => activeJobIds.value.size)
 
   const teams = computed(() => state.value?.teams || [])
@@ -122,11 +132,17 @@ export function useFleetTeams() {
   const children = computed(() => state.value?.children || [])
   const mothersById = computed(() => new Map(mothers.value.map(mother => [mother.id, mother])))
 
+  const managementSkips = computed(() => managementSkipTimes(jobs.value))
+
+  function teamManagementIssue(team: FleetTeamTeam) {
+    return managementIssue(mothersById.value.get(team.id) ?? null, team, managementSkips.value)
+  }
+
   const filteredTeams = computed(() => {
     const keyword = search.value.trim().toLowerCase()
     return teams.value.filter((team) => {
       const mother = mothersById.value.get(team.id)
-      if (statusFilter.value !== 'all' && fleetTeamStatusKind(team, mother) !== statusFilter.value)
+      if (statusFilter.value !== 'all' && spaceStatus(team, mother, !!teamManagementIssue(team), now.value) !== statusFilter.value)
         return false
       if (!keyword)
         return true
@@ -137,12 +153,35 @@ export function useFleetTeams() {
         team.teamId,
         fleetTeamWorkspaceId(team, mother),
         ...fleetTeamOwnerEmails(team, mother),
-        ...(team.currentAccounts || []).map(account => account.email),
+        ...(team.memberEmails || (team.currentAccounts || []).map(account => account.email)),
         mother?.email,
         mother?.name,
       ]
       return haystack.some(value => value?.toLowerCase().includes(keyword))
     })
+  })
+
+  const checkedTeams = computed(() => filteredTeams.value.filter(team => checkedIds.value.has(team.id)))
+  const allChecked = computed(() => filteredTeams.value.length > 0 && checkedTeams.value.length === filteredTeams.value.length)
+
+  function toggleTeam(id: string) {
+    const next = new Set(checkedIds.value)
+    if (next.has(id))
+      next.delete(id)
+    else
+      next.add(id)
+    checkedIds.value = next
+  }
+
+  function toggleFiltered() {
+    checkedIds.value = allChecked.value
+      ? new Set()
+      : new Set(filteredTeams.value.map(team => team.id))
+  }
+
+  watch(filteredTeams, () => {
+    if (checkedTeams.value.length !== checkedIds.value.size)
+      checkedIds.value = new Set(checkedTeams.value.map(team => team.id))
   })
 
   const total = computed(() => filteredTeams.value.length)
@@ -176,22 +215,42 @@ export function useFleetTeams() {
     ? jobs.value.find(job => job.id === discoverJobId.value) || null
     : null)
 
-  async function loadState(silent = false) {
+  async function loadState(silent = false, pollingSnapshot = false) {
     const requestId = stateRequest.start(silent)
+    const revision = cache.revision()
+    const detailTeamId = selectedTeamId.value ?? undefined
+    detailLoading.value = Boolean(detailTeamId && !selectedTeam.value?.currentAccounts)
     const options: RequestOptions = {
       signal: stateRequest.signal,
       silent,
     }
     try {
-      const next = await fleetTeamGetState({ includeHistory: false }, options)
+      const next = await fleetTeamGetState({
+        includeHistory: false,
+        view: 'overview',
+        detailTeamId,
+        polling: pollingSnapshot,
+      }, options)
       if (!stateRequest.isCurrent(requestId))
         return
       state.value = next
+      if (!next.mothers.some(mother => mother.gateway?.stale))
+        cache.saveOverview(next, revision)
+      if (detailTeamId && !selectedTeam.value)
+        closeDetail()
     }
     catch (error) {
+      if (stateRequest.isCurrent(requestId) && detailLoading.value) {
+        closeDetail()
+        ZNotification.error({
+          message: t('fleetTeams.empty.loadFailed'),
+        })
+      }
       stateRequest.fail(requestId, error, silent)
     }
     finally {
+      if (stateRequest.isCurrent(requestId))
+        detailLoading.value = false
       stateRequest.finish(requestId)
     }
   }
@@ -326,6 +385,7 @@ export function useFleetTeams() {
         }
       }
     }
+    cache.invalidate()
     void loadState(true)
   }
 
@@ -427,7 +487,7 @@ export function useFleetTeams() {
       }
       if (Date.now() - lastStateRefreshAt >= STATE_REFRESH_INTERVAL_MS) {
         lastStateRefreshAt = Date.now()
-        void loadState(true)
+        void loadState(true, true)
       }
     }
     finally {
@@ -444,6 +504,7 @@ export function useFleetTeams() {
       return null
     submittingKeys.value = new Set(submittingKeys.value).add(key)
     try {
+      cache.invalidate()
       const response = await request()
       const job = response.job as FleetTeamJob
       registerJob(job, options.announce !== false)
@@ -502,11 +563,13 @@ export function useFleetTeams() {
     payload: FleetTeamMotherCreatePayload | FleetTeamMotherUpdatePayload,
   ) {
     return saveAction.run(async () => {
+      cache.invalidate()
       const motherId = editingMotherId.value
-      const next = motherId
-        ? await fleetTeamUpdateMother(motherId, payload as FleetTeamMotherUpdatePayload)
-        : await fleetTeamCreateMother(payload as FleetTeamMotherCreatePayload)
-      state.value = next
+      if (motherId)
+        await fleetTeamUpdateMother(motherId, payload as FleetTeamMotherUpdatePayload)
+      else
+        await fleetTeamCreateMother(payload as FleetTeamMotherCreatePayload)
+      await loadState(true)
       showEditor.value = false
       ZNotification.success({
         message: motherId
@@ -518,24 +581,51 @@ export function useFleetTeams() {
   }
 
   async function confirmDeleteTeam() {
-    const team = pendingDeleteTeam.value
-    if (!team || deleting.value)
+    const targets = pendingDeleteTeams.value
+    if (!targets.length || deleting.value)
       return
     await deleteAction.run(async () => {
-      const result = await fleetTeamDeleteMother(team.id)
-      if (result.state)
-        state.value = result.state
-      else
-        await loadState(true)
-      showDeleteTeam.value = false
-      pendingDeleteTeam.value = null
-      if (selectedTeamId.value === team.id) {
-        showDetail.value = false
-        selectedTeamId.value = null
+      const removed = new Set<string>()
+      const failures: string[] = []
+      cache.invalidate()
+      for (const team of targets) {
+        try {
+          const result = await fleetTeamDeleteMother(team.id, { silent: true })
+          if (result.ok === false || result.deleted?.id !== team.id)
+            throw new Error(t('fleetTeams.feedback.deleteUnconfirmed'))
+          removed.add(team.id)
+        }
+        catch (error) {
+          const reason = error instanceof Error
+            ? error.message
+            : t('fleetTeams.jobs.unknownError')
+          failures.push([fleetTeamDisplayName(team, mothersById.value.get(team.id)) || team.id, reason].join(' · '))
+        }
       }
-      ZNotification.success({
-        message: t('fleetTeams.feedback.teamDeleted'),
-      })
+      checkedIds.value = new Set([...checkedIds.value].filter(id => !removed.has(id)))
+      if (selectedTeamId.value && removed.has(selectedTeamId.value))
+        closeDetail()
+      cache.invalidate()
+      if (state.value) {
+        state.value = {
+          ...state.value,
+          teams: teams.value.filter(team => !removed.has(team.id)),
+          mothers: mothers.value.filter(mother => !removed.has(mother.id)),
+        }
+      }
+      await loadState(true)
+      showDeleteTeam.value = false
+      pendingDeleteTeams.value = []
+      if (failures.length) {
+        ZNotification.error({
+          message: t('fleetTeams.feedback.deleteFailed', { removed: removed.size, failed: failures.length, reason: failures[0] }),
+        })
+      }
+      else {
+        ZNotification.success({
+          message: t('fleetTeams.feedback.deletedCount', { count: removed.size }),
+        })
+      }
     })
   }
 
@@ -655,39 +745,31 @@ export function useFleetTeams() {
     return true
   }
 
-  const syncingDetails = new Set<string>()
+  let snapshotTimer: ReturnType<typeof setInterval> | undefined
 
-  async function refreshDetail(id: string) {
-    if (syncingDetails.has(id))
-      return
-    syncingDetails.add(id)
-    try {
-      const job = await submitJob(
-        `sync:${id}`,
-        () => fleetTeamSyncMother(id, { allowCredentialLogin: false }),
-        { announce: false, notifySubmitted: false },
-      )
-      if (job && isJobActive(job))
-        await waitForJob(job.id)
-    }
-    catch {
-      // 轮询超时由任务面板统一提示
-    }
-    finally {
-      syncingDetails.delete(id)
-    }
+  function refreshVisibleSnapshot() {
+    if (!disposed && !document.hidden && !loading.value && !polling && !activeJobIds.value.size)
+      void loadState(true)
   }
 
   function openDetail(team: FleetTeamTeam) {
     selectedTeamId.value = team.id
     showDetail.value = true
-    if (fleetTeamWorkspaceId(team, mothersById.value.get(team.id)))
-      void refreshDetail(team.id)
+    void loadState(true, true)
   }
 
   function closeDetail() {
     showDetail.value = false
     selectedTeamId.value = null
+    detailLoading.value = false
+    stateRequest.invalidate()
+    if (state.value) {
+      state.value = {
+        ...state.value,
+        children: [],
+        teams: state.value.teams.map(team => ({ ...team, currentAccounts: undefined })),
+      }
+    }
   }
 
   function openCreateTeam() {
@@ -710,8 +792,12 @@ export function useFleetTeams() {
     showRecover.value = true
   }
 
-  function requestDeleteTeam(team: FleetTeamTeam) {
-    pendingDeleteTeam.value = team
+  function requestDeleteTeam(team?: FleetTeamTeam) {
+    pendingDeleteTeams.value = team
+      ? [team]
+      : checkedTeams.value.slice()
+    if (!pendingDeleteTeams.value.length)
+      return
     showDeleteTeam.value = true
   }
 
@@ -745,6 +831,7 @@ export function useFleetTeams() {
   }
 
   watch([search, statusFilter], () => {
+    checkedIds.value = new Set()
     page.value = 1
   })
   watch(totalPages, (value) => {
@@ -757,12 +844,16 @@ export function useFleetTeams() {
   })
 
   onMounted(() => {
-    void loadState()
+    document.addEventListener('visibilitychange', refreshVisibleSnapshot)
+    snapshotTimer = setInterval(refreshVisibleSnapshot, 60_000)
+    void loadState(Boolean(state.value), true)
     void loadJobs(true)
   })
 
   onBeforeUnmount(() => {
     disposed = true
+    document.removeEventListener('visibilitychange', refreshVisibleSnapshot)
+    clearInterval(snapshotTimer)
     stopPolling()
     const error = new Error(t('fleetTeams.errors.canceled'))
     for (const waiters of jobWaiters.values()) {
@@ -775,6 +866,7 @@ export function useFleetTeams() {
   })
 
   return {
+    now,
     state,
     teams,
     mothers,
@@ -786,9 +878,11 @@ export function useFleetTeams() {
     page,
     pageSize,
     pageTeams,
+    teamManagementIssue,
     pagination,
     filteredTeams,
     selectedTeam,
+    detailLoading,
     selectedMother,
     editingMother,
     editingMotherId,
@@ -811,7 +905,12 @@ export function useFleetTeams() {
     showRefillTeam,
     pendingRefillTeam,
     showDeleteTeam,
-    pendingDeleteTeam,
+    pendingDeleteTeams,
+    checkedIds,
+    checkedTeams,
+    allChecked,
+    toggleFiltered,
+    toggleTeam,
     loadState,
     loadJobs,
     refreshCurrent,

@@ -25,6 +25,7 @@ pub(crate) struct Ctx {
     pub pusher: Arc<dyn RsPusher>,
     pub reauth: Arc<dyn RsReauthorizer>,
     published: RwLock<Arc<Value>>,
+    pub(crate) directory: tokio::sync::Mutex<Option<crate::gateway::TeamDirectory>>,
 }
 
 impl Ctx {
@@ -40,6 +41,7 @@ impl Ctx {
             pusher,
             reauth,
             published: RwLock::new(Arc::new(Value::Null)),
+            directory: tokio::sync::Mutex::new(None),
         }
     }
 
@@ -90,7 +92,7 @@ pub(crate) struct State {
     pub history: Vec<Value>,
     /// 根级杂项：`rsTokenHandoffs`、`updatedAt`
     pub meta: Value,
-    storage_error: Option<String>,
+    pub(crate) storage_error: Option<String>,
     stored: HashMap<(&'static str, String), u64>,
 }
 

@@ -47,10 +47,10 @@
     },
     "gateway": {
       "title": "网关分组",
-      "description": "Free 池、Team 成员和母号都是网关账号。Free 池就是这个分组里的 Free 账号，补位只从这里取；加入或移出 Team 时，网关账号会直接换凭据、换分组。",
+      "description": "从 GPT Free 补位，加入 Team 后进入 GPT Pro，正常移出后回到 ChatGPT Image。",
       "refreshGroups": "刷新分组",
       "poolTitle": "Free 池",
-      "poolHelp": "Free 池就是这个分组里的 Free 账号，补位只从这里取。",
+      "poolHelp": "新导入的 Free 账号默认加入 GPT Free。补位只从 GPT Free 选取，正常移出后转入 ChatGPT Image。",
       "memberTitle": "Team 成员",
       "memberHelp": "Team 成员（含被设为所有者的管理员）都在这个分组里；加入 Team 时网关账号会直接换凭据、换分组。",
       "motherTitle": "母号",

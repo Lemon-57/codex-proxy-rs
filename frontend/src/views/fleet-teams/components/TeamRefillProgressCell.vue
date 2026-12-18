@@ -7,6 +7,7 @@ import { computed } from 'vue'
 import { useI18n } from 'vue-i18n'
 
 const props = defineProps<{
+  reason?: string
   progress?: FleetTeamRotationProgress | null
 }>()
 
@@ -57,9 +58,9 @@ const state = computed(() => {
     </div>
     <span
       class="line-clamp-2 wrap-break-word text-z-xs font-emphasis text-z-text-secondary"
-      :title="progress?.message || undefined"
+      :title="reason || progress?.message || undefined"
     >
-      {{ progress?.message || t('fleetTeams.progress.noSummary') }}
+      {{ reason || progress?.message || t('fleetTeams.progress.noSummary') }}
     </span>
   </div>
 </template>

@@ -167,6 +167,59 @@ fn identity_keys(record: &Value, child_kind: bool) -> Vec<String> {
     keys
 }
 
+fn roster_identity_keys(member: &Value) -> Vec<String> {
+    let mut keys = Vec::new();
+    for key in ["email", "verifiedEmail", "verified_email"] {
+        let normalized = json::lower(&json::text_of(json::at(member, key)));
+        if !normalized.is_empty() {
+            keys.push(format!("email:{normalized}"));
+        }
+    }
+    for key in ["id", "memberId", "member_id", "userId", "chatgptUserId"] {
+        let normalized = json::lower(&json::text_of(json::at(member, key)));
+        if !normalized.is_empty() {
+            keys.push(format!("member:{normalized}"));
+        }
+    }
+    for key in ["accountUserId", "account_user_id"] {
+        let normalized = json::lower(&json::text_of(json::at(member, key)));
+        if normalized.is_empty() {
+            continue;
+        }
+        keys.push(format!("account-user:{normalized}"));
+        if let Some(member_id) = normalized
+            .split_once("__")
+            .map(|(member_id, _)| member_id)
+            .filter(|member_id| !member_id.is_empty())
+        {
+            keys.push(format!("member:{member_id}"));
+        }
+    }
+    keys
+}
+
+/// 最新完整成员名单中的同一身份必须邮箱精确一致；双方都有稳定成员 ID 时至少一个精确命中。
+pub(crate) fn member_matches_child_exact(child: &Value, member: &Value) -> bool {
+    let child_email = json::lower_at(child, "email");
+    let member_email = json::lower_at(member, "email");
+    if child_email.is_empty() || member_email.is_empty() || child_email != member_email {
+        return false;
+    }
+    let child_keys = identity_keys(child, true);
+    let member_keys = roster_identity_keys(member);
+    let child_stable = child_keys
+        .iter()
+        .filter(|key| !key.starts_with("email:"))
+        .collect::<Vec<_>>();
+    let member_stable = member_keys
+        .iter()
+        .filter(|key| !key.starts_with("email:"))
+        .collect::<Vec<_>>();
+    child_stable.is_empty()
+        || member_stable.is_empty()
+        || child_stable.iter().any(|key| member_stable.contains(key))
+}
+
 fn records_share_identity(left: &Value, right: &Value) -> bool {
     let left_keys = identity_keys(left, false);
     let right_keys = identity_keys(right, true);
@@ -257,64 +310,130 @@ pub(crate) fn child_is_banned(child: &Value) -> bool {
     json::text(child, "banStatus") == "banned" || json::text(child, "status") == "banned"
 }
 
+fn confirmed_ban(evidence: &Value) -> bool {
+    !json::ok(evidence)
+        && (["code", "errorCode", "errorReason"].iter().any(|key| {
+            matches!(
+                json::s(evidence, key),
+                "account_banned" | "account_deactivated"
+            )
+        }) || json::at(evidence, "banned").as_bool() == Some(true)
+            || matches!(
+                json::s(evidence, "message"),
+                "OpenAI 账号已被停用或封禁"
+                    | "Your account has been deactivated."
+                    | "Your account has been banned."
+            ))
+}
+
+fn record_ban(record: &mut Value, team: &str, source: &str, evidence: &Value) -> bool {
+    if !confirmed_ban(evidence) {
+        return false;
+    }
+    let detected_ms = json::ms_at(evidence, "detectedAt")
+        .unwrap_or_else(|| i64::try_from(gateway_fleet_kit::now_ms()).unwrap_or(i64::MAX));
+    let detected_at = json::iso_from_ms(detected_ms);
+    if json::ms_at(record, "banConfirmedAt").is_none_or(|previous| detected_ms > previous) {
+        json::set(record, "banConfirmedAt", json!(detected_at));
+    }
+    if json::s(record, "banStatus") == "banned"
+        && json::truthy(json::at(record, "bannedAt"))
+        && !json::text(record, "banReason").is_empty()
+        && json::at(record, "banEvidence").is_object()
+    {
+        return false;
+    }
+    let reason = "OpenAI 账号已被停用或封禁";
+    let status = json::int(evidence, "status").or_else(|| json::int(evidence, "httpStatus"));
+    json::set(record, "banStatus", json!("banned"));
+    if !json::truthy(json::at(record, "bannedAt")) {
+        json::set(record, "bannedAt", json!(detected_at));
+    }
+    if json::text(record, "banReason").is_empty() {
+        json::set(record, "banReason", json!(reason));
+    }
+    if !json::at(record, "banEvidence").is_object() {
+        let mut sanitized = json!({"teamId":team,"source":source,"status":status,
+            "code":"account_banned","message":reason,"detectedAt":detected_at});
+        let request_id = json::text(evidence, "requestId");
+        if !request_id.is_empty() {
+            json::set(&mut sanitized, "requestId", json!(request_id));
+        }
+        json::set(record, "banEvidence", sanitized);
+    }
+    true
+}
+
 pub(crate) fn mark_child_banned(
     st: &mut State,
     child_id: &str,
     mother_id: &str,
     evidence: &Value,
 ) -> bool {
-    let Some(child) = st.child(child_id).cloned() else {
-        return false;
-    };
-    let detected_at = json::now_iso();
-    let ban_message = upstream::explicit_account_ban_message(&[evidence]);
-    if ban_message.is_empty() {
-        return false;
-    }
-    let reason = ban_message;
-    let was_banned = child_is_banned(&child);
-    let team_id = st
-        .mother(mother_id)
-        .map(model::canonical_team_id)
-        .filter(|value| !value.is_empty())
-        .map_or(Value::Null, |value| json!(value));
-    let evidence_status =
-        json::num_of(json::at(evidence, "status")).map_or(Value::Null, |value| json!(value));
-    let evidence_code = truthy_value(evidence, "errorCode")
-        .or_else(|| truthy_value(evidence, "code"))
-        .unwrap_or(Value::Null);
-    let source = truthy_value(evidence, "source").unwrap_or_else(|| json!("team_quota_probe"));
+    let team = st.mother(mother_id).map_or_else(
+        || {
+            st.child(child_id).map_or_else(String::new, |child| {
+                let current = json::text(child, "team");
+                if !current.is_empty() {
+                    return model::canonical_team_id(child);
+                }
+                json::arr(child, "workspaceHistory")
+                    .iter()
+                    .find(|entry| {
+                        json::s(entry, "status") == "active"
+                            && json::truthy(json::at(entry, "team"))
+                    })
+                    .map_or_else(String::new, model::canonical_team_id)
+            })
+        },
+        model::canonical_team_id,
+    );
+    let source = evidence
+        .get("source")
+        .and_then(Value::as_str)
+        .unwrap_or("team_quota_probe");
+    let mut changed = false;
     st.update_child(child_id, |child| {
-        if !json::truthy(json::at(child, "bannedAt")) {
-            json::set(child, "bannedAt", json!(detected_at));
+        changed = record_ban(child, &team, source, evidence);
+        if changed {
+            json::set(child, "status", json!("banned"));
         }
-        if !json::truthy(json::at(child, "banReason")) {
-            json::set(child, "banReason", json!(reason));
-        }
-        json::set(child, "banStatus", json!("banned"));
-        json::set(child, "status", json!("banned"));
-        json::set(
-            child,
-            "banEvidence",
-            json!({
-                "teamId": team_id,
-                "source": source,
-                "status": evidence_status,
-                "code": evidence_code,
-                "message": reason,
-                "detectedAt": detected_at,
-            }),
-        );
     });
-    if !was_banned {
+    if changed {
         st.add_history(
             "检测到封号",
-            "检测到 1 个子号被封禁，已永久移出 Free 补位池",
+            "已记录成员封禁，停止自动探测和授权",
             "partial",
             &Value::Null,
         );
     }
-    !was_banned
+    changed
+}
+
+pub(crate) fn mark_mother_banned(
+    st: &mut State,
+    mother_id: &str,
+    source: &str,
+    evidence: &Value,
+) -> bool {
+    let mut changed = false;
+    st.update_mother(mother_id, |mother| {
+        let team = json::text(mother, "team");
+        changed = record_ban(mother, &team, source, evidence);
+        if changed {
+            json::set(mother, "accountStatus", json!("banned"));
+            json::set(mother, "recoveryBlocked", json!("account_banned"));
+        }
+    });
+    if changed {
+        st.add_history(
+            "记录母号封禁",
+            "已记录母号封禁，停止自动探测和授权",
+            "partial",
+            &Value::Null,
+        );
+    }
+    changed
 }
 
 pub(crate) fn mother_owner_email_set(mother: &Value) -> Vec<String> {
@@ -562,11 +681,12 @@ async fn query_subscription_with_fallback(
     let Some(mother) = st.mother(mother_id).cloned() else {
         return (json::fail(404, "mother_not_found", "母号不存在"), "mother");
     };
-    if managers::team_token_details(
-        &json::text(&mother, "accessToken"),
-        &json::text(&mother, "accountId"),
-    )
-    .is_none()
+    if !managers::mother_is_banned(&mother)
+        && managers::team_token_details(
+            &json::text(&mother, "accessToken"),
+            &json::text(&mother, "accountId"),
+        )
+        .is_none()
     {
         let _ = managers::recover_team_manager_token(
             ctx,
@@ -579,8 +699,9 @@ async fn query_subscription_with_fallback(
     let mut last_result = Value::Null;
     let mother_now = st.mother(mother_id).cloned().unwrap_or(mother);
     let mother_workspace = json::text(&mother_now, "accountId");
-    if managers::team_token_details(&json::text(&mother_now, "accessToken"), &mother_workspace)
-        .is_some()
+    if !managers::mother_is_banned(&mother_now)
+        && managers::team_token_details(&json::text(&mother_now, "accessToken"), &mother_workspace)
+            .is_some()
     {
         let mut result = upstream::query_workspace_subscription(ctx, &mother_now).await;
         let should_recover = if unauthorized_only {
@@ -689,7 +810,7 @@ pub(crate) async fn refresh_mother_subscription(
 }
 
 // 独立保存完整读回结果，操作过程中的席位预估不能覆盖它
-fn save_roster(mother: &mut Value, result: &Value, now: &str) {
+pub(crate) fn save_roster(mother: &mut Value, result: &Value, now: &str) {
     json::set(mother, "lastWorkspaceSyncAt", json!(now));
     json::set(
         mother,
@@ -731,8 +852,49 @@ pub(crate) async fn sync_mother_workspace(
     mother_id: &str,
     options: &Value,
 ) -> Value {
-    if st.mother(mother_id).is_none() {
+    let Some(mother) = st.mother(mother_id).cloned() else {
         return json::fail(404, "mother_not_found", "母号不存在");
+    };
+    // 每次同步都记录尝试，只有成功读回的成员名单才能更新最后成功时间
+    let record_blocked = |state: &mut State, failure: &Value| {
+        state.update_mother(mother_id, |record| {
+            save_roster(record, failure, &json::now_iso());
+            json::set(record, "managementStatus", json!("unavailable"));
+        });
+    };
+    if managers::needs_ban_review(&mother) {
+        let failure = managers::review_required();
+        record_blocked(st, &failure);
+        return failure;
+    }
+    if let Some(failure) = managers::recorded_ban_failure(st, mother_id) {
+        record_blocked(st, &failure);
+        let message = json::text(&failure, "message");
+        return json!({
+            "ok": false,
+            "status": 409,
+            "code": "account_banned",
+            "message": message,
+            "skipped": true,
+            "motherId": mother_id,
+            "accountId": json::at(&mother, "accountId"),
+            "subscription": Value::Null,
+            "seatSnapshot": truthy_value(&mother, "seatSnapshot").unwrap_or(Value::Null),
+            "members": [],
+            "subscriptionResult": {
+                "ok": false,
+                "status": 409,
+                "message": message,
+                "seatSource": null,
+            },
+            "membersResult": {
+                "ok": false,
+                "status": 409,
+                "message": message,
+            },
+            "seatSource": null,
+            "seatSnapshotAt": null,
+        });
     }
     let allow_credential_login = option_bool(options, "allowCredentialLogin", true);
     let query = json::text(options, "query");
@@ -744,6 +906,11 @@ pub(crate) async fn sync_mother_workspace(
             &json!({ "allowCredentialLogin": allow_credential_login }),
         )
         .await;
+    }
+    if managers::team_manager_context(st, mother_id).is_none() {
+        let failure = json!({"ok":false,"status":409,"skipped":true,"code":"management_unavailable","message":"管理凭据不可用，已保留上次同步结果"});
+        record_blocked(st, &failure);
+        return failure;
     }
     let (subscription_result, seat_source) =
         query_subscription_with_fallback(ctx, st, mother_id, allow_credential_login, false).await;
@@ -775,8 +942,11 @@ pub(crate) async fn sync_mother_workspace(
         "status": json::at(&subscription_result, "status").clone(),
         "message": json::at(&subscription_result, "message").clone(),
         "latencyMs": json::at(&subscription_result, "latencyMs").clone(),
+        "seatSource": json::ok(&subscription_result).then_some(seat_source),
     });
     st.update_mother(mother_id, |mother| {
+        let health = policy::management_health(&members_result, &subscription_result);
+        json::set(mother, "managementStatus", json!(health));
         json::set(mother, "lastSubscriptionProbe", subscription_probe);
         save_roster(mother, &members_result, &last_sync);
     });
@@ -1147,58 +1317,114 @@ pub(crate) fn reconcile_missing_workspace_members(
     });
 }
 
+// 已绑定账号只使用网关的账号和窗口结论，查询失败时保留待核实状态
+fn gateway_probe(record: &Value, workspace: &str) -> Option<Value> {
+    let summary = json::at(record, "gateway");
+    if !summary.is_object()
+        || (gateway::summary_known(summary)
+            && matches!(json::s(summary, "role"), "missing" | "deleted"))
+    {
+        return None;
+    }
+    let verified = gateway::summary_known(summary)
+        && !json::flag(summary, "groupMismatch")
+        && !json::flag(summary, "workspaceMismatch")
+        && !workspace.is_empty()
+        && json::s(summary, "workspaceId") == workspace;
+    let ok =
+        verified && gateway::summary_healthy(summary) && !json::s(summary, "status").is_empty();
+    let reason = json::s(summary, "errorReason");
+    let credential_error = verified
+        && matches!(
+            reason,
+            "access_token_expired" | "credential_expired" | "credential_invalid"
+        );
+    let quota = |key| {
+        if !verified {
+            return Value::Null;
+        }
+        gateway::current_window(summary, key)
+            .map_or(Value::Null, |window| json::at(&window, "remaining").clone())
+    };
+    let short = quota("5h");
+    let week = quota("7d");
+    let empty = short.as_f64() == Some(0.0) || week.as_f64() == Some(0.0);
+    let quota_status = if !verified || empty != (json::s(summary, "status") == "quota_exhausted") {
+        "review"
+    } else if empty {
+        "exhausted"
+    } else if short.is_null() && week.is_null() {
+        "unknown"
+    } else {
+        "available"
+    };
+    Some(json!({
+        "id":json::text(record,"id"), "email":json::text(record,"email"),
+        "ok":ok,"status": if ok {200} else if credential_error {401} else {409},
+        "authFailure":credential_error,"banned":verified && gateway::summary_banned(summary),
+        "message":if !verified {"网关账号待核实"} else if !reason.is_empty() {reason} else {json::s(summary,"status")},
+        "quotaSource":"gateway", "quotaStatus":quota_status, "quota5h":short, "quota7d":week,
+        "quotaUpdatedAt":json::at(json::at(summary,"quota"),"refreshedAt"),
+    }))
+}
+
+async fn probe_primary(ctx: &Ctx, st: &mut State, mother_id: &str) -> Option<Value> {
+    let mother = st.mother(mother_id)?;
+    if let Some(probe) = gateway_probe(mother, json::s(mother, "accountId")) {
+        return Some(probe);
+    }
+    // 管理员的额度与封禁证据只归属于该成员
+    let primary = managers::team_manager_contexts(st, mother_id, "")
+        .into_iter()
+        .find(|manager| json::s(manager, "managerSource") == "team_primary")?;
+    let probe = upstream::probe_usage(ctx, &primary).await;
+    let reason = if confirmed_ban(&probe) {
+        "account_banned"
+    } else {
+        ""
+    };
+    if !json::ok(&probe) {
+        mark_mother_banned(st, mother_id, "team_owner_probe", &probe);
+    }
+    st.update_mother(mother_id, |mother| {
+        json::set(mother, "lastProbe", probe.clone());
+        if !managers::mother_is_banned(mother) {
+            merge_object_fields(mother, &policy::quota_health(&probe, reason));
+        }
+    });
+    Some(probe)
+}
+
 pub(crate) async fn probe_mother(ctx: &Ctx, st: &mut State, mother_id: &str) -> Value {
     let Some(mother) = st.mother(mother_id).cloned() else {
         return json::fail(404, "mother_not_found", "母号不存在");
     };
-    let account_id = json::text(&mother, "accountId");
-    let mut attempted = None;
-    for manager in managers::team_manager_contexts(st, mother_id, "") {
-        let result = upstream::probe_usage(ctx, &manager).await;
-        let retry = managers::manager_retryable(&result, true);
-        attempted = Some(result);
-        if !retry {
-            break;
-        }
+    if managers::needs_ban_review(&mother) {
+        return managers::review_required();
     }
-    let mut result = match attempted {
-        Some(result) => result,
-        None => upstream::probe_usage(ctx, &probe_account("", &account_id)).await,
+    if managers::mother_is_banned(&mother) {
+        return json!({"ok":false,"status":409,"skipped":true,"code":"account_banned","message":"母号已确认封禁，跳过探测"});
+    }
+    gateway::refresh_mother_summary(ctx, st, mother_id).await;
+    let Some(mut result) = probe_primary(ctx, st, mother_id).await else {
+        return json::fail(401, "auth_required", "母号缺少有效授权");
     };
-    let workspace = sync_mother_workspace(ctx, st, mother_id, &json!({ "force": true })).await;
-    if upstream::is_open_ai_auth_failure(&result) {
-        let mut retried = None;
-        for manager in managers::team_manager_contexts(st, mother_id, "") {
-            let probe = upstream::probe_usage(ctx, &manager).await;
-            let retry = managers::manager_retryable(&probe, true);
-            retried = Some(probe);
-            if !retry {
-                break;
-            }
-        }
-        if let Some(probe) = retried {
-            result = probe;
-        }
+    if st.mother(mother_id).is_some_and(managers::mother_is_banned) {
+        return result;
     }
-    let ban_reason = upstream::explicit_account_ban_message(&[&result]);
-    let health = policy::quota_health(&result, &ban_reason);
+    let workspace = sync_mother_workspace(ctx, st, mother_id, &json!({ "force": true })).await;
+    if upstream::is_open_ai_auth_failure(&result)
+        && json::ok(&workspace)
+        && let Some(retried) = probe_primary(ctx, st, mother_id).await
+    {
+        result = retried;
+    }
     let management_status = policy::management_health(
         json::at(&workspace, "membersResult"),
         json::at(&workspace, "subscriptionResult"),
     );
-    let banned_at = if ban_reason.is_empty() {
-        Value::Null
-    } else {
-        st.mother(mother_id)
-            .and_then(|mother| truthy_value(mother, "bannedAt"))
-            .unwrap_or_else(|| json!(json::now_iso()))
-    };
     st.update_mother(mother_id, |mother| {
         json::set(mother, "lastCheck", json!(json::now_iso()));
-        json::set(mother, "lastProbe", result.clone());
-        merge_object_fields(mother, &health);
-        json::set(mother, "banReason", json!(ban_reason));
-        json::set(mother, "bannedAt", banned_at);
         json::set(mother, "managementStatus", json!(management_status));
     });
     let Some(mother) = st.mother(mother_id) else {
@@ -1232,11 +1458,12 @@ pub(crate) async fn probe_mother(ctx: &Ctx, st: &mut State, mother_id: &str) -> 
             json::set(&mut result, key, value.clone());
         }
     }
-    json::set(
-        &mut result,
-        "accountStatus",
-        json::at(mother, "accountStatus").clone(),
-    );
+    let account_status = if json::s(&result, "quotaSource") == "gateway" {
+        json::at(json::at(mother, "gateway"), "status").clone()
+    } else {
+        json::at(mother, "accountStatus").clone()
+    };
+    json::set(&mut result, "accountStatus", account_status);
     json::set(
         &mut result,
         "managementStatus",
@@ -1271,24 +1498,10 @@ fn quota_exhausted(result: &Value, window: &str) -> bool {
         json::at(result, "primary")
     };
     let used = json::at(selected, "usedPercent");
-    !used.is_null() && json::num_of(used).is_some_and(|value| value >= 99.99)
+    !used.is_null() && json::num_of(used).is_some_and(|value| value >= 100.0)
 }
 
-pub(crate) fn quota_is_exhausted(
-    _st: &State,
-    _child: &Value,
-    result: &Value,
-    window: &str,
-) -> bool {
-    quota_exhausted(result, window)
-}
-
-pub(crate) fn quota_retry_after(
-    st: &State,
-    child: &Value,
-    window: &str,
-    team_id: &str,
-) -> Option<String> {
+pub(crate) fn quota_retry_after(st: &State, child: &Value, window: &str) -> Option<String> {
     let now_ms = json::now_ms();
     if window == "time" {
         let hours = model::normalize_kick_after_hours(json::at(&st.settings, "kickAfterHours"), 12);
@@ -1301,28 +1514,7 @@ pub(crate) fn quota_retry_after(
             ),
         ));
     }
-    let membership = if team_id.is_empty() {
-        None
-    } else {
-        model::latest_membership_history_for(child, team_id)
-    };
-    let key = if window == "7d" {
-        "quota7dResetAt"
-    } else {
-        "quota5hResetAt"
-    };
-    let reset_at = membership
-        .as_ref()
-        .and_then(|membership| truthy_value(membership, key))
-        .or_else(|| {
-            if json::text(child, "team") == team_id {
-                truthy_value(child, key)
-            } else {
-                None
-            }
-        })?;
-    let reset_ms = json::parse_ms(&json::text_of(&reset_at))?;
-    (reset_ms > now_ms).then(|| json::iso_from_ms(reset_ms))
+    gateway::exhausted_until(json::at(child, "gateway"), window)
 }
 
 pub(crate) fn quota_kick_reason(_child: &Value, window: &str) -> String {
@@ -1334,29 +1526,6 @@ pub(crate) fn quota_kick_reason(_child: &Value, window: &str) -> String {
     } else {
         "quota_5h".to_owned()
     }
-}
-
-pub(crate) fn membership_quota_is_exhausted(
-    _st: &State,
-    child: &Value,
-    team_id: &str,
-    window: &str,
-) -> bool {
-    if window == "time" {
-        return false;
-    }
-    let Some(membership) = model::latest_membership_history_for(child, team_id) else {
-        return false;
-    };
-    if !json::ok(json::at(&membership, "lastProbe")) {
-        return false;
-    }
-    if json::text(&membership, "quotaStatus") == "exhausted"
-        && json::text(&membership, "quotaStatusWindow") == window
-    {
-        return true;
-    }
-    quota_exhausted(json::at(&membership, "lastProbe"), window)
 }
 
 pub(crate) fn time_kick_expired(
@@ -1474,18 +1643,16 @@ pub(crate) fn apply_quota_result(
         })
         .unwrap_or(Value::Null);
     let next_quota5h = if has_primary {
-        let remaining = (100.0 - json::num(primary, "usedPercent").unwrap_or(0.0))
-            .round()
-            .max(0.0);
-        json!(remaining as i64)
+        let remaining =
+            (100.0 - json::num(primary, "usedPercent").unwrap_or(0.0)).clamp(0.0, 100.0);
+        json!(remaining)
     } else {
         previous_quota5h
     };
     let next_quota7d = if has_secondary {
-        let remaining = (100.0 - json::num(secondary, "usedPercent").unwrap_or(0.0))
-            .round()
-            .max(0.0);
-        json!(remaining as i64)
+        let remaining =
+            (100.0 - json::num(secondary, "usedPercent").unwrap_or(0.0)).clamp(0.0, 100.0);
+        json!(remaining)
     } else {
         previous_quota7d
     };
@@ -1748,6 +1915,32 @@ pub(crate) fn apply_quota_result(
 
 /// 检测一个成员在该 Team 的额度与授权；Team AT 被拒时先用 RT 续期，再按停止标记与退避决定是否用账密重登。
 /// `mother` 是本轮检测时的母号快照；成员不存在时返回 `None`
+fn skipped_banned_member_row(child: &Value, team_id: &str) -> Value {
+    let mut reason = json::text(child, "banReason");
+    if reason.is_empty() {
+        reason = "OpenAI 账号已被停用或封禁".to_owned();
+    }
+    let mut row = json!({
+        "id": json::at(child, "id").clone(),
+        "email": json::at(child, "email").clone(),
+        "team": team_id,
+        "ok": false,
+        "status": 409,
+        "banned": true,
+        "banReason": reason,
+        "probeSkipped": true,
+        "tokenRecovery": {
+            "attempted": false,
+            "ok": false,
+            "status": 409,
+            "code": "account_banned",
+            "message": "此前已确认封禁，未再恢复凭据或探测",
+        },
+    });
+    describe_check_row(&mut row);
+    row
+}
+
 pub(crate) async fn check_member(
     ctx: &Ctx,
     st: &mut State,
@@ -1759,6 +1952,18 @@ pub(crate) async fn check_member(
     let team_id = json::text(mother, "team");
     let account_id = json::text(mother, "accountId");
     let child = st.child(child_id).cloned()?;
+    if child_is_banned(&child) {
+        return Some(skipped_banned_member_row(&child, &team_id));
+    }
+    if managers::needs_ban_review(&child) {
+        return Some(
+            json!({"id":child_id,"team":team_id,"ok":false,"status":409,"probeSkipped":true,"code":"ban_review","message":"成员身份待核实，已跳过检测"}),
+        );
+    }
+    if let Some(mut row) = gateway_probe(&child, &account_id) {
+        json::set(&mut row, "team", json!(team_id));
+        return Some(row);
+    }
     let workspace_token = managers::workspace_token_for(&child, &account_id)
         .or_else(|| managers::workspace_token_for(&child, &team_id));
     let imported_token = imported_owner_token(st, mother, &child, &account_id);
@@ -1825,6 +2030,14 @@ pub(crate) async fn check_member(
         ban_message =
             upstream::explicit_account_ban_message(&[&result, &liveness, &token_recovery]);
     }
+    if ![&result, &liveness, &token_recovery]
+        .into_iter()
+        .any(confirmed_ban)
+    {
+        ban_message.clear();
+    } else if ban_message.is_empty() {
+        ban_message = "OpenAI 账号已被停用或封禁".to_owned();
+    }
     if !ban_message.is_empty() {
         let recovery_failed = token_recovery.is_object() && !json::ok(&token_recovery);
         mark_child_banned(
@@ -1832,6 +2045,7 @@ pub(crate) async fn check_member(
             child_id,
             mother_id,
             &json!({
+                "banned":true,
                 "source": if recovery_failed { "team_oauth_recovery" } else { "team_quota_probe" },
                 "status": if recovery_failed {
                     json::at(&token_recovery, "status").clone()
@@ -1851,10 +2065,10 @@ pub(crate) async fn check_member(
         .child(child_id)
         .and_then(|child| model::membership_for(child, &team_id));
     let quota5h = membership
-        .and_then(|membership| truthy_value(membership, "quota5h"))
+        .and_then(|membership| membership.get("quota5h").cloned())
         .unwrap_or(Value::Null);
     let quota7d = membership
-        .and_then(|membership| truthy_value(membership, "quota7d"))
+        .and_then(|membership| membership.get("quota7d").cloned())
         .unwrap_or(Value::Null);
     let mut row = json!({
         "id": json::at(&child, "id").clone(),
@@ -1939,6 +2153,7 @@ pub(crate) async fn recheck_member(
 ) -> Option<Value> {
     let mother = st.mother(mother_id).cloned()?;
     let kick_window = selected_kick_window(st, &mother);
+    let _ = gateway::refresh_child_summary(ctx, st, mother_id, child_id).await;
     let mut row = check_member(ctx, st, mother_id, &mother, child_id, &kick_window).await?;
     describe_check_row(&mut row);
     ctx.checkpoint(st).await;
@@ -2051,82 +2266,170 @@ pub(crate) fn row_needs_manual(row: &Value) -> bool {
     stopped || crate::reauth_link::outcome_needs_manual(json::at(row, "rsReauth"))
 }
 
+fn banned_team_check_result(
+    st: &State,
+    mother_id: &str,
+    message: &str,
+    manager_recovery: Value,
+    gateway_check: Value,
+) -> Value {
+    let mother = st.mother(mother_id).cloned().unwrap_or_else(|| json!({}));
+    let kick_window = selected_kick_window(st, &mother);
+    let ban_reason = {
+        let reason = json::text(&mother, "banReason");
+        if reason.is_empty() {
+            "OpenAI 账号已被停用或封禁".to_owned()
+        } else {
+            reason
+        }
+    };
+    json!({
+        "ok": false,
+        "status": 409,
+        "code": "account_banned",
+        "banned": true,
+        "skipped": true,
+        "message": message,
+        "motherId": mother_id,
+        "team": json::text(&mother, "team"),
+        "ownerProbe": Value::Null,
+        "checked": 0,
+        "results": [],
+        "seatSnapshot": truthy_value(&mother, "seatSnapshot").unwrap_or(Value::Null),
+        "members": truthy_value(&mother, "members").unwrap_or_else(|| json!([])),
+        "syncOk": false,
+        "probesOk": false,
+        "renewedTeamTokens": 0,
+        "renewedFreeTokens": 0,
+        "reloggedTeamAccounts": 0,
+        "rsReauthSubmitted": 0,
+        "rsReauthInactive": false,
+        "manualRequired": 0,
+        "kickWindow": kick_window,
+        "kickAfterHours": if kick_window == "time" {
+            json!(model::normalize_kick_after_hours(
+                json::at(&st.settings, "kickAfterHours"),
+                12
+            ))
+        } else {
+            Value::Null
+        },
+        "bannedAccounts": [{
+            "id": mother_id,
+            "email": json::text(&mother, "email"),
+            "reason": ban_reason,
+        }],
+        "managerRecovery": manager_recovery,
+        "gateway": gateway_check,
+        "seatSource": Value::Null,
+    })
+}
+
+fn management_unavailable_check_result(
+    st: &State,
+    mother_id: &str,
+    message: &str,
+    manager_recovery: Value,
+    gateway_check: Value,
+) -> Value {
+    let mut result =
+        banned_team_check_result(st, mother_id, message, manager_recovery, gateway_check);
+    json::set(&mut result, "code", json!("management_unavailable"));
+    json::set(&mut result, "banned", json!(false));
+    json::set(&mut result, "managementUnavailable", json!(true));
+    json::set(&mut result, "bannedAccounts", json!([]));
+    result
+}
+
 pub(crate) async fn check_team(ctx: &Ctx, st: &mut State, mother_id: &str) -> Value {
-    if st.mother(mother_id).is_none() {
+    let Some(existing) = st.mother(mother_id).cloned() else {
         return json::fail(404, "mother_not_found", "母号不存在");
+    };
+    if managers::needs_ban_review(&existing) {
+        return managers::review_required();
+    }
+    if let Some(recovery) = managers::recorded_ban_failure(st, mother_id) {
+        let gateway_check = json::at(&existing, "gateway").clone();
+        return banned_team_check_result(
+            st,
+            mother_id,
+            "母号已记录封禁且没有可用管理员，已跳过检测",
+            recovery,
+            gateway_check,
+        );
     }
     let gateway_check = gateway::hydrate_team(ctx, st, mother_id).await;
-    let mut manager_recovery = managers::recover_team_manager_token(
+    if let Some(recovery) = managers::recorded_ban_failure(st, mother_id) {
+        return banned_team_check_result(
+            st,
+            mother_id,
+            "网关已确认母号封禁且没有可用管理员，已记录封禁并跳过检测",
+            recovery,
+            gateway_check,
+        );
+    }
+    let manager_recovery = managers::recover_team_manager_token(
         ctx,
         st,
         mother_id,
         &json!({ "allowCredentialLogin": false }),
     )
     .await;
-    let mut workspace = sync_mother_workspace(
+    if managers::team_manager_context(st, mother_id).is_none() {
+        return management_unavailable_check_result(
+            st,
+            mother_id,
+            "管理凭据不可用，已跳过同步与探测",
+            manager_recovery,
+            gateway_check,
+        );
+    }
+    let workspace = sync_mother_workspace(
         ctx,
         st,
         mother_id,
         &json!({ "allowCredentialLogin": false }),
     )
     .await;
-    if !json::flag(&workspace, "ok") && upstream::is_open_ai_auth_failure(&workspace) {
-        workspace =
-            sync_mother_workspace(ctx, st, mother_id, &json!({ "allowCredentialLogin": true }))
-                .await;
-        manager_recovery = json!({
-            "ok": json::flag(&workspace, "ok"),
-            "status": json::at(&workspace, "status").clone(),
-            "source": if json::flag(&workspace, "ok") {
-                json!("workspace_401_recovery")
-            } else {
-                Value::Null
-            },
-        });
+    if !json::ok(&workspace) && upstream::is_open_ai_auth_failure(&workspace) {
+        return management_unavailable_check_result(
+            st,
+            mother_id,
+            "空间同步认证失败，已跳过后续探测",
+            manager_recovery,
+            gateway_check,
+        );
+    }
+    if !json::ok(json::at(&workspace, "membersResult")) {
+        return json!({"ok":false,"status":207,"motherId":mother_id,"checked":0,"syncOk":false,"code":"roster_unconfirmed","message":"成员名单同步失败，已跳过探测并保留上次快照"});
     }
     let Some(mother) = st.mother(mother_id).cloned() else {
         return json::fail(404, "mother_not_found", "母号不存在");
     };
     let team_id = json::text(&mother, "team");
-    let account_id = json::text(&mother, "accountId");
     let member_ids = st
         .children
         .iter()
         .filter(|child| model::is_child_member_of_team(child, &team_id))
         .map(|child| json::text(child, "id"))
         .collect::<Vec<_>>();
-    let mut owner_attempted = None;
-    for manager in managers::team_manager_contexts(st, mother_id, "") {
-        let result = upstream::probe_usage(ctx, &manager).await;
-        let retry = managers::manager_retryable(&result, true);
-        owner_attempted = Some(result);
-        if !retry {
-            break;
-        }
+    let owner_probe = probe_primary(ctx, st, mother_id)
+        .await
+        .unwrap_or(Value::Null);
+    if let Some(failure) = managers::recorded_ban_failure(st, mother_id) {
+        return banned_team_check_result(
+            st,
+            mother_id,
+            "母号已封禁，跳过后续检测",
+            failure,
+            gateway_check,
+        );
     }
-    let owner_probe = match owner_attempted {
-        Some(result) => result,
-        None => upstream::probe_usage(ctx, &probe_account("", &account_id)).await,
-    };
-    let owner_ban_reason = upstream::explicit_account_ban_message(&[&owner_probe]);
-    let owner_health = policy::quota_health(&owner_probe, &owner_ban_reason);
     let management_status = policy::management_health(
         json::at(&workspace, "membersResult"),
         json::at(&workspace, "subscriptionResult"),
     );
-    let owner_banned_at = if owner_ban_reason.is_empty() {
-        Value::Null
-    } else {
-        st.mother(mother_id)
-            .and_then(|mother| truthy_value(mother, "bannedAt"))
-            .unwrap_or_else(|| json!(json::now_iso()))
-    };
-    let owner_probe_snapshot = owner_probe.clone();
     st.update_mother(mother_id, |mother| {
-        json::set(mother, "lastProbe", owner_probe_snapshot);
-        merge_object_fields(mother, &owner_health);
-        json::set(mother, "banReason", json!(owner_ban_reason));
-        json::set(mother, "bannedAt", owner_banned_at);
         json::set(mother, "managementStatus", json!(management_status));
     });
     let Some(mother) = st.mother(mother_id).cloned() else {
@@ -2140,6 +2443,10 @@ pub(crate) async fn check_team(ctx: &Ctx, st: &mut State, mother_id: &str) -> Va
             results.push(row);
         }
     }
+    let skipped_banned_members = results
+        .iter()
+        .filter(|row| json::flag(row, "probeSkipped") && json::flag(row, "banned"))
+        .count();
     let reauth = crate::reauth_link::nominate_after_check(ctx, st, mother_id, &mut results).await;
     for row in &mut results {
         if json::at(row, "ok").as_bool() != Some(true)
@@ -2149,7 +2456,76 @@ pub(crate) async fn check_team(ctx: &Ctx, st: &mut State, mother_id: &str) -> Va
             describe_check_row(row);
         }
     }
-    let manual_required = results.iter().filter(|row| row_needs_manual(row)).count();
+    let mut banned_removals = Vec::new();
+    let mut removal_failures = Vec::new();
+    let mut removed_member_ids = Vec::new();
+    let mut removed_member_emails = Vec::new();
+    for row in &results {
+        if !json::flag(row, "banned") {
+            continue;
+        }
+        let child_id = json::text(row, "id");
+        let Some(child) = st.child(&child_id).cloned() else {
+            continue;
+        };
+        let verdict = gateway::ban_verdict(&child);
+        if crate::refill::awaits_ban_sync(&child)
+            || verdict != "banned"
+            || !crate::refill::gateway_ban_or_absent(&child)
+        {
+            removal_failures.push(json!({
+                "id": child_id,
+                "email": json::text(&child, "email"),
+                "ok": false,
+                "status": if verdict == "conflict" { 409 } else { 502 },
+                "phase": "kick",
+                "code": if verdict == "conflict" { "ban_unconfirmed" } else { "gateway_unverified" },
+                "message": if verdict == "conflict" {
+                    "本地记为封禁，但网关账号正常，未移出；请先核对网关账号状态"
+                } else {
+                    "网关封禁状态未确认，本轮不移出"
+                },
+            }));
+            continue;
+        }
+        let outcome = crate::refill::remove_member_safely(
+            ctx,
+            st,
+            mother_id,
+            &child_id,
+            crate::refill::Removal::Banned,
+            &mut removed_member_ids,
+            &mut removed_member_emails,
+        )
+        .await;
+        if !json::ok(&outcome) {
+            let fatal = json::flag(&outcome, "fatal");
+            let mut failure = outcome;
+            json::del(&mut failure, "fatal");
+            json::set(&mut failure, "id", json!(child_id));
+            json::set(&mut failure, "email", json!(json::text(&child, "email")));
+            removal_failures.push(failure);
+            if fatal {
+                break;
+            }
+            continue;
+        }
+        if !json::flag(&outcome, "gatewayOk") {
+            removal_failures.push(json::at(&outcome, "gatewayFailure").clone());
+        }
+        banned_removals.push(json!({
+            "id": child_id,
+            "email": json::text(&child, "email"),
+            "memberId": json::at(&outcome, "memberId").clone(),
+            "removedAt": json::at(&outcome, "removedAt").clone(),
+            "admin": json::flag(&outcome, "admin"),
+            "gatewayOk": json::flag(&outcome, "gatewayOk"),
+        }));
+    }
+    let manual_required = results
+        .iter()
+        .filter(|row| row_needs_manual(row) || json::s(row, "code") == "ban_review")
+        .count();
     let successful_renewals = results
         .iter()
         .filter(|row| {
@@ -2171,27 +2547,18 @@ pub(crate) async fn check_team(ctx: &Ctx, st: &mut State, mother_id: &str) -> Va
         .filter(|row| json::at(row, "banned").as_bool() == Some(true))
         .cloned()
         .collect::<Vec<_>>();
-    if renewed_team_tokens > 0 && !json::flag(&workspace, "ok") {
-        workspace = sync_mother_workspace(
-            ctx,
-            st,
-            mother_id,
-            &json!({ "allowCredentialLogin": false }),
-        )
-        .await;
-    }
     st.update_mother(mother_id, |mother| {
         json::set(mother, "lastCheck", json!(json::now_iso()));
     });
-    let owner_ok = json::at(&owner_probe, "ok").as_bool() == Some(true);
+    let owner_ok = owner_probe.is_null() || json::ok(&owner_probe);
     let probes_ok = owner_ok
         && results
             .iter()
-            .all(|row| json::at(row, "ok").as_bool() == Some(true));
+            .all(|row| json::flag(row, "probeSkipped") || json::ok(row));
     let sync_ok = json::flag(&workspace, "ok");
     let failed_probes = results
         .iter()
-        .filter(|row| json::at(row, "ok").as_bool() != Some(true))
+        .filter(|row| !json::flag(row, "probeSkipped") && !json::ok(row))
         .count();
     let mut renewal_detail = String::new();
     if renewed_team_tokens > 0 {
@@ -2212,10 +2579,29 @@ pub(crate) async fn check_team(ctx: &Ctx, st: &mut State, mother_id: &str) -> Va
     let mother_now = st.mother(mother_id).cloned().unwrap_or_else(|| json!({}));
     let used_text = display_or_dash(json::at(&mother_now, "used"));
     let seats_text = display_or_dash(json::at(&mother_now, "seats"));
-    let banned_detail = if banned_accounts.is_empty() {
+    let removed_banned_members = banned_removals.len();
+    let pending_removal = banned_accounts.len().saturating_sub(removed_banned_members);
+    let banned_detail = if banned_accounts.is_empty()
+        && banned_removals.is_empty()
+        && removal_failures.is_empty()
+    {
         String::new()
     } else {
-        format!("，发现封禁 {} 个", banned_accounts.len())
+        format!(
+            "，新增封禁 {} 个，安全移出 {} 个，待移出 {} 个",
+            banned_accounts.len().saturating_sub(skipped_banned_members),
+            removed_banned_members,
+            pending_removal
+        )
+    };
+    let checked = results
+        .iter()
+        .filter(|row| !json::flag(row, "probeSkipped"))
+        .count();
+    let cleanup_detail = if skipped_banned_members > 0 {
+        format!("，跳过历史封禁 {skipped_banned_members} 个")
+    } else {
+        String::new()
     };
     let mut follow_up_detail = String::new();
     if reauth.submitted > 0 {
@@ -2225,8 +2611,8 @@ pub(crate) async fn check_team(ctx: &Ctx, st: &mut State, mother_id: &str) -> Va
         follow_up_detail.push_str(&format!("，需人工处理 {manual_required} 个"));
     }
     let detail = format!(
-        "检测 {} 个子号，席位 {used_text} / {seats_text}{banned_detail}{renewal_detail}{follow_up_detail}{failure_detail}",
-        results.len()
+        "检测 {} 个子号，席位 {used_text} / {seats_text}{banned_detail}{cleanup_detail}{renewal_detail}{follow_up_detail}{failure_detail}",
+        checked
     );
     let mut causes: Vec<String> = Vec::new();
     if !sync_ok {
@@ -2271,7 +2657,7 @@ pub(crate) async fn check_team(ctx: &Ctx, st: &mut State, mother_id: &str) -> Va
         "motherId": mother_id,
         "team": json::text(&mother_now, "team"),
         "ownerProbe": owner_probe,
-        "checked": results.len(),
+        "checked": checked,
         "results": results,
         "seatSnapshot": seat_snapshot,
         "members": workspace_members,
@@ -2283,6 +2669,11 @@ pub(crate) async fn check_team(ctx: &Ctx, st: &mut State, mother_id: &str) -> Va
         "rsReauthSubmitted": reauth.submitted,
         "rsReauthInactive": reauth.inactive,
         "manualRequired": manual_required,
+        "skippedBannedMembers": skipped_banned_members,
+        "pendingRemoval": pending_removal,
+        "removedBannedMembers": removed_banned_members,
+        "bannedRemovals": banned_removals,
+        "removalFailures": removal_failures,
         "kickWindow": kick_window,
         "kickAfterHours": if kick_window == "time" {
             json!(model::normalize_kick_after_hours(
@@ -2306,13 +2697,39 @@ pub(crate) async fn check_team(ctx: &Ctx, st: &mut State, mother_id: &str) -> Va
     })
 }
 
+fn checkable_teams(st: &State) -> (Vec<String>, Vec<Value>) {
+    let mut configured = Vec::new();
+    let mut skipped = Vec::new();
+    for mother in &st.mothers {
+        let id = json::text(mother, "id");
+        if id.is_empty() || json::text(mother, "accountId").is_empty() {
+            continue;
+        }
+        if managers::needs_ban_review(mother) {
+            skipped.push(json!({"motherId":id,"team":json::text(mother,"team"),"reason":"授权结果待核实","code":"ban_review"}));
+            continue;
+        }
+        if managers::team_management_blocked(st, &id) {
+            skipped.push(json!({
+                "motherId": id,
+                "team": json::text(mother, "team"),
+                "reason": "母号已记录封禁且没有可用管理员，需要转移 Team",
+            }));
+            continue;
+        }
+        if !managers::team_has_management_path(st, &id) {
+            skipped.push(json!({"motherId":id,"team":json::text(mother,"team"),"reason":"缺少可用管理凭据","code":"management_unavailable"}));
+            continue;
+        }
+        configured.push(id);
+    }
+    (configured, skipped)
+}
+
 pub(crate) async fn check_all_teams(ctx: &Ctx, st: &mut State, job: &Job) -> Value {
-    let configured = st
-        .mothers
-        .iter()
-        .map(|mother| json::text(mother, "id"))
-        .filter(|id| managers::team_has_management_path(st, id))
-        .collect::<Vec<_>>();
+    let (configured, mut skipped) = checkable_teams(st);
+    let prefiltered = skipped.len();
+    let team_count = configured.len() + prefiltered;
     let total = u64::try_from(configured.len()).unwrap_or(u64::MAX);
     let mut teams = Vec::new();
     let mut cancelled = false;
@@ -2327,10 +2744,16 @@ pub(crate) async fn check_all_teams(ctx: &Ctx, st: &mut State, job: &Job) -> Val
             &format!("正在检测 {}/{}", index.saturating_add(1), configured.len()),
         );
         let result = check_team(ctx, st, mother_id).await;
-        teams.push(result);
+        if json::flag(&result, "skipped") {
+            skipped.push(json!({"motherId":mother_id,"team":json::at(&result,"team"),"reason":json::at(&result,"message"),"code":json::at(&result,"code")}));
+        } else {
+            teams.push(result);
+        }
         ctx.checkpoint(st).await;
     }
+    let skipped_count = skipped.len();
     let processed = teams.len();
+    let visited = processed + skipped_count.saturating_sub(prefiltered);
     let checked = teams
         .iter()
         .map(|result| json::int(result, "checked").unwrap_or(0))
@@ -2347,25 +2770,45 @@ pub(crate) async fn check_all_teams(ctx: &Ctx, st: &mut State, job: &Job) -> Val
         .fold(0_i64, i64::saturating_add);
     let rs_reauth_submitted = sum("rsReauthSubmitted");
     let manual_required = sum("manualRequired");
+    let management_unavailable = skipped
+        .iter()
+        .filter(|result| json::s(result, "code") == "management_unavailable")
+        .count();
+    let skipped_members = sum("skippedBannedMembers");
     let reauth_inactive = teams
         .iter()
         .any(|result| json::flag(result, "rsReauthInactive"));
     job.progress(
-        u64::try_from(processed).unwrap_or(u64::MAX),
+        u64::try_from(visited).unwrap_or(u64::MAX),
         total,
-        &format!("已检测 {processed}/{} 个 Team", configured.len()),
+        &format!("已处理 {visited}/{} 个 Team", configured.len()),
     );
     let failed = teams
         .iter()
         .filter(|result| json::at(result, "ok").as_bool() != Some(true))
         .count();
-    let mut summary = if failed > 0 {
+    let all_skipped = processed == 0 && skipped_count > 0 && !cancelled;
+    let mut summary = if all_skipped {
+        format!("{skipped_count} 个 Team 已跳过检测，原因见任务详情")
+    } else if failed > 0 {
         format!("{failed} 个 Team 未通过检测")
     } else {
         format!("{processed} 个 Team 检测通过")
     };
+    if !all_skipped && skipped_count > 0 {
+        summary.push_str(&format!("，跳过 Team {skipped_count} 个"));
+    }
     if banned > 0 {
-        summary.push_str(&format!("，确认封禁 {banned} 个"));
+        summary.push_str(&format!(
+            "，新增封禁 {} 个，待核实移出 {banned} 个",
+            banned.saturating_sub(skipped_members)
+        ));
+    }
+    if skipped_members > 0 {
+        summary.push_str(&format!("，跳过历史封禁成员 {skipped_members} 个"));
+    }
+    if management_unavailable > 0 {
+        summary.push_str(&format!("，管理凭据均失效 {management_unavailable} 个"));
     }
     if rs_reauth_submitted > 0 {
         summary.push_str(&format!(
@@ -2379,19 +2822,35 @@ pub(crate) async fn check_all_teams(ctx: &Ctx, st: &mut State, job: &Job) -> Val
         summary.push_str("，重新授权后台已关闭，未提交 RS 重新授权");
     }
     let mut result = json!({
-        "ok": !configured.is_empty() && failed == 0 && !cancelled,
-        "status": if failed > 0 || cancelled { 207 } else { 200 },
+        "ok": !all_skipped && !configured.is_empty() && failed == 0 && !cancelled,
+        "status": if all_skipped {
+            409
+        } else if failed > 0 || cancelled {
+            207
+        } else {
+            200
+        },
         "message": summary,
         "checked": checked,
-        "teamCount": configured.len(),
+        "teamCount": team_count,
+        "processedCount": processed,
         "succeeded": processed.saturating_sub(failed),
         "failed": failed,
         "bannedCount": banned,
+        "newBannedCount": banned.saturating_sub(skipped_members),
         "rsReauthSubmitted": rs_reauth_submitted,
         "manualRequired": manual_required,
+        "managementUnavailable": management_unavailable,
+        "skippedBannedMembers": skipped_members,
+        "pendingRemoval": sum("pendingRemoval"),
         "cancelled": cancelled,
+        "skipped": skipped,
+        "skippedCount": skipped_count,
         "teams": teams,
     });
+    if all_skipped {
+        json::set(&mut result, "code", json!("management_unavailable"));
+    }
     if cancelled {
         json::set(
             &mut result,
@@ -2423,6 +2882,8 @@ mod tests {
         save_roster(&mut mother, &json!({"ok":false,"items":[]}), "failed");
         let team = model::public_team(&state, &mother);
         assert_eq!(team["lastSync"], "first");
+        assert_eq!(mother["lastWorkspaceSyncAt"], "failed");
+        assert_eq!(mother["lastSuccessfulMembersSyncAt"], "first");
         assert_eq!(json::arr(&team, "currentAccounts").len(), 2);
         assert_eq!(team["currentAccounts"][1]["status"], "invite_pending");
         save_roster(
@@ -2599,5 +3060,226 @@ mod tests {
             .map(|context| json::text(context, "accessToken"))
             .collect::<Vec<_>>();
         assert_eq!(tokens, vec!["a1", "a2"]);
+    }
+
+    #[test]
+    fn explicit_mother_ban_is_recorded_once_and_projected() {
+        let mother = json!({
+            "id": "m1",
+            "team": "team-a",
+            "accountId": "ws-a",
+            "email": "mother@example.com",
+            "status": "unconfigured",
+            "managementStatus": "auth_required",
+        });
+        let mut st = State::for_test(json!({}), vec![mother], vec![]);
+        let evidence = json!({
+            "ok": false,
+            "status": 403,
+            "code": "account_banned",
+            "message": "OpenAI 账号已被停用或封禁",
+            "accessToken": "must-not-enter-evidence",
+        });
+        assert!(mark_mother_banned(
+            &mut st,
+            "m1",
+            "team_credential_login",
+            &evidence
+        ));
+        let stored = st.mother("m1").unwrap();
+        assert_eq!(stored["banStatus"], "banned");
+        assert_eq!(stored["recoveryBlocked"], "account_banned");
+        assert_eq!(stored["banReason"], "OpenAI 账号已被停用或封禁");
+        assert_eq!(stored["banEvidence"]["source"], "team_credential_login");
+        assert_eq!(stored["banEvidence"]["status"], 403);
+        assert_eq!(stored["banEvidence"]["code"], "account_banned");
+        assert_eq!(stored["banEvidence"]["teamId"], "team-a");
+        assert!(!stored["banEvidence"].to_string().contains("must-not"));
+        assert!(json::truthy(&stored["bannedAt"]));
+        let banned_at = stored["bannedAt"].clone();
+        assert!(!mark_mother_banned(
+            &mut st,
+            "m1",
+            "team_owner_probe",
+            &json!({ "status": 403, "code": "account_banned" })
+        ));
+        assert_eq!(st.mother("m1").unwrap()["bannedAt"], banned_at);
+        let public = model::public_mother(&st, st.mother("m1").unwrap());
+        assert_eq!(public["banStatus"], "banned");
+        assert_eq!(public["recoveryBlocked"], "account_banned");
+        assert_eq!(public["banEvidence"]["code"], "account_banned");
+    }
+
+    #[test]
+    fn repeated_ban_confirmation_preserves_first_evidence_and_updates_last_confirmed_at() {
+        let mother = json!({
+            "id": "m1",
+            "team": "team-a",
+            "email": "mother@example.com",
+        });
+        let mut st = State::for_test(json!({}), vec![mother], vec![]);
+        assert!(mark_mother_banned(
+            &mut st,
+            "m1",
+            "team_credential_login",
+            &json!({
+                "status": 403,
+                "code": "account_banned",
+                "detectedAt": "2026-12-16T00:00:00.000Z",
+            })
+        ));
+        assert!(!mark_mother_banned(
+            &mut st,
+            "m1",
+            "team_quota_probe",
+            &json!({
+                "status": 403,
+                "code": "account_banned",
+                "detectedAt": "2026-12-17T00:00:00.000Z",
+            })
+        ));
+        assert!(!mark_mother_banned(
+            &mut st,
+            "m1",
+            "replayed_older_evidence",
+            &json!({
+                "status": 403,
+                "code": "account_banned",
+                "detectedAt": "2026-12-15T00:00:00.000Z",
+            })
+        ));
+        let stored = st.mother("m1").unwrap();
+        assert_eq!(stored["bannedAt"], "2026-12-16T00:00:00.000Z");
+        assert_eq!(stored["banConfirmedAt"], "2026-12-17T00:00:00.000Z");
+        assert_eq!(stored["banEvidence"]["source"], "team_credential_login");
+        let public = model::public_mother(&st, stored);
+        assert_eq!(public["banConfirmedAt"], "2026-12-17T00:00:00.000Z");
+    }
+
+    #[test]
+    fn exact_member_identity_requires_email_and_matching_stable_id() {
+        let child = json!({
+            "email": "member@example.com",
+            "memberId": "member-1",
+            "accountUserId": "member-1__workspace-a",
+        });
+        assert!(member_matches_child_exact(
+            &child,
+            &json!({"id":"member-1","email":"MEMBER@example.com"})
+        ));
+        assert!(member_matches_child_exact(
+            &child,
+            &json!({"id":"other","accountUserId":"member-1__workspace-a","email":"member@example.com"})
+        ));
+        assert!(!member_matches_child_exact(
+            &child,
+            &json!({"id":"other-member","email":"member@example.com"})
+        ));
+        assert!(!member_matches_child_exact(
+            &child,
+            &json!({"id":"member-1","email":"other@example.com"})
+        ));
+        assert!(member_matches_child_exact(
+            &json!({"email":"member@example.com"}),
+            &json!({"id":"member-1","email":"member@example.com"})
+        ));
+    }
+
+    #[test]
+    fn transient_auth_failures_are_not_recorded_as_account_ban() {
+        let mother = json!({
+            "id": "m1",
+            "team": "team-a",
+            "accountId": "ws-a",
+            "status": "unconfigured",
+        });
+        let mut st = State::for_test(json!({}), vec![mother], vec![]);
+        assert!(!mark_mother_banned(
+            &mut st,
+            "m1",
+            "team_refresh_token",
+            &json!({
+                "ok": false,
+                "status": 401,
+                "code": "token_revoked",
+                "message": "Unauthorized",
+            })
+        ));
+        let stored = st.mother("m1").unwrap();
+        assert!(stored.get("banStatus").is_none());
+        assert!(stored.get("recoveryBlocked").is_none());
+        assert!(stored.get("banEvidence").is_none());
+    }
+
+    #[test]
+    fn checkable_teams_skip_recorded_bans_only_without_unbanned_admin() {
+        let mothers = vec![
+            json!({
+                "id": "healthy",
+                "team": "team-healthy",
+                "accountId": "ws-healthy",
+                "accessToken": "stored",
+            }),
+            json!({
+                "id": "dead",
+                "team": "team-dead",
+                "accountId": "ws-dead",
+                "accessToken": "stored",
+                "banStatus": "banned",
+                "recoveryBlocked": "account_banned",
+            }),
+            json!({
+                "id": "rescued",
+                "team": "team-rescued",
+                "accountId": "ws-rescued",
+                "accessToken": "stored",
+                "banStatus": "banned",
+                "recoveryBlocked": "account_banned",
+            }),
+            json!({
+                "id": "missing-workspace",
+                "team": "team-missing",
+                "banStatus": "banned",
+            }),
+        ];
+        let children = vec![json!({
+            "id": "admin",
+            "email": "admin@example.com",
+            "accessToken":"stored",
+            "status": "active",
+            "workspaceHistory": [{
+                "team": "team-rescued",
+                "status": "active",
+                "role": "account-owner",
+            }],
+        })];
+        let st = State::for_test(json!({}), mothers, children);
+        let (configured, skipped) = checkable_teams(&st);
+        assert_eq!(configured, vec!["healthy".to_owned(), "rescued".to_owned()]);
+        assert_eq!(skipped.len(), 1);
+        assert_eq!(skipped[0]["motherId"], "dead");
+        assert_eq!(skipped[0]["team"], "team-dead");
+        assert!(json::text(&skipped[0], "reason").contains("封禁"));
+    }
+
+    #[test]
+    fn skipped_banned_member_keeps_ban_markers_without_new_login() {
+        let child = json!({
+            "id": "c1",
+            "email": "banned@example.com",
+            "status": "banned",
+            "banStatus": "banned",
+            "banReason": "OpenAI 账号已被停用或封禁",
+            "bannedAt": "2026-12-16T00:00:00Z",
+        });
+        let row = skipped_banned_member_row(&child, "team-a");
+        assert_eq!(row["banned"], true);
+        assert_eq!(row["probeSkipped"], true);
+        assert_eq!(row["status"], 409);
+        assert_eq!(row["tokenRecovery"]["attempted"], false);
+        assert_eq!(row["tokenRecovery"]["code"], "account_banned");
+        assert!(json::text(&row, "resolution").contains("此前已确认封禁"));
+        assert_eq!(child["banStatus"], "banned");
+        assert_eq!(child["bannedAt"], "2026-12-16T00:00:00Z");
     }
 }

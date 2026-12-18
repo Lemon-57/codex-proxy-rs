@@ -111,9 +111,12 @@ mod images;
 mod live;
 mod messages;
 mod observation;
+mod resources;
 mod upstream_adapter;
+mod video;
 pub(crate) mod workers;
-pub(crate) use live::{CodexLiveGateway, CodexLiveRegistry};
+pub(crate) use live::CodexLiveGateway;
+use resources::ResourceBindings;
 
 use execution::{OpenAiContinuationScope, OpenAiSessionState, decode_openai_session_state};
 #[doc(hidden)]
@@ -156,7 +159,7 @@ pub struct CodexProvider {
     session_transport_recovery: CodexSessionTransportRecovery,
     guardian_routing: guardian::GuardianRouting,
     stream_max_retries: u32,
-    live_registry: Arc<CodexLiveRegistry>,
+    resources: ResourceBindings,
     live_gateway: Option<Arc<CodexLiveGateway>>,
 }
 
@@ -416,6 +419,7 @@ impl CodexProvider {
         let client =
             CodexBackendClient::new(http, base_url, profile).with_websocket_pool(websocket_pool);
         Ok(Self {
+            resources: ResourceBindings::new(&selector),
             selector,
             catalog,
             quota,
@@ -430,7 +434,6 @@ impl CodexProvider {
             session_transport_recovery: CodexSessionTransportRecovery::default(),
             guardian_routing: guardian::GuardianRouting::default(),
             stream_max_retries,
-            live_registry: Arc::new(CodexLiveRegistry::default()),
             live_gateway: None,
         })
     }
@@ -449,11 +452,11 @@ impl CodexProvider {
         self
     }
 
-    /// 绑定 Live 语音支持：call 注册表 + 账号级 sideband 网关。
+    /// 绑定 Live 语音的共享归属与账号级 sideband 网关
     /// 需要凭据仓库句柄；未绑定时不暴露 sideband 与 hangup 能力。
     pub(crate) fn with_live_support(mut self, repository: CodexCredentialRepository) -> Self {
         let gateway = Arc::new(CodexLiveGateway::new(
-            Arc::clone(&self.live_registry),
+            self.resources.clone(),
             repository,
             self.client.clone(),
         ));
@@ -826,6 +829,12 @@ impl Provider for CodexProvider {
             return self.execute_count_tokens(count, candidate, context).await;
         }
         if let Operation::ProviderHttp(request) = request.operation() {
+            if matches!(
+                request.endpoint(),
+                "video-files" | "video-uploaded" | "video-mcp"
+            ) {
+                return self.execute_video(request, context).await;
+            }
             return self
                 .execute_live_call(request.clone(), candidate.upstream_model(), context)
                 .await;

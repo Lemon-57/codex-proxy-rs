@@ -10,7 +10,6 @@ defineProps<{
   authStatusOptions: SelectOption<string>[]
   busy: boolean
   planOptions: SelectOption<string>[]
-  supplierOptions: SelectOption<string>[]
 }>()
 
 const emit = defineEmits<{
@@ -23,7 +22,6 @@ const search = defineModel<string>('search', { required: true })
 const plan = defineModel<string>('plan', { required: true })
 const accountFilter = defineModel<string>('accountFilter', { required: true })
 const authSelection = defineModel<string>('authSelection', { required: true })
-const supplier = defineModel<string>('supplier', { required: true })
 </script>
 
 <template>
@@ -63,13 +61,6 @@ const supplier = defineModel<string>('supplier', { required: true })
         :placeholder="authPlaceholder"
         :aria-label="t('fleetReauth.filters.authStatusAria')"
         class="min-w-0 xl:w-44 xl:flex-none"
-      />
-      <ZSelect
-        v-model="supplier"
-        :options="supplierOptions"
-        filterable
-        :aria-label="t('fleetReauth.filters.supplierAria')"
-        class="min-w-0 xl:w-40 xl:flex-none"
       />
     </div>
 

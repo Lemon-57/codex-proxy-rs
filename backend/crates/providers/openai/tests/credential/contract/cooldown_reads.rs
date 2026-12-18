@@ -328,6 +328,71 @@ async fn shorter_account_cooldown_cannot_unmask_an_active_model_cooldown_during_
 }
 
 #[tokio::test]
+async fn retry_after_excludes_bound_account_across_models_and_preserves_fixed_owner() {
+    let store = Arc::new(MemoryAccountStore::default());
+    create_account(&store, "acct_first", "test-first");
+    create_account(&store, "acct_second", "test-second");
+    let first = store.account("acct_first").unwrap();
+    let affinity = Arc::new(MemorySessionAffinity::default());
+    let provider = ProviderKind::new("openai").unwrap();
+    let key = ProviderSessionAffinityKey::try_new("retry-after-session").unwrap();
+    affinity
+        .bind(&provider, &key, first.id(), Duration::from_secs(3600))
+        .await
+        .unwrap();
+    let cooldowns = Arc::new(MemoryCooldownPort::new());
+    cooldowns
+        .put_if_later(ProviderCooldown::new_with_kind(
+            first.id().clone(),
+            first.revision(),
+            SystemTime::now() + Duration::from_secs(334),
+            ProviderCooldownKind::RetryAfter,
+        ))
+        .await
+        .unwrap();
+    let selector = selector_with_runtime(
+        &store,
+        Arc::new(TestLeaseCoordinator::default()),
+        affinity.clone(),
+        Arc::new(AccountFeedbackStats::default()),
+        cooldowns,
+    );
+    selector
+        .record_success(&first, first.revision(), &oauth_auth("test-first"))
+        .await;
+    let request_url = Url::parse(OFFICIAL_CODEX_BASE_URL).unwrap();
+    let next = attempt(BTreeSet::new());
+    let request = SelectCodexCredential {
+        protocol: gateway_protocol::openai::OPENAI_PROTOCOL,
+        upstream_model: "gpt-5.4",
+        request_url: &request_url,
+        attempt: &next,
+        session_affinity_key: Some(&key),
+    };
+    let selected = selector.select(&request).await.unwrap();
+    assert_eq!(selected.account_id().as_str(), "acct_second");
+    assert_eq!(
+        affinity.load(&provider, &key).await.unwrap().as_ref(),
+        Some(selected.account_id())
+    );
+    drop(selected);
+    let pinned = attempt_with_required(BTreeSet::new(), Some(first.id().clone()));
+    let error = selector
+        .select(&SelectCodexCredential {
+            upstream_model: "gpt-5.5",
+            attempt: &pinned,
+            session_affinity_key: None,
+            ..request
+        })
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(error, CredentialSelectionError::CapacityUnavailable { retry_after: Some(delay) } if delay.as_secs() >= 330),
+        "{error:?}"
+    );
+}
+
+#[tokio::test]
 async fn model_cooldown_survives_success_and_only_blocks_the_matching_account_and_model() {
     let store = Arc::new(MemoryAccountStore::default());
     create_account(&store, "acct_first", "test-first");

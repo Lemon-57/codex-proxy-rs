@@ -10,6 +10,7 @@ import type {
 import {
   ZButton,
   ZCard,
+  ZCheckbox,
   ZConfirmDialog,
   ZEmpty,
   ZPageHeader,
@@ -17,7 +18,7 @@ import {
   ZTable,
   ZTag,
 } from '@codex-proxy/ui'
-import { ClipboardList, RefreshCw, Users } from '@lucide/vue'
+import { ClipboardList, RefreshCw, Trash2, Users } from '@lucide/vue'
 import { computed } from 'vue'
 import { useI18n } from 'vue-i18n'
 import RecoverCredentialsDialog from './components/RecoverCredentialsDialog.vue'
@@ -43,13 +44,13 @@ import {
   fleetTeamDailyRotation,
   fleetTeamDisplayName,
   fleetTeamWorkspaceId,
-  managementIssue,
-  managementSkipTimes,
+  refillFailureMessages,
 } from './utils/teams'
 
 const { t, locale } = useI18n({ useScope: 'global' })
 
 const {
+  now,
   mothers,
   children,
   loading,
@@ -57,8 +58,10 @@ const {
   search,
   statusFilter,
   pageTeams,
+  teamManagementIssue,
   pagination,
   selectedTeam,
+  detailLoading,
   selectedMother,
   editingMother,
   editingMotherId,
@@ -81,7 +84,13 @@ const {
   showRefillTeam,
   pendingRefillTeam,
   showDeleteTeam,
-  pendingDeleteTeam,
+  pendingDeleteTeams,
+  checkedIds,
+  checkedTeams,
+  filteredTeams,
+  allChecked,
+  toggleFiltered,
+  toggleTeam,
   loadState,
   loadJobs,
   refreshCurrent,
@@ -148,12 +157,6 @@ function motherFor(team: FleetTeamTeam): FleetTeamMother | null {
   return mothers.value.find(mother => mother.id === team.id) || null
 }
 
-const managementSkips = computed(() => managementSkipTimes(jobs.value))
-
-function teamManagementIssue(team: FleetTeamTeam) {
-  return managementIssue(motherFor(team), team, managementSkips.value)
-}
-
 function teamName(team: FleetTeamTeam) {
   return fleetTeamDisplayName(team, motherFor(team)) || t('fleetTeams.empty.unnamedTeam')
 }
@@ -171,11 +174,20 @@ function teamLastCheck(team: FleetTeamTeam) {
   return formatFleetTeamDateTime(mother?.lastCheck || team.lastCheck, locale.value)
 }
 
+const failureMessages = computed(() => refillFailureMessages(jobs.value, t('fleetTeams.progress.removalUnconfirmed')))
+
+function refillReason(team: FleetTeamTeam) {
+  const progress = team.rotationProgress || motherFor(team)?.rotationProgress
+  if (progress?.status !== 'partial' || !progress.startedAt || !progress.endedAt)
+    return ''
+  return failureMessages.value.get([progress.startedAt, progress.endedAt].join('/')) || ''
+}
+
 function handleTableClick(event: MouseEvent) {
   const target = event.target
   if (!(target instanceof Element))
     return
-  if (target.closest('button, a, input, select, textarea, label, [role="menu"]'))
+  if (target.closest('button, a, input, select, textarea, label, [role="checkbox"], [role="menu"]'))
     return
   const row = target.closest('tbody tr')
   if (!row?.parentElement)
@@ -285,6 +297,18 @@ function handleRecover(payload: Parameters<typeof recoverTeam>[0]) {
 
       <template #body>
         <div class="flex h-full min-h-0 flex-col">
+          <div class="mb-3 flex flex-wrap items-center gap-3">
+            <ZButton variant="plain" :disabled="actionBusy || loading || !filteredTeams.length" @click="toggleFiltered">
+              {{ allChecked ? t('fleetTeams.detail.clearSelection') : t('fleetTeams.detail.selectFiltered', { count: filteredTeams.length }) }}
+            </ZButton>
+            <span class="text-z-xs text-z-text-secondary">{{ t('fleetTeams.detail.checkedTeams', { count: checkedTeams.length }) }}</span>
+            <ZButton type="danger" variant="plain" :disabled="!checkedTeams.length || actionBusy || loading" @click="requestDeleteTeam()">
+              <template #icon>
+                <Trash2 class="size-4" />
+              </template>
+              {{ t('fleetTeams.detail.deleteSelected') }}
+            </ZButton>
+          </div>
           <div class="min-h-0 flex-1">
             <ZTable
               class="min-h-0"
@@ -295,6 +319,23 @@ function handleRecover(payload: Parameters<typeof recoverTeam>[0]) {
               row-class-name="cursor-pointer"
               @click="handleTableClick"
             >
+              <template #header-selection>
+                <ZCheckbox
+                  :model-value="allChecked"
+                  :indeterminate="checkedTeams.length > 0 && !allChecked"
+                  :disabled="actionBusy || loading || !filteredTeams.length"
+                  :aria-label="t('fleetTeams.detail.selectFiltered', { count: filteredTeams.length })"
+                  @update:model-value="toggleFiltered"
+                />
+              </template>
+              <template #selection="{ row }">
+                <ZCheckbox
+                  :model-value="checkedIds.has(row.id)"
+                  :disabled="actionBusy || loading"
+                  :aria-label="t('fleetTeams.detail.selectTeam', { name: teamName(row) })"
+                  @update:model-value="toggleTeam(row.id)"
+                />
+              </template>
               <template #identity="{ row }">
                 <div class="flex min-w-0 items-center gap-3">
                   <span class="grid size-8 shrink-0 place-items-center rounded-z bg-z-primary-container text-z-primary-on-container">
@@ -318,7 +359,7 @@ function handleRecover(payload: Parameters<typeof recoverTeam>[0]) {
                 <TeamOwnerCell :team="row" :mother="motherFor(row)" />
               </template>
               <template #status="{ row }">
-                <TeamStatusTags :team="row" :mother="motherFor(row)" :management-invalid="!!teamManagementIssue(row)" />
+                <TeamStatusTags :team="row" :now="now" :mother="motherFor(row)" :management-invalid="!!teamManagementIssue(row)" />
               </template>
               <template #seats="{ row }">
                 <TeamSeatCell :team="row" />
@@ -356,7 +397,7 @@ function handleRecover(payload: Parameters<typeof recoverTeam>[0]) {
                   {{ t('fleetTeams.jobs.skipped') }}
                 </ZTag>
                 <span v-else-if="teamManagementIssue(row)">—</span>
-                <TeamRefillProgressCell v-else :progress="row.rotationProgress || motherFor(row)?.rotationProgress" />
+                <TeamRefillProgressCell v-else :reason="refillReason(row)" :progress="row.rotationProgress || motherFor(row)?.rotationProgress" />
               </template>
               <template #actions="{ row }">
                 <TeamRowActions
@@ -398,10 +439,13 @@ function handleRecover(payload: Parameters<typeof recoverTeam>[0]) {
       v-if="selectedTeam"
       v-model="detailOpen"
       :team="selectedTeam"
+      :refill-reason="refillReason(selectedTeam)"
+      :now="now"
       :management-invalid="!!teamManagementIssue(selectedTeam)"
       :mother="selectedMother"
       :children="children"
-      :busy="actionBusy"
+      :loading="detailLoading"
+      :busy="actionBusy || detailLoading"
       @sync="handleDetailSync"
       @check="handleDetailCheck"
       @promote="handleDetailPromote"
@@ -503,10 +547,13 @@ function handleRecover(payload: Parameters<typeof recoverTeam>[0]) {
       @confirm="confirmDeleteTeam"
     >
       <p class="m-0">
-        {{ t('fleetTeams.confirm.deleteBody', {
-          name: pendingDeleteTeam ? teamName(pendingDeleteTeam) : '—',
-        }) }}
+        {{ t('fleetTeams.confirm.deleteMany', { count: pendingDeleteTeams.length }) }}
       </p>
+      <ul class="my-2 max-h-48 overflow-y-auto pl-5 text-z-sm">
+        <li v-for="team in pendingDeleteTeams" :key="team.id">
+          {{ teamName(team) }}
+        </li>
+      </ul>
       <p class="mt-3 mb-0 text-z-sm text-z-text-tertiary">
         {{ t('fleetTeams.confirm.deleteDetail') }}
       </p>

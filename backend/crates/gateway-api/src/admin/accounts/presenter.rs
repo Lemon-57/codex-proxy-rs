@@ -279,6 +279,13 @@ pub(super) fn account_quota_view(
         if value.kind.requires_probe() && until <= now {
             return "等待探测成功".to_owned();
         }
+        if value.kind == gateway_core::account::AccountCooldownKind::RetryAfter {
+            let seconds = (until - now).num_milliseconds().saturating_add(999) / 1000;
+            return format!(
+                "上游 Retry-After，剩余 {seconds} 秒，{} 恢复",
+                time.datetime(&until)
+            );
+        }
         let minutes = (until - now).num_seconds().saturating_add(30) / 60;
         match minutes {
             ..1 => time.datetime(&until),

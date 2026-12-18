@@ -1,6 +1,6 @@
 //! 一个网关：Free 池、Team 成员与母号都是网关账号，用分组区分角色。
 //!
-//! - Free 池：Free 池分组（默认 `ChatGPT Image`）里的 Free 账号，补位只从这里取人；
+//! - Free 池：GPT Free 分组里的 Free 账号，补位只从这里取人；
 //! - Team 成员（含被设为所有者的管理员）：Team 成员分组（默认 `GPT Pro`）里、工作区为该 Team 的账号；
 //! - 母号：母号分组（默认 `ChatGPT Team`，不存在时创建）里、工作区为该 Team 的所有者账号。
 //!
@@ -9,7 +9,7 @@
 //! 本地子号记录只是 Team 关系与登录资料的缓存：登录资料取自网关账号备注，令牌以网关为准；
 //! 交给网关的 RT 本地不再保存也不再刷新。
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 use serde_json::{Value, json};
@@ -24,7 +24,8 @@ mod json {
     pub(crate) use crate::json::*;
 }
 
-pub(crate) const POOL_GROUP_NAME: &str = gateway_fleet_kit::POOL_GROUP_NAME;
+pub(crate) const POOL_GROUP_NAME: &str = gateway_fleet_kit::FREE_GROUP_NAME;
+const IMAGE_GROUP_NAME: &str = gateway_fleet_kit::IMAGE_GROUP_NAME;
 pub(crate) const MEMBER_GROUP_NAME: &str = "GPT Pro";
 pub(crate) const MOTHER_GROUP_NAME: &str = "ChatGPT Team";
 const MOTHER_GROUP_COLOR: &str = "#2563EBFF";
@@ -212,6 +213,29 @@ async fn admin(
     ))
 }
 
+pub(crate) async fn overload_expiries(ctx: &Ctx) -> Result<Value, Value> {
+    let data = admin(
+        ctx,
+        "GET",
+        "/api/admin/accounts/overload-expiries",
+        None,
+        ADMIN_TIMEOUT,
+    )
+    .await?;
+    if !data.as_object().is_some_and(|entries| {
+        entries
+            .iter()
+            .all(|(id, at)| !id.is_empty() && at.as_str().and_then(json::parse_ms).is_some())
+    }) {
+        return Err(json::fail(
+            502,
+            "overload_history_invalid",
+            "网关过载记录格式异常",
+        ));
+    }
+    Ok(data)
+}
+
 async fn host_account_call(ctx: &Ctx, method: &str, account_id: &str) -> Result<Value, Value> {
     let payload = serde_json::to_vec(&json!({ "account_id": account_id }))
         .map_err(|_| json::fail(500, "gateway_request_invalid", "账号请求编码失败"))?;
@@ -371,6 +395,21 @@ fn distinct_groups(groups: &Groups) -> bool {
 }
 
 /// 解析三个角色分组并把解析结果写回设置；`create_mother` 为真时母号分组不存在就新建
+pub(crate) async fn image_group(ctx: &Ctx) -> Result<GroupRef, Value> {
+    let options = rs::load_group_options(ctx)
+        .await
+        .map_err(|(code, message)| json::fail(502, &code, &message))?;
+    pick_group(&options, None, IMAGE_GROUP_NAME)
+        .map_err(|message| json::fail(409, "gateway_group_invalid", &message))?
+        .ok_or_else(|| {
+            json::fail(
+                409,
+                "gateway_image_missing",
+                "未找到 ChatGPT Image 回收分组",
+            )
+        })
+}
+
 pub(crate) async fn resolve_groups(
     ctx: &Ctx,
     st: &mut State,
@@ -381,19 +420,16 @@ pub(crate) async fn resolve_groups(
         .await
         .map_err(|(code, message)| json::fail(502, &code, &message))?;
     let invalid = |message: String| json::fail(409, "gateway_group_invalid", &message);
-    let pool = pick_group(
-        &options,
-        group_id_of(json::at(&settings, "poolGroupId")),
-        POOL_GROUP_NAME,
-    )
-    .map_err(invalid)?
-    .ok_or_else(|| {
-        json::fail(
-            409,
-            "gateway_pool_group_missing",
-            &format!("网关里没有 {POOL_GROUP_NAME} 分组，Free 池不可用"),
-        )
-    })?;
+    // 老版本缓存的 poolGroupId 可能仍指向图片组。按名称重新解析并写回。
+    let pool = pick_group(&options, None, POOL_GROUP_NAME)
+        .map_err(invalid)?
+        .ok_or_else(|| {
+            json::fail(
+                409,
+                "gateway_pool_group_missing",
+                &format!("网关里没有 {POOL_GROUP_NAME} 分组，Free 池不可用"),
+            )
+        })?;
     let member = pick_group(
         &options,
         group_id_of(json::at(&settings, "memberGroupId")),
@@ -441,7 +477,13 @@ pub(crate) async fn resolve_groups(
         member,
         mother,
     };
-    if !distinct_groups(&groups) {
+    if !distinct_groups(&groups)
+        || groups.member.name.eq_ignore_ascii_case(IMAGE_GROUP_NAME)
+        || groups
+            .mother
+            .as_ref()
+            .is_some_and(|g| g.name.eq_ignore_ascii_case(IMAGE_GROUP_NAME))
+    {
         return Err(json::fail(
             409,
             "gateway_group_conflict",
@@ -467,7 +509,11 @@ pub(crate) async fn group_overview(ctx: &Ctx, st: &mut State) -> Value {
     let describe = |key: &str, default_name: &str| -> Value {
         match pick_group(
             &options,
-            group_id_of(json::at(&settings, key)),
+            if key == "poolGroupId" {
+                None
+            } else {
+                group_id_of(json::at(&settings, key))
+            },
             default_name,
         ) {
             Ok(Some(group)) => json!({ "id": group.id, "name": group.name, "error": null }),
@@ -496,6 +542,62 @@ pub(crate) async fn group_overview(ctx: &Ctx, st: &mut State) -> Value {
 
 // ---------- 账号摘要 ----------
 
+fn quota_window(quota: &Value, seconds: u64) -> Value {
+    let mut matching = json::arr(quota, "windows").iter().filter(|window| {
+        json::flag(window, "accountWide") && window["windowSeconds"].as_u64() == Some(seconds)
+    });
+    let Some(window) = matching.next() else {
+        return Value::Null;
+    };
+    if matching.next().is_some() || json::flag(window, "stale") {
+        return Value::Null;
+    }
+    json!({
+        "usedPercent": window["usedPercent"].as_f64(),
+        "limitReached": window["limitReached"].as_bool(),
+        "resetAt": window["resetAt"].as_str(),
+    })
+}
+
+// 展示和轮换共用窗口校验，跨过重置点的旧快照失效
+pub(crate) fn current_window(summary: &Value, key: &str) -> Option<Value> {
+    let seconds = match key {
+        "5h" => 18_000,
+        "7d" => 604_800,
+        _ => return None,
+    };
+    let quota = json::at(summary, "quota");
+    let window = json::at(quota, key);
+    let refreshed = json::ms_at(quota, "refreshedAt")?;
+    let reset = json::ms_at(window, "resetAt")?;
+    let now = json::now_ms();
+    let used = window["usedPercent"].as_f64()?;
+    let reached = window["limitReached"].as_bool()?;
+    if json::flag(summary, "stale")
+        || json::flag(summary, "workspaceMismatch")
+        || refreshed > now
+        || reset <= now
+        || reset.saturating_sub(refreshed) > seconds * 1000 + 1000
+        || !(0.0..=100.0).contains(&used)
+        || reached != (used >= 100.0)
+    {
+        return None;
+    }
+    Some(json!({"remaining": 100.0 - used, "resetAt": json::iso_from_ms(reset)}))
+}
+
+pub(crate) fn exhausted_until(summary: &Value, key: &str) -> Option<String> {
+    if !summary_healthy(summary)
+        || json::flag(summary, "groupMismatch")
+        || json::s(summary, "role") != "member"
+        || json::s(summary, "status") != "quota_exhausted"
+    {
+        return None;
+    }
+    let window = current_window(summary, key)?;
+    (json::at(&window, "remaining").as_f64()? <= 0.0).then(|| json::text(&window, "resetAt"))
+}
+
 /// 记在本地记录上的网关账号摘要；不含任何凭据
 pub(crate) fn account_summary(account: &Value, role: &str) -> Value {
     let groups = json::arr(account, "groups")
@@ -506,10 +608,15 @@ pub(crate) fn account_summary(account: &Value, role: &str) -> Value {
         "accountId": json::text(account, "id"),
         "role": role,
         "groups": groups,
-        "workspaceId": json::text(account, "accountId"),
+        "workspaceId": account_workspace(account),
         "planType": json::lower_at(account, "planType"),
         "enabled": json::at(account, "enabled").as_bool() == Some(true),
         "status": json::text(account, "status"),
+        "quota": {
+            "refreshedAt": json::at(json::at(account, "quota"), "refreshedAt").as_str(),
+            "5h": quota_window(json::at(account, "quota"), 18_000),
+            "7d": quota_window(json::at(account, "quota"), 604_800),
+        },
         "errorReason": json::text(account, "errorReason"),
         "hasRefreshToken": json::at(account, "hasRefreshToken").as_bool() == Some(true),
         "checkedAt": json::now_iso(),
@@ -553,9 +660,21 @@ pub(crate) fn summary_usable(summary: &Value) -> bool {
 }
 
 /// 是否是可以拿来补位的 Free 池账号
+fn refill_source(account: &Value) -> bool {
+    let groups = json::arr(account, "groups");
+    groups
+        .iter()
+        .any(|g| json::s(g, "name").eq_ignore_ascii_case(POOL_GROUP_NAME))
+        && !groups
+            .iter()
+            .any(|g| json::s(g, "name").eq_ignore_ascii_case(IMAGE_GROUP_NAME))
+}
+
 pub(crate) fn pool_ready(child: &Value) -> bool {
     let summary = json::at(child, "gateway");
-    json::s(summary, "role") == "pool"
+    summary_known(summary)
+        && json::s(summary, "role") == "pool"
+        && refill_source(summary)
         && json::s(summary, "planType") == "free"
         && summary_usable(summary)
         && !summary_banned(summary)
@@ -682,16 +801,37 @@ pub(crate) async fn sync_pool(ctx: &Ctx, st: &mut State) -> Value {
         Err(error) => return error,
     };
     let mut seen = HashSet::new();
+    let mut duplicates = HashSet::new();
+    for account in &accounts {
+        let email = json::lower_at(account, "email");
+        if !email.is_empty() && !seen.insert(email.clone()) {
+            duplicates.insert(email);
+        }
+    }
+    for child in &mut st.children {
+        if duplicates.contains(&json::lower_at(child, "email")) {
+            json::set(
+                child,
+                "gateway",
+                stale_summary(&Value::Null, "同邮箱存在多个网关账号"),
+            );
+        }
+    }
+    seen.clear();
     let mut adopted = 0_usize;
     let mut updated = 0_usize;
     let mut without_login = 0_usize;
     let mut ready = 0_usize;
     for account in &accounts {
         let email = json::lower_at(account, "email");
-        if email.is_empty() || !seen.insert(email.clone()) {
+        if email.is_empty() || duplicates.contains(&email) || !seen.insert(email.clone()) {
             continue;
         }
-        let role = pool_account_role(st, account);
+        let role = if refill_source(account) {
+            pool_account_role(st, account)
+        } else {
+            "other"
+        };
         let summary = checked_account_summary(ctx, account, role).await;
         if role == "pool"
             && json::s(&summary, "planType") == "free"
@@ -744,6 +884,7 @@ pub(crate) async fn sync_pool(ctx: &Ctx, st: &mut State) -> Value {
         "status": 200,
         "poolGroup": groups.pool.name,
         "accounts": seen.len(),
+        "ambiguous": duplicates.len(),
         "ready": ready,
         "adopted": adopted,
         "updated": updated,
@@ -856,6 +997,11 @@ fn role_for(account: &Value, groups: Option<&Groups>, workspace: &str) -> &'stat
     } else if in_group(account, &groups.member.id) && json::text(account, "accountId") == workspace
     {
         "member"
+    } else if json::arr(account, "groups")
+        .iter()
+        .any(|group| json::s(group, "name").eq_ignore_ascii_case(IMAGE_GROUP_NAME))
+    {
+        "image"
     } else if in_group(account, &groups.pool.id) {
         "pool"
     } else {
@@ -892,6 +1038,9 @@ fn store_member_token(child: &mut Value, workspace: &str, token: &str, expires_a
 /// 一个 Team 开始任何上游操作之前调用：母号、管理员与成员的令牌和封禁状态以网关为准。
 /// 网关判定封禁的成员记为封禁（证据来源为网关）
 pub(crate) async fn hydrate_team(ctx: &Ctx, st: &mut State, mother_id: &str) -> Value {
+    if st.mother(mother_id).is_some_and(managers::needs_ban_review) {
+        return managers::review_required();
+    }
     let Some((workspace, team, mother_email)) = mother_workspace(st, mother_id) else {
         return json::fail(400, "workspace_id_required", "Team 缺少工作区 ID");
     };
@@ -901,7 +1050,7 @@ pub(crate) async fn hydrate_team(ctx: &Ctx, st: &mut State, mother_id: &str) -> 
     let mut banned = Vec::new();
     let mut warnings = Vec::new();
 
-    if !mother_email.is_empty() {
+    if !mother_email.is_empty() && !st.mother(mother_id).is_some_and(managers::mother_is_banned) {
         match accounts_by_email(ctx, &mother_email).await {
             Ok(found) => {
                 if let Some(account) = team_account(&found, &workspace) {
@@ -915,17 +1064,13 @@ pub(crate) async fn hydrate_team(ctx: &Ctx, st: &mut State, mother_id: &str) -> 
                     let account_id = json::text(account, "id");
                     let mother_banned = summary_banned(&summary);
                     let usable = summary_usable(&summary) && !mother_banned;
+                    let recorded_summary = summary.clone();
                     st.update_mother(mother_id, |mother| {
                         json::set(mother, "gateway", summary);
-                        if mother_banned {
-                            json::set(mother, "banStatus", json!("banned"));
-                            json::set(mother, "recoveryBlocked", json!("account_banned"));
-                            json::set(mother, "banReason", json!(BAN_MESSAGE));
-                            if !json::truthy(json::at(mother, "bannedAt")) {
-                                json::set(mother, "bannedAt", json!(json::now_iso()));
-                            }
-                        }
                     });
+                    if mother_banned {
+                        sync::mark_mother_banned(st, mother_id, "gateway", &recorded_summary);
+                    }
                     if usable
                         && let Some((token, expires_at)) =
                             hydrate_team_token(ctx, &account_id, &workspace).await
@@ -1004,7 +1149,7 @@ pub(crate) async fn hydrate_team(ctx: &Ctx, st: &mut State, mother_id: &str) -> 
             }
         };
         checked = checked.saturating_add(1);
-        let account = team_account(&found, &workspace).or_else(|| found.first());
+        let account = found.first();
         let Some(account) = account else {
             if let Some(child_id) = &child_id {
                 st.update_child(child_id, |child| {
@@ -1019,7 +1164,12 @@ pub(crate) async fn hydrate_team(ctx: &Ctx, st: &mut State, mother_id: &str) -> 
                 .await;
         let account_id = json::text(account, "id");
         let same_workspace = account_workspace(account) == workspace;
-        let usable = summary_usable(&summary) && !summary_banned(&summary);
+        let usable = summary_usable(&summary)
+            && !summary_banned(&summary)
+            && !child_id
+                .as_ref()
+                .and_then(|id| st.child(id))
+                .is_some_and(sync::child_is_banned);
         if summary_banned(&summary)
             && let Some(child_id) = &child_id
         {
@@ -1154,12 +1304,13 @@ pub(crate) async fn reconcile_roster(
                 };
                 let role = role_for(account, groups.as_ref(), &workspace);
                 let mut summary = checked_account_summary(ctx, account, role).await;
-                if let Some(target) = target {
-                    if !in_group(account, &target.id)
-                        || json::arr(account, "groups").len() != 1
-                        || account_workspace(account) != workspace
-                        || !team_plan(json::s(account, "planType"))
-                    {
+                if workspace.is_empty()
+                    || account_workspace(account) != workspace
+                    || !team_plan(json::s(account, "planType"))
+                {
+                    json::set(&mut summary, "workspaceMismatch", json!(true));
+                } else if let Some(target) = target {
+                    if !in_group(account, &target.id) || json::arr(account, "groups").len() != 1 {
                         json::set(&mut summary, "groupMismatch", json!(true));
                         if !summary_banned(&summary)
                             && (email != primary
@@ -1206,11 +1357,13 @@ pub(crate) async fn reconcile_roster(
     });
 }
 
-fn refreshed_account_role(st: &State, account: &Value, workspace: &str) -> &'static str {
-    let gateway_settings = json::at(&st.settings, "gateway");
+fn refreshed_account_role(
+    gateway_settings: &Value,
+    account: &Value,
+    workspace: &str,
+) -> &'static str {
     let mother_group = json::text(gateway_settings, "motherGroupId");
     let member_group = json::text(gateway_settings, "memberGroupId");
-    let pool_group = json::text(gateway_settings, "poolGroupId");
     let group_named = |expected: &str| {
         json::arr(account, "groups").iter().any(|group| {
             json::text(group, "name")
@@ -1229,13 +1382,291 @@ fn refreshed_account_role(st: &State, account: &Value, workspace: &str) -> &'sta
             || (member_group.is_empty() && group_named(MEMBER_GROUP_NAME)))
     {
         "member"
-    } else if (!pool_group.is_empty() && in_group(account, &pool_group))
-        || (pool_group.is_empty() && group_named(POOL_GROUP_NAME))
-    {
+    } else if group_named(IMAGE_GROUP_NAME) {
+        "image"
+    } else if group_named(POOL_GROUP_NAME) {
         "pool"
     } else {
         "other"
     }
+}
+
+// 只缓存本次名单需要的无凭据摘要，任务轮询共享短期结果
+pub(crate) struct TeamDirectory {
+    observed: std::time::Instant,
+    settings: Value,
+    entries: HashMap<String, Value>,
+}
+
+async fn read_directory(
+    ctx: &Ctx,
+    settings: &Value,
+    emails: HashSet<String>,
+) -> Result<TeamDirectory, Value> {
+    const STATUS_PAGE_SIZE: usize = 200;
+    let mut entries = emails
+        .into_iter()
+        .map(|email| (email, Value::Null))
+        .collect::<HashMap<_, _>>();
+    let mut ids = HashSet::new();
+    let mut expected = None;
+    let incomplete = || json::fail(502, "directory_incomplete", "网关账号目录未完整读回");
+    for page in 1..=ACCOUNT_PAGES {
+        let data = admin(
+            ctx,
+            "GET",
+            &format!(
+                "/api/admin/accounts/status-page?provider=openai&page={page}&pageSize={STATUS_PAGE_SIZE}"
+            ),
+            None,
+            ADMIN_TIMEOUT,
+        )
+        .await?;
+        let rows = json::at(&data, "items").as_array().ok_or_else(incomplete)?;
+        let total = json::at(json::at(&data, "page"), "total")
+            .as_u64()
+            .ok_or_else(incomplete)?;
+        if expected.replace(total).is_some_and(|old| old != total) {
+            return Err(incomplete());
+        }
+        for account in rows {
+            let id = json::text(account, "id");
+            if id.is_empty() || !ids.insert(id) {
+                return Err(incomplete());
+            }
+            let email = json::lower_at(account, "email");
+            let Some(slot) = entries.get_mut(&email) else {
+                continue;
+            };
+            if !slot.is_null() {
+                *slot = stale_summary(&Value::Null, "同邮箱存在多个网关账号");
+                continue;
+            }
+            let role = refreshed_account_role(settings, account, &account_workspace(account));
+            *slot = checked_account_summary(ctx, account, role).await;
+        }
+        if u64::try_from(ids.len()).ok() == Some(total) {
+            return Ok(TeamDirectory {
+                observed: std::time::Instant::now(),
+                settings: settings.clone(),
+                entries,
+            });
+        }
+        if rows.len() < STATUS_PAGE_SIZE {
+            return Err(incomplete());
+        }
+    }
+    Err(incomplete())
+}
+
+fn project_account(
+    row: &mut Value,
+    workspace: &str,
+    expected_role: &str,
+    directory: Option<&TeamDirectory>,
+) {
+    let email = json::lower_at(row, "email");
+    let summary = match directory.and_then(|data| data.entries.get(&email)) {
+        None => stale_summary(&Value::Null, "网关账号待核实"),
+        Some(Value::Null) => absent_summary(&Value::Null),
+        Some(value) => {
+            let mut summary = value.clone();
+            if !json::flag(value, "stale") {
+                let plan = json::s(value, "planType");
+                let different = workspace.is_empty()
+                    || json::s(value, "workspaceId") != workspace
+                    || (!plan.is_empty() && !team_plan(plan));
+                if different {
+                    json::set(&mut summary, "workspaceMismatch", json!(true));
+                } else if !expected_role.is_empty()
+                    && (json::s(value, "role") != expected_role
+                        || json::arr(value, "groups").len() != 1)
+                {
+                    json::set(&mut summary, "groupMismatch", json!(true));
+                }
+            }
+            summary
+        }
+    };
+    let public = model::public_gateway(&summary);
+    let authorization = json::at(row, "authorizationResult");
+    let recovered = json::s(authorization, "status") == "success"
+        && summary_healthy(&summary)
+        && !json::flag(&summary, "groupMismatch")
+        && !json::flag(&summary, "workspaceMismatch")
+        && json::s(authorization, "verifiedAccountId") == json::s(&summary, "accountId")
+        && json::s(authorization, "verifiedEmail") == email
+        && json::int(authorization, "finishedAt").is_some_and(|finished| {
+            finished
+                > json::ms_at(row, "banConfirmedAt")
+                    .or_else(|| json::ms_at(row, "bannedAt"))
+                    .unwrap_or(0)
+                && json::ms_at(&summary, "checkedAt").is_some_and(|checked| checked >= finished)
+        });
+    json::set(row, "recoveryVerified", json!(recovered));
+    if !matches!(json::s(&summary, "role"), "missing" | "deleted") {
+        for key in ["quota5h", "quota7d"] {
+            json::set(
+                row,
+                key,
+                json::at(json::at(&public, key), "remaining").clone(),
+            );
+        }
+        json::del(row, "quotaSnapshot");
+        json::set(
+            row,
+            "quotaUpdatedAt",
+            json::at(&public, "quotaRefreshedAt").clone(),
+        );
+    }
+    json::set(row, "gateway", public);
+}
+
+pub(crate) async fn project_directory(ctx: &Ctx, view: &mut Value, polling: bool) {
+    let mothers = json::arr(view, "mothers");
+    if mothers.is_empty() {
+        for team in json::array_at(view, "teams") {
+            json::del(team, "_memberFacts");
+        }
+        return;
+    }
+    let mut emails: HashSet<_> = mothers
+        .iter()
+        .map(|row| json::lower_at(row, "email"))
+        .collect();
+    for team in json::arr(view, "teams") {
+        if let Some(members) = team.get("memberEmails").and_then(Value::as_array) {
+            emails.extend(members.iter().filter_map(Value::as_str).map(json::lower));
+        } else {
+            emails.extend(
+                json::arr(team, "currentAccounts")
+                    .iter()
+                    .map(|row| json::lower_at(row, "email")),
+            );
+        }
+    }
+    emails.remove("");
+    let settings = json::at(json::at(view, "settings"), "gateway");
+    let requested = std::time::Instant::now();
+    let mut cache = ctx.directory.lock().await;
+    let reuse = cache.as_ref().is_some_and(|data| {
+        (data.observed >= requested
+            || (polling && data.observed.elapsed() < Duration::from_secs(30)))
+            && &data.settings == settings
+            && emails.iter().all(|email| data.entries.contains_key(email))
+    });
+    if !reuse {
+        *cache = tokio::time::timeout(
+            Duration::from_secs(8),
+            read_directory(ctx, settings, emails),
+        )
+        .await
+        .ok()
+        .and_then(Result::ok);
+    }
+    let mut workspaces = HashMap::new();
+    let mut names = HashMap::new();
+    for mother in json::array_at(view, "mothers") {
+        let workspace = json::text(mother, "accountId");
+        let email = json::lower_at(mother, "email");
+        project_account(mother, &workspace, "mother", cache.as_ref());
+        let name = model::team_display_name(mother);
+        if !workspace.is_empty() && !name.is_empty() {
+            names.insert(workspace.clone(), name);
+        }
+        workspaces.insert(
+            json::text(mother, "id"),
+            (workspace, email, display_banned(mother)),
+        );
+    }
+    for team in json::array_at(view, "teams") {
+        let mut facts = json::del(team, "_memberFacts").unwrap_or(Value::Null);
+        let Some((workspace, owner, owner_banned)) = workspaces.get(json::s(team, "id")) else {
+            continue;
+        };
+        let Some(rows) = facts.as_array_mut().or_else(|| {
+            team.get_mut("currentAccounts")
+                .and_then(Value::as_array_mut)
+        }) else {
+            continue;
+        };
+        let mut total = 0;
+        let mut banned = 0;
+        let mut mismatches = 0;
+        for row in rows {
+            let invite = json::s(row, "status") == "invite_pending";
+            let email = json::lower_at(row, "email");
+            let is_owner = !email.is_empty() && &email == owner;
+            let role = if invite {
+                ""
+            } else if is_owner {
+                "mother"
+            } else {
+                "member"
+            };
+            project_account(row, workspace, role, cache.as_ref());
+            if invite {
+                continue;
+            }
+            total += 1;
+            let is_banned = if is_owner {
+                *owner_banned
+            } else {
+                display_banned(row)
+            };
+            if is_banned {
+                banned += 1;
+            }
+            let gateway = json::at(row, "gateway");
+            if json::flag(gateway, "workspaceMismatch") {
+                if let Some(name) = names.get(json::s(gateway, "workspaceId")) {
+                    json::object_at(row, "gateway").insert("workspaceName".to_owned(), json!(name));
+                }
+            } else if json::flag(gateway, "groupMismatch") {
+                mismatches += 1;
+            }
+        }
+        json::set(
+            team,
+            "memberSummary",
+            json!({"total":total,"banned":banned,"groupMismatch":mismatches}),
+        );
+    }
+}
+
+fn display_banned(record: &Value) -> bool {
+    let gateway = json::at(record, "gateway");
+    !json::flag(gateway, "stale")
+        && (summary_banned(gateway)
+            || (managers::mother_is_banned(record)
+                && !json::flag(record, "recoveryVerified")
+                && !json::flag(gateway, "healthy")))
+}
+
+pub(crate) async fn refresh_mother_summary(ctx: &Ctx, st: &mut State, mother_id: &str) {
+    let Some((workspace, _, email)) = mother_workspace(st, mother_id) else {
+        return;
+    };
+    let summary = if email.is_empty() {
+        stale_summary(&Value::Null, "母号邮箱待核实")
+    } else {
+        match accounts_by_email(ctx, &email).await {
+            Ok(found) => match found.as_slice() {
+                [] => absent_summary(&Value::Null),
+                [account] => {
+                    let role = refreshed_account_role(
+                        json::at(&st.settings, "gateway"),
+                        account,
+                        &workspace,
+                    );
+                    checked_account_summary(ctx, account, role).await
+                }
+                _ => stale_summary(&Value::Null, "同邮箱存在多个网关账号"),
+            },
+            Err(_) => stale_summary(&Value::Null, "网关账号待核实"),
+        }
+    };
+    st.update_mother(mother_id, |mother| json::set(mother, "gateway", summary));
 }
 
 /// 手动移出前只刷新一个子号的网关摘要；查询失败按 stale 规则保留旧摘要
@@ -1287,9 +1718,8 @@ pub(crate) async fn refresh_child_summary(
             return result;
         }
     };
-    let summary = if let Some(account) = team_account(&found, &workspace).or_else(|| found.first())
-    {
-        let role = refreshed_account_role(st, account, &workspace);
+    let summary = if let Some(account) = found.first() {
+        let role = refreshed_account_role(json::at(&st.settings, "gateway"), account, &workspace);
         checked_account_summary(ctx, account, role).await
     } else {
         let previous = json::at(&child, "gateway").clone();
@@ -1680,6 +2110,27 @@ pub(crate) fn team_plan(plan: &str) -> bool {
     plan == "team" || plan.contains("business") || plan.contains("enterprise") || plan == "edu"
 }
 
+fn member_configuration_matches(account: &Value, schedule: &Value) -> bool {
+    json::at(account, "enabled").as_bool() == Some(true)
+        && json::int(account, "concurrencyLimit")
+            == Some(json::int(schedule, "concurrencyLimit").unwrap_or(5))
+        && json::int(account, "weight") == Some(json::int(schedule, "weight").unwrap_or(1))
+}
+
+/// 补位结果以 RS 当前读回为准。成员名单和工作区校验由实际操作流程单独处理。
+pub(crate) fn refill_verified(account: &Value, settings: &Value) -> bool {
+    let [group] = json::arr(account, "groups") else {
+        return false;
+    };
+    json::s(account, "planType")
+        .trim()
+        .eq_ignore_ascii_case("team")
+        && json::s(group, "name")
+            .trim()
+            .eq_ignore_ascii_case(MEMBER_GROUP_NAME)
+        && member_configuration_matches(account, json::at(settings, "member"))
+}
+
 fn member_profile_matches(
     account: &Value,
     email: &str,
@@ -1688,11 +2139,8 @@ fn member_profile_matches(
 ) -> bool {
     json::arr(account, "groups").len() == 1
         && in_group(account, &group.id)
-        && json::at(account, "enabled").as_bool() == Some(true)
         && json::text(account, "name").eq_ignore_ascii_case(email.trim())
-        && json::int(account, "concurrencyLimit")
-            == Some(json::int(schedule, "concurrencyLimit").unwrap_or(5))
-        && json::int(account, "weight") == Some(json::int(schedule, "weight").unwrap_or(1))
+        && member_configuration_matches(account, schedule)
 }
 
 /// 成员拿到 Team 凭据后写入网关：已有网关账号（通常是 Free 池账号）就把凭据换成该 Team 工作区、
@@ -2119,17 +2567,18 @@ async fn returned_account_state(
         return Err(json::fail(
             502,
             "gateway_release_unconfirmed",
-            "网关账号回到 Free 池后已不存在",
+            "网关账号回到 ChatGPT Image 后已不存在",
         ));
     };
     if json::lower_at(&current, "planType") != "free"
+        || json::arr(&current, "groups").len() != 1
         || !in_group(&current, pool_id)
         || json::at(&current, "enabled").as_bool() != Some(true)
     {
         return Err(json::fail(
             502,
             "gateway_release_unconfirmed",
-            "网关账号回到 Free 池后的读回状态不符合预期",
+            "网关账号回到 ChatGPT Image 后的读回状态不符合预期",
         ));
     }
     Ok(current)
@@ -2203,29 +2652,29 @@ async fn complete_pool_return(
         .child(child_id)
         .map(|child| json::lower_at(child, "email"))
         .unwrap_or_default();
-    let groups = match resolve_groups(ctx, st, false).await {
-        Ok(groups) => groups,
+    let image = match image_group(ctx).await {
+        Ok(image) => image,
         Err(error) => {
             return release_failure(ctx, st, mother_id, child_id, false, Some(account_id), error)
                 .await;
         }
     };
-    if let Err(error) = set_groups(ctx, account_id, &[groups.pool.id.as_str()], Some(true)).await {
+    if let Err(error) = set_groups(ctx, account_id, &[image.id.as_str()], Some(true)).await {
         return settle_release_failure(ctx, st, mother_id, child_id, account_id, false, error)
             .await;
     }
-    let current = match returned_account_state(ctx, account_id, &groups.pool.id).await {
+    let current = match returned_account_state(ctx, account_id, &image.id).await {
         Ok(current) => current,
         Err(error) => {
             return settle_release_failure(ctx, st, mother_id, child_id, account_id, false, error)
                 .await;
         }
     };
-    set_child_gateway(st, child_id, account_summary(&current, "pool"));
+    set_child_gateway(st, child_id, account_summary(&current, "image"));
     clear_pending_release(st, child_id);
     st.add_history(
-        "回到 Free 池",
-        &format!("{email} 的网关账号已在个人空间，已补入 Free 池分组"),
+        "回到 ChatGPT Image",
+        &format!("{email} 的网关账号已在个人空间，已补入 ChatGPT Image 分组"),
         "success",
         &json!({}),
     );
@@ -2263,7 +2712,7 @@ async fn disable_released_account(
     let reason = {
         let trimmed = reason.trim();
         if trimmed.is_empty() {
-            "网关账号未能回到 Free 池".to_owned()
+            "网关账号未能回到 ChatGPT Image".to_owned()
         } else {
             rs::redact_message(trimmed)
         }
@@ -2284,7 +2733,7 @@ async fn disable_released_account(
 }
 
 /// 成员已从 Team 移出后处理它的网关账号：封禁的删除；
-/// 未封禁的刷新凭据，变回 Free 后回到 Free 池分组，否则停用等待重新授权
+/// 未封禁的刷新凭据，变回 Free 后回到 ChatGPT Image 分组，否则停用等待重新授权
 pub(crate) async fn release_member(
     ctx: &Ctx,
     st: &mut State,
@@ -2319,6 +2768,28 @@ pub(crate) async fn release_member(
             Ok(None) => {
                 clear_pending_release(st, child_id);
                 return json!({ "ok": true, "status": 200, "action": "absent" });
+            }
+            Ok(Some(account))
+                if json::s(&child, "retryReason") == "server_is_overloaded"
+                    && (json::s(&account, "id") != pending_account_id
+                        || json::lower_at(&account, "email")
+                            != json::lower_at(&child, "email")) =>
+            {
+                let error = json::fail(
+                    409,
+                    "image_return_identity_changed",
+                    "回收账号身份变化，未修改分组",
+                );
+                return release_failure(
+                    ctx,
+                    st,
+                    mother_id,
+                    child_id,
+                    false,
+                    Some(&pending_account_id),
+                    error,
+                )
+                .await;
             }
             Ok(Some(account)) => match pending_target_kind(st, &account, &workspace) {
                 PendingTargetKind::CurrentTeam => Some(account),
@@ -2415,8 +2886,8 @@ async fn release_member_normal(
         let error = json::fail(502, "gateway_account_invalid", "网关账号标识为空");
         return release_failure(ctx, st, mother_id, child_id, false, None, error).await;
     }
-    let groups = match resolve_groups(ctx, st, false).await {
-        Ok(groups) => groups,
+    let image = match image_group(ctx).await {
+        Ok(image) => image,
         Err(error) => {
             return release_failure(
                 ctx,
@@ -2442,7 +2913,7 @@ async fn release_member_normal(
         Ok(_) => match detail(ctx, &account_id).await {
             Ok(Some(current)) if json::lower_at(&current, "planType") == "free" => {
                 if let Err(error) =
-                    set_groups(ctx, &account_id, &[groups.pool.id.as_str()], Some(true)).await
+                    set_groups(ctx, &account_id, &[image.id.as_str()], Some(true)).await
                 {
                     return settle_release_failure(
                         ctx,
@@ -2455,8 +2926,7 @@ async fn release_member_normal(
                     )
                     .await;
                 }
-                let current = match returned_account_state(ctx, &account_id, &groups.pool.id).await
-                {
+                let current = match returned_account_state(ctx, &account_id, &image.id).await {
                     Ok(current) => current,
                     Err(error) => {
                         return settle_release_failure(
@@ -2471,11 +2941,11 @@ async fn release_member_normal(
                         .await;
                     }
                 };
-                set_child_gateway(st, child_id, account_summary(&current, "pool"));
+                set_child_gateway(st, child_id, account_summary(&current, "image"));
                 clear_pending_release(st, child_id);
                 st.add_history(
-                    "回到 Free 池",
-                    &format!("{email} 移出 {team} 后网关账号已刷新回 Free 池分组"),
+                    "回到 ChatGPT Image",
+                    &format!("{email} 移出 {team} 后网关账号已刷新回 ChatGPT Image 分组"),
                     "success",
                     &json!({}),
                 );
@@ -2503,6 +2973,23 @@ async fn release_member_normal(
         },
         Err(error) => format!("刷新网关凭据失败：{}", release_error_text(&error)),
     };
+    if json::s(&child, "retryReason") == "server_is_overloaded" {
+        let failure = json::fail(
+            409,
+            "image_return_pending",
+            &format!("{refresh_reason}，等待回到 ChatGPT Image"),
+        );
+        return release_failure(
+            ctx,
+            st,
+            mother_id,
+            child_id,
+            false,
+            Some(&account_id),
+            failure,
+        )
+        .await;
+    }
     let mut password = json::text(&child, "password");
     let mut totp = json::text(&child, "totp");
     if totp.is_empty() {
@@ -2609,13 +3096,11 @@ async fn release_member_normal(
             return settle_release_failure(ctx, st, mother_id, child_id, &account_id, false, error)
                 .await;
         }
-        if let Err(error) =
-            set_groups(ctx, &account_id, &[groups.pool.id.as_str()], Some(true)).await
-        {
+        if let Err(error) = set_groups(ctx, &account_id, &[image.id.as_str()], Some(true)).await {
             return settle_release_failure(ctx, st, mother_id, child_id, &account_id, false, error)
                 .await;
         }
-        let current = match returned_account_state(ctx, &account_id, &groups.pool.id).await {
+        let current = match returned_account_state(ctx, &account_id, &image.id).await {
             Ok(current) => current,
             Err(error) => {
                 return settle_release_failure(
@@ -2630,11 +3115,11 @@ async fn release_member_normal(
                 .await;
             }
         };
-        set_child_gateway(st, child_id, account_summary(&current, "pool"));
+        set_child_gateway(st, child_id, account_summary(&current, "image"));
         clear_pending_release(st, child_id);
         st.add_history(
-            "回到 Free 池",
-            &format!("{email} 移出 {team} 后登录个人空间并回到 Free 池分组"),
+            "回到 ChatGPT Image",
+            &format!("{email} 移出 {team} 后登录个人空间并回到 ChatGPT Image 分组"),
             "success",
             &json!({}),
         );
@@ -2769,7 +3254,10 @@ pub(crate) async fn ensure_mother_account(ctx: &Ctx, st: &mut State, mother_id: 
     if workspace.is_empty() || email.is_empty() {
         return json::fail(400, "workspace_id_required", "母号缺少邮箱或工作区 ID");
     }
-    if mother_banned(&mother) {
+    if managers::needs_ban_review(&mother) {
+        return managers::review_required();
+    }
+    if managers::mother_is_banned(&mother) {
         return json::fail(409, "mother_banned", "母号已封禁，不放入母号分组");
     }
     let groups = match resolve_groups(ctx, st, true).await {
@@ -2930,7 +3418,7 @@ pub(crate) fn management_state(st: &State, mother_id: &str) -> (bool, Vec<String
         return (false, Vec::new());
     };
     let workspace = json::text(mother, "accountId");
-    let mother_ok = !mother_banned(mother)
+    let mother_ok = !managers::identity_blocked(st, mother, mother)
         && managers::team_token_details(&json::text(mother, "accessToken"), &workspace).is_some()
         && management_summary_allowed(json::at(mother, "gateway"));
     let team = json::text(mother, "team");
@@ -2938,7 +3426,7 @@ pub(crate) fn management_state(st: &State, mother_id: &str) -> (bool, Vec<String
         .children
         .iter()
         .filter(|child| {
-            !sync::child_is_banned(child)
+            !managers::identity_blocked(st, mother, child)
                 && management_summary_allowed(json::at(child, "gateway"))
                 && model::is_child_member_of_team(child, &team)
                 && (managers::child_is_workspace_owner(child, mother)
@@ -3087,13 +3575,6 @@ pub(crate) fn pool_counts(st: &State) -> Value {
     json!({ "pool": pool, "ready": ready, "legacy": legacy })
 }
 
-fn mother_banned(mother: &Value) -> bool {
-    matches!(json::s(mother, "status"), "banned")
-        || json::s(mother, "banStatus") == "banned"
-        || json::s(mother, "accountStatus") == "banned"
-        || json::s(mother, "recoveryBlocked") == "account_banned"
-}
-
 fn sync_all_partial(pool_ok: bool, failed: usize, cancelled: bool, skipped_banned: usize) -> bool {
     !pool_ok || failed > 0 || cancelled || skipped_banned > 0
 }
@@ -3145,7 +3626,7 @@ pub(crate) async fn sync_all(ctx: &Ctx, st: &mut State, job: &Job) -> Value {
             continue;
         };
         let team = model::team_display_name(&mother);
-        if mother_banned(&mother) {
+        if managers::mother_is_banned(&mother) {
             skipped_banned = skipped_banned.saturating_add(1);
             teams.push(json!({
                 "motherId": mother_id,
@@ -3408,7 +3889,7 @@ mod tests {
     #[test]
     fn groups_resolve_by_configured_id_then_unique_default_name() {
         let options = vec![
-            json!({ "id": "g1", "name": "ChatGPT Image", "enabled": true }),
+            json!({ "id": "g1", "name": "GPT Free", "enabled": true }),
             json!({ "id": "g2", "name": "GPT Pro", "enabled": true }),
             json!({ "id": "g3", "name": "chatgpt team", "enabled": false }),
         ];
@@ -3416,17 +3897,85 @@ mod tests {
             pick_group(&options, None, POOL_GROUP_NAME).unwrap(),
             Some(GroupRef {
                 id: "g1".to_owned(),
-                name: "ChatGPT Image".to_owned()
+                name: "GPT Free".to_owned()
             })
         );
         assert!(pick_group(&options, None, MOTHER_GROUP_NAME).is_err());
         assert!(pick_group(&options, Some("missing".to_owned()), POOL_GROUP_NAME).is_err());
         assert_eq!(pick_group(&options, None, "Nothing").unwrap(), None);
         let doubled = vec![
-            json!({ "id": "a", "name": "ChatGPT Image" }),
-            json!({ "id": "b", "name": "chatgpt image" }),
+            json!({ "id": "a", "name": "GPT Free" }),
+            json!({ "id": "b", "name": "gpt free" }),
         ];
         assert!(pick_group(&doubled, None, POOL_GROUP_NAME).is_err());
+    }
+
+    #[test]
+    fn recovery_needs_fresh_gateway_confirmation_for_the_same_identity() {
+        let now = json::now_ms();
+        let email = "owner+test@example.org";
+        let summary = account_summary(
+            &json!({
+                "id":"account", "accountId":"workspace", "status":"normal", "groups":[{"name":"ChatGPT Team"}],
+                "enabled":true,"hasRefreshToken":true
+            }),
+            "mother",
+        );
+        let directory = TeamDirectory {
+            observed: std::time::Instant::now(),
+            settings: Value::Null,
+            entries: HashMap::from([(email.to_owned(), summary)]),
+        };
+        let mut owner = json!({
+            "email":email, "banStatus":"banned", "banConfirmedAt":json::iso_from_ms(now-2000),
+            "authorizationResult":{"status":"success","verifiedEmail":email,"verifiedAccountId":"account","finishedAt":now-1000}
+        });
+        project_account(&mut owner, "workspace", "mother", Some(&directory));
+        assert_eq!(owner["recoveryVerified"], true);
+        assert_eq!(owner["banStatus"], "banned");
+        project_account(&mut owner, "different", "mother", Some(&directory));
+        assert_eq!(owner["recoveryVerified"], false);
+        owner["authorizationResult"]["verifiedAccountId"] = json!("other");
+        project_account(&mut owner, "workspace", "mother", Some(&directory));
+        assert_eq!(owner["recoveryVerified"], false);
+        owner["authorizationResult"]["verifiedAccountId"] = json!("account");
+        owner["banConfirmedAt"] = json!(json::iso_from_ms(now));
+        project_account(&mut owner, "workspace", "mother", Some(&directory));
+        assert_eq!(owner["recoveryVerified"], false);
+    }
+
+    #[test]
+    fn rotation_requires_current_matching_gateway_window() {
+        let now = json::now_ms();
+        let reset = json::iso_from_ms(now + 60_000);
+        let mut account = json!({"id":"acct", "enabled":true, "hasRefreshToken":true,
+        "status":"quota_exhausted", "quota":{"refreshedAt":json::iso_from_ms(now),"windows":[
+            {"accountWide":true,"windowSeconds":18000,"usedPercent":1,"limitReached":false,"resetAt":reset},
+            {"accountWide":false,"windowSeconds":18000,"usedPercent":100,"limitReached":true,"resetAt":reset}
+        ]}});
+        let summary = account_summary(&account, "member");
+        assert_eq!(
+            model::public_gateway(&summary)["quota5h"]["remaining"],
+            99.0
+        );
+        assert!(exhausted_until(&summary, "5h").is_none());
+        account["quota"]["windows"][0]["usedPercent"] = json!(100);
+        account["quota"]["windows"][0]["limitReached"] = json!(true);
+        let mut summary = account_summary(&account, "member");
+        assert_eq!(exhausted_until(&summary, "5h"), Some(reset));
+        let mut misplaced = summary.clone();
+        misplaced["groupMismatch"] = json!(true);
+        assert!(current_window(&misplaced, "5h").is_some());
+        assert!(exhausted_until(&misplaced, "5h").is_none());
+        misplaced["workspaceMismatch"] = json!(true);
+        assert!(current_window(&misplaced, "5h").is_none());
+        assert!(exhausted_until(&summary, "7d").is_none());
+        summary["status"] = json!("normal");
+        assert!(exhausted_until(&summary, "5h").is_none());
+        summary["status"] = json!("quota_exhausted");
+        summary["quota"]["5h"]["resetAt"] = json!(json::iso_from_ms(now - 1));
+        assert!(exhausted_until(&summary, "5h").is_none());
+        assert!(model::public_gateway(&summary)["quota5h"].is_null());
     }
 
     #[test]
@@ -3434,10 +3983,15 @@ mod tests {
         let account = json!({
             "id": "acct_1", "email": "a@b.c", "accountId": "ws_personal", "planType": "Free",
             "enabled": true, "status": "normal", "hasRefreshToken": true,
-            "groups": [{ "id": "g1", "name": "ChatGPT Image" }],
+            "groups": [{ "id": "g1", "name": "GPT Free" }],
         });
         let mut child = json!({ "gateway": account_summary(&account, "pool") });
         assert!(pool_ready(&child));
+        let mut returned = child.clone();
+        returned["gateway"]["groups"] = json!([{"name":"ChatGPT Image"}]);
+        assert!(!pool_ready(&returned));
+        returned["gateway"]["groups"] = json!([{"name":"GPT Free"},{"name":"ChatGPT Image"}]);
+        assert!(!pool_ready(&returned));
         child["gateway"]["status"] = json!("error");
         assert!(!pool_ready(&child));
         child["gateway"]["status"] = json!("quota_exhausted");
@@ -4113,7 +4667,7 @@ mod tests {
         let groups = Groups {
             pool: GroupRef {
                 id: "p".to_owned(),
-                name: "ChatGPT Image".to_owned(),
+                name: "GPT Free".to_owned(),
             },
             member: GroupRef {
                 id: "m".to_owned(),

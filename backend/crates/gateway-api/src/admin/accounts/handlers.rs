@@ -16,6 +16,12 @@ where
         .merge(super::import_tasks::router::<S>())
         .merge(super::egress::router::<S>())
         .route("/api/admin/accounts", get(list_accounts::<S>))
+        .route("/api/admin/accounts/status-page", get(status_page::<S>))
+        .route(
+            "/api/admin/accounts/overload-expiries",
+            get(overload_expiries::<S>),
+        )
+        .route("/api/admin/accounts/reauth-page", get(reauth_page::<S>))
         .route(
             "/api/admin/accounts/diagnostic",
             post(diagnose_account::<S>),
@@ -157,6 +163,123 @@ where
         .await
         .map_err(map_service_error)?;
     let data = account_page_data(result, page, page_size, Utc::now(), time);
+    Ok(AdminResponse::new(StatusCode::OK, AdminEnvelope::ok(data)))
+}
+
+fn require_fleet(auth: &AdminAuth) -> Result<(), AdminError> {
+    use gateway_admin::model::auth::AdminPrincipal;
+    if !matches!(&auth.context().principal, AdminPrincipal::Plugin { instance_id } if instance_id == "fleet")
+    {
+        return Err(AdminError::forbidden());
+    }
+    Ok(())
+}
+
+async fn overload_expiries<S>(
+    auth: AdminAuth,
+    State(state): State<S>,
+) -> Result<impl IntoResponse, AdminError>
+where
+    S: SessionState + Send + Sync,
+{
+    require_fleet(&auth)?;
+    let expiries = state
+        .admin_services()
+        .accounts()
+        .overload_expiries()
+        .await
+        .map_err(map_service_error)?;
+    Ok(AdminResponse::new(
+        StatusCode::OK,
+        AdminEnvelope::ok(expiries),
+    ))
+}
+
+// 仅原生 Fleet 可读取备注以核对资料，外部页面只拿到 notesValid
+async fn reauth_page<S>(
+    auth: AdminAuth,
+    State(state): State<S>,
+    AdminQuery(query): AdminQuery<ListQuery>,
+) -> Result<impl IntoResponse, AdminError>
+where
+    S: SessionState + Send + Sync,
+{
+    require_fleet(&auth)?;
+    let time = crate::time::TimePresenter::new(state.admin_services().timezone());
+    let command = query.validate().map_err(map_wire_error)?;
+    let page = command.page;
+    let page_size = u32::from(command.page_size.get());
+    let (directory, last_used) = state
+        .admin_services()
+        .accounts()
+        .reauth_page(command)
+        .await
+        .map_err(map_service_error)?;
+    let now = Utc::now();
+    let items = directory.items.into_iter().map(|item| {
+        let account = item.account;
+        let used = last_used.get(&account.id);
+        serde_json::json!({
+            "id": account.id,
+            "name": account.name,
+            "provider": account.provider_kind.as_str(),
+            "authenticationKind": account.authentication_kind,
+            "email": account.email,
+            "notes": account.notes,
+            "supplier": account.supplier,
+            "enabled": account.enabled,
+            "planType": account.plan_type,
+            "status": item.projection.status.as_str(),
+            "errorReason": item.projection.error_reason.map(|reason| reason.as_str()),
+            "groups": account.groups.into_iter().map(AccountGroupRefView::from).collect::<Vec<_>>(),
+            "outboundProxyEndpoint": account.outbound_proxy.as_ref().map(|proxy| proxy.endpoint()),
+            "accessTokenExpiresAt": account.access_token_expires_at.map(|at| time.rfc3339(&at)),
+            "manualExpiresAt": account.manual_expires_at.map(|at| time.rfc3339(&at)),
+            "manualExpiresAtDisplay": account.manual_expires_at.map(|at| time.datetime(&at)),
+            "capacity": {"usedSlots": item.capacity.used_slots},
+            "usage": {
+                "lastUsedAt": used.map(|at| time.rfc3339(at)),
+                "lastUsedAtDisplay": used.map(|at| time.relative(*at,now)),
+                "lastUsedAtFullDisplay": used.map(|at| time.datetime(at)),
+            }
+        })
+    }).collect::<Vec<_>>();
+    let data = serde_json::json!({"items":items,"page":{"page":page,"pageSize":page_size,"total":directory.total}});
+    Ok(AdminResponse::new(StatusCode::OK, AdminEnvelope::ok(data)))
+}
+
+async fn status_page<S>(
+    _auth: AdminAuth,
+    State(state): State<S>,
+    AdminQuery(query): AdminQuery<ListQuery>,
+) -> Result<impl IntoResponse, AdminError>
+where
+    S: SessionState + Send + Sync,
+{
+    let time = crate::time::TimePresenter::new(state.admin_services().timezone());
+    let command = query.validate().map_err(map_wire_error)?;
+    let page = command.page;
+    let page_size = u32::from(command.page_size.get());
+    let (directory, quotas) = state
+        .admin_services()
+        .accounts()
+        .status_page(command)
+        .await
+        .map_err(map_service_error)?;
+    let now = Utc::now();
+    let items = directory.items.into_iter().zip(quotas).map(|(item,quota)| {
+        let account = item.account;
+        let (quota,_) = account_quota_view(quota, item.projection.cooldown, now, time);
+        serde_json::json!({
+            "id":account.id, "email":account.email,"accountId":account.upstream_account_id,
+            "planType":account.plan_type, "hasRefreshToken":account.has_refresh_token,
+            "enabled":account.enabled, "status":item.projection.status.as_str(),
+            "errorReason":item.projection.error_reason.map(|reason|reason.as_str()),
+            "groups":account.groups.into_iter().map(AccountGroupRefView::from).collect::<Vec<_>>(),
+            "quota":{"refreshedAt":quota.refreshed_at,"windows":quota.windows}
+        })
+    }).collect::<Vec<_>>();
+    let data = serde_json::json!({"items":items,"page":{"page":page,"pageSize":page_size,"total":directory.total}});
     Ok(AdminResponse::new(StatusCode::OK, AdminEnvelope::ok(data)))
 }
 

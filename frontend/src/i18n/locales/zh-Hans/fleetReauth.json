@@ -62,8 +62,6 @@
       "authPlaceholderDefault": "授权状态",
       "authPlaceholderBatchSuccess": "最近批次成功",
       "authPlaceholderBatchUnfinished": "最近批次未完成",
-      "supplierAria": "按供应商筛选",
-      "allSuppliers": "全部供应商",
       "accountStatusError": "状态异常",
       "accountStatusNormal": "已启用正常",
       "accountStatusQuotaExhausted": "已启用额度耗尽",
@@ -91,6 +89,7 @@
       "unknown": "未知"
     },
     "accountStatus": {
+      "syncing": "同步中",
       "errorDisabled": "异常（已停用）",
       "disabled": "已停用",
       "normal": "正常",
@@ -126,7 +125,6 @@
         "plan": "订阅",
         "groups": "分组",
         "status": "账号状态",
-        "supplier": "供应商",
         "expiry": "到期时间",
         "lastUsed": "最后使用",
         "result": "授权结果",

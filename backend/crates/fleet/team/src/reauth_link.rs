@@ -313,18 +313,294 @@ fn follow_up_due() -> bool {
     due
 }
 
+// 按持久任务的完成时间对账，不依赖任务在队列里的顺序
+fn reconcile_outcomes(
+    st: &mut State,
+    outcomes: &[gateway_fleet_kit::AuthorizationOutcome],
+) -> bool {
+    let mut latest = std::collections::BTreeMap::new();
+    for outcome in outcomes {
+        let Ok(at) = i64::try_from(outcome.finished_at) else {
+            continue;
+        };
+        if at <= 0 || at > json::now_ms() {
+            continue;
+        }
+        let email = json::lower(outcome.import_email.as_deref().unwrap_or_default());
+        let by_id = !outcome.account_id.is_empty();
+        if !by_id && email.is_empty() {
+            continue;
+        }
+        let matches = st
+            .mothers
+            .iter()
+            .map(|r| (true, r))
+            .chain(st.children.iter().map(|r| (false, r)))
+            .filter(|(_, record)| {
+                let gateway = json::at(record, "gateway");
+                let same_email = !email.is_empty() && json::lower_at(record, "email") == email;
+                if by_id {
+                    json::s(gateway, "accountId") == outcome.account_id
+                        && (email.is_empty() || same_email)
+                } else {
+                    same_email
+                }
+            })
+            .collect::<Vec<_>>();
+        if matches.is_empty() {
+            continue;
+        }
+        let gateway_ids = matches
+            .iter()
+            .map(|(_, record)| json::text(json::at(record, "gateway"), "accountId"))
+            .filter(|account| !account.is_empty())
+            .collect::<std::collections::BTreeSet<_>>();
+        if gateway_ids.len() > 1 {
+            continue;
+        }
+        for (mother, record) in matches {
+            if json::ms_at(record, "createdAt").is_some_and(|created| created > at) {
+                continue;
+            }
+            let id = json::text(record, "id");
+            if id.is_empty() {
+                continue;
+            }
+            let mut status = outcome.status;
+            let gateway = json::at(record, "gateway");
+            let workspace_changed = mother
+                && !json::s(gateway, "workspaceId").is_empty()
+                && json::s(gateway, "workspaceId") != json::s(record, "accountId");
+            if !by_id
+                || workspace_changed
+                || json::flag(gateway, "stale")
+                || matches!(json::s(gateway, "role"), "missing" | "deleted")
+            {
+                status = if status == "account_banned" {
+                    "ban_review"
+                } else {
+                    "review_required"
+                };
+            }
+            let entry = latest.entry((mother, id)).or_insert((at, status));
+            if at > entry.0 {
+                *entry = (at, status);
+            } else if at == entry.0 && entry.1 != status {
+                entry.1 = "review_required";
+            };
+        }
+    }
+    let mut changed = false;
+    for ((mother, id), (at, status)) in latest {
+        let record = if mother {
+            st.mother(&id)
+        } else {
+            st.child(&id)
+        };
+        let Some(record) = record else { continue };
+        let previous = json::at(record, "authorizationResult");
+        let previous_at = json::int(previous, "finishedAt");
+        // 旧版成功记录缺少身份信息，只接受原时间点的同一条已核实事件补全
+        let complete_identity = previous_at == Some(at)
+            && status == "success"
+            && json::s(previous, "status") == "success"
+            && previous.get("verifiedAccountId").is_none();
+        let ban_time =
+            json::ms_at(record, "banConfirmedAt").or_else(|| json::ms_at(record, "bannedAt"));
+        if (!complete_identity && previous_at.is_some_and(|previous| previous >= at))
+            || ban_time.is_some_and(|confirmed| confirmed >= at)
+        {
+            continue;
+        }
+        let mut result = json!({"status":status,"finishedAt":at});
+        if status == "success" {
+            json::set(
+                &mut result,
+                "verifiedAccountId",
+                json!(json::text(json::at(record, "gateway"), "accountId")),
+            );
+            json::set(
+                &mut result,
+                "verifiedEmail",
+                json!(json::lower_at(record, "email")),
+            );
+        }
+        let update = |record: &mut Value| json::set(record, "authorizationResult", result);
+        if mother {
+            st.update_mother(&id, update);
+        } else {
+            st.update_child(&id, update);
+        }
+        changed = true;
+        if status == "account_banned" {
+            let evidence = json!({"code":"account_banned","source":"reauth","detectedAt":json::iso_from_ms(at)});
+            if mother {
+                sync::mark_mother_banned(st, &id, "reauth", &evidence);
+            } else {
+                sync::mark_child_banned(st, &id, "", &evidence);
+            }
+        }
+    }
+    changed
+}
+
+/// 仅按调用方点名的明确封禁任务回填母号；建立唯一邮箱、无网关账号和终态证据后才写入
+pub(crate) fn backfill_explicit_bans(
+    st: &mut State,
+    request_ids: &[String],
+    states: &Value,
+) -> Value {
+    let mut results = Vec::new();
+    let mut applied = 0usize;
+    let mut already_recorded = 0usize;
+    let mut rejected = 0usize;
+    for request_id in request_ids {
+        let mut result = json!({"requestId":request_id,"status":"rejected","reason":""});
+        let state = json::at(states, request_id);
+        let source = state
+            .get("outcome")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let email = json::lower_at(state, "importEmail");
+        let finished_at = json::int(state, "finishedAt");
+        if json::s(state, "status") != "failed" || source != "account_banned" {
+            json::set(&mut result, "reason", json!("not_confirmed_account_banned"));
+            rejected += 1;
+            results.push(result);
+            continue;
+        }
+        if email.is_empty() || finished_at.is_none_or(|at| at <= 0 || at > json::now_ms()) {
+            json::set(&mut result, "reason", json!("incomplete_evidence"));
+            rejected += 1;
+            results.push(result);
+            continue;
+        }
+        let Some(at) = finished_at else {
+            rejected += 1;
+            results.push(result);
+            continue;
+        };
+        let matches = st
+            .mothers
+            .iter()
+            .filter(|mother| json::lower_at(mother, "email") == email)
+            .map(|mother| json::text(mother, "id"))
+            .filter(|id| !id.is_empty())
+            .collect::<Vec<_>>();
+        if matches.len() != 1 {
+            json::set(&mut result, "reason", json!("mother_email_not_unique"));
+            rejected += 1;
+            results.push(result);
+            continue;
+        }
+        let Some(mother_id) = matches.first().cloned() else {
+            rejected += 1;
+            results.push(result);
+            continue;
+        };
+        json::set(&mut result, "motherId", json!(mother_id));
+        let Some(mother) = st.mother(&mother_id) else {
+            json::set(&mut result, "reason", json!("mother_not_found"));
+            rejected += 1;
+            results.push(result);
+            continue;
+        };
+        let gateway = json::at(mother, "gateway");
+        let gateway_missing = json::s(gateway, "role") == "missing"
+            && json::text(gateway, "accountId").is_empty()
+            && json::text(gateway, "workspaceId").is_empty();
+        if !gateway_missing {
+            json::set(&mut result, "reason", json!("mother_has_gateway_account"));
+            rejected += 1;
+            results.push(result);
+            continue;
+        }
+        if json::ms_at(mother, "createdAt").is_some_and(|created| created > at) {
+            json::set(&mut result, "reason", json!("evidence_precedes_mother"));
+            rejected += 1;
+            results.push(result);
+            continue;
+        }
+        if json::s(mother, "banStatus") == "banned" {
+            let same = json::s(json::at(mother, "banEvidence"), "requestId") == *request_id;
+            json::set(
+                &mut result,
+                "status",
+                json!(if same { "already_recorded" } else { "rejected" }),
+            );
+            json::set(
+                &mut result,
+                "reason",
+                json!(if same {
+                    "already_recorded"
+                } else {
+                    "mother_already_banned_with_other_evidence"
+                }),
+            );
+            if same {
+                already_recorded += 1;
+            } else {
+                rejected += 1;
+            }
+            results.push(result);
+            continue;
+        }
+        let team_id = model::canonical_team_id(mother);
+        let evidence = json!({
+            "teamId":team_id,
+            "source":"reauth_backfill",
+            "requestId":request_id,
+            "status":403,
+            "code":"account_banned",
+            "message":"OpenAI 账号已被停用或封禁",
+            "detectedAt":json::iso_from_ms(at),
+        });
+        if !sync::mark_mother_banned(st, &mother_id, "reauth_backfill", &evidence) {
+            json::set(&mut result, "reason", json!("ban_could_not_be_recorded"));
+            rejected += 1;
+            results.push(result);
+            continue;
+        }
+        st.update_mother(&mother_id, |mother| {
+            json::set(
+                mother,
+                "authorizationResult",
+                json!({"status":"account_banned","finishedAt":at}),
+            );
+        });
+        json::set(&mut result, "status", json!("applied"));
+        json::set(&mut result, "finishedAt", json!(at));
+        applied += 1;
+        results.push(result);
+    }
+    json!({
+        "ok":true,
+        "status":200,
+        "applied":applied,
+        "alreadyRecorded":already_recorded,
+        "rejected":rejected,
+        "results":results,
+    })
+}
+
 /// 后台心跳：已提交的 RS 重新授权有结束的，就排入一个复检任务；没有结束的不占用状态锁
 pub(crate) async fn follow_up(service: &Arc<TeamService>) {
     if !follow_up_due() {
         return;
     }
+    let outcomes = service.ctx.reauth.authorization_outcomes().await;
     let pending = {
-        let Ok(guard) = service.state.try_lock() else {
+        let Ok(mut guard) = service.state.try_lock() else {
             return;
         };
-        let Some(st) = guard.as_ref() else {
+        let Ok(st) = service.loaded(&mut guard).await else {
             return;
         };
+        if outcomes.is_ok_and(|events| reconcile_outcomes(st, &events))
+            || st.storage_error.is_some()
+        {
+            service.ctx.checkpoint(st).await;
+        }
         pending_markers(st)
     };
     if pending.is_empty() {
@@ -600,6 +876,194 @@ mod tests {
         }
     }
 
+    #[test]
+    fn outcome_replay_is_ordered_and_requires_stable_identity() {
+        let mut st = State::for_test(
+            json!({}),
+            vec![json!({"id":"m","email":"m@example.test","gateway":{"accountId":"g"}})],
+            vec![],
+        );
+        let event = |id: &str, at, status| gateway_fleet_kit::AuthorizationOutcome {
+            account_id: id.to_owned(),
+            import_email: Some("m@example.test".into()),
+            finished_at: at,
+            status,
+        };
+        assert!(reconcile_outcomes(
+            &mut st,
+            &[event("", 10, "account_banned")]
+        ));
+        assert_eq!(st.mothers[0]["authorizationResult"]["status"], "ban_review");
+        assert!(st.mothers[0].get("banStatus").is_none());
+        assert!(reconcile_outcomes(
+            &mut st,
+            &[event("g", 30, "success"), event("g", 20, "account_banned")]
+        ));
+        assert!(!reconcile_outcomes(
+            &mut st,
+            &[event("g", 20, "account_banned")]
+        ));
+        assert!(st.mothers[0].get("banStatus").is_none());
+        assert!(reconcile_outcomes(
+            &mut st,
+            &[event("g", 40, "account_banned")]
+        ));
+        assert!(!reconcile_outcomes(
+            &mut st,
+            &[event("g", 40, "account_banned")]
+        ));
+        assert!(reconcile_outcomes(&mut st, &[event("g", 50, "success")]));
+        assert_eq!(st.mothers[0]["banStatus"], "banned");
+        assert_eq!(st.mothers[0]["banEvidence"]["source"], "reauth");
+    }
+
+    #[test]
+    fn duplicate_identity_references_reconcile_together_and_ambiguous_ids_are_skipped() {
+        let mother = json!({
+            "id": "m",
+            "email": "same@example.test",
+            "gateway": {"accountId":"g1"},
+            "createdAt": "2026-12-15T00:00:00.000Z",
+        });
+        let child = json!({
+            "id": "c",
+            "email": "same@example.test",
+            "gateway": {"accountId":"g1"},
+            "workspaceHistory": [{"team":"team-a","status":"active"}],
+            "createdAt": "2026-12-15T00:00:00.000Z",
+        });
+        let mut st = State::for_test(json!({}), vec![mother], vec![child]);
+        let outcome = gateway_fleet_kit::AuthorizationOutcome {
+            account_id: "g1".into(),
+            import_email: Some("same@example.test".into()),
+            finished_at: u64::try_from(json::parse_ms("2026-12-17T00:00:00.000Z").unwrap())
+                .unwrap(),
+            status: "account_banned",
+        };
+        assert!(reconcile_outcomes(&mut st, &[outcome]));
+        assert_eq!(st.mothers[0]["banStatus"], "banned");
+        assert_eq!(st.children[0]["banStatus"], "banned");
+        assert_eq!(st.children[0]["banEvidence"]["teamId"], "team-a");
+
+        let mut ambiguous = State::for_test(
+            json!({}),
+            vec![json!({"id":"m2","email":"dup@example.test","gateway":{"accountId":"g-a"}})],
+            vec![json!({"id":"c2","email":"dup@example.test","gateway":{"accountId":"g-b"}})],
+        );
+        let email_only = gateway_fleet_kit::AuthorizationOutcome {
+            account_id: String::new(),
+            import_email: Some("dup@example.test".into()),
+            finished_at: u64::try_from(json::parse_ms("2026-12-17T00:00:00.000Z").unwrap())
+                .unwrap(),
+            status: "account_banned",
+        };
+        assert!(!reconcile_outcomes(&mut ambiguous, &[email_only]));
+        assert!(ambiguous.mothers[0].get("authorizationResult").is_none());
+        assert!(ambiguous.children[0].get("authorizationResult").is_none());
+    }
+
+    #[test]
+    fn older_outcome_cannot_overwrite_newer_ban_confirmation() {
+        let mut st = State::for_test(
+            json!({}),
+            vec![json!({
+                "id": "m",
+                "email": "m@example.test",
+                "gateway": {"accountId":"g"},
+                "banStatus": "banned",
+                "banConfirmedAt": "2026-12-17T00:00:00.000Z",
+            })],
+            vec![],
+        );
+        let older = gateway_fleet_kit::AuthorizationOutcome {
+            account_id: "g".into(),
+            import_email: Some("m@example.test".into()),
+            finished_at: u64::try_from(json::parse_ms("2026-12-16T00:00:00.000Z").unwrap())
+                .unwrap(),
+            status: "success",
+        };
+        assert!(!reconcile_outcomes(&mut st, &[older]));
+        assert!(st.mothers[0].get("authorizationResult").is_none());
+        assert_eq!(st.mothers[0]["banStatus"], "banned");
+    }
+
+    #[test]
+    fn explicit_ban_backfill_is_scoped_idempotent_and_does_not_guess_identity() {
+        let finished_at = json::parse_ms("2026-12-16T00:00:00.000Z").unwrap();
+        let mut st = State::for_test(
+            json!({}),
+            vec![
+                json!({
+                    "id": "m",
+                    "email": "Mother@Example.test",
+                    "team": "team-a",
+                    "createdAt": "2026-12-15T00:00:00.000Z",
+                    "gateway": {"role":"missing","checkedAt":"2026-12-16T00:00:00.000Z"},
+                }),
+                json!({
+                    "id": "already",
+                    "email": "already@example.test",
+                    "gateway": {"role":"missing"},
+                    "banStatus": "banned",
+                    "banEvidence": {"source":"older_evidence","requestId":"other"},
+                }),
+            ],
+            vec![],
+        );
+        let states = json!({
+            "task-1": {
+                "status": "failed",
+                "outcome": "account_banned",
+                "importEmail": "mother@example.test",
+                "finishedAt": finished_at,
+                "message": "upstream diagnostic must not be copied into evidence",
+            },
+            "task-2": {
+                "status": "failed",
+                "outcome": "failed",
+                "importEmail": "already@example.test",
+                "finishedAt": finished_at,
+            },
+            "task-3": {
+                "status": "failed",
+                "outcome": "account_banned",
+                "importEmail": "already@example.test",
+                "finishedAt": finished_at,
+            },
+        });
+        let ids = vec![
+            "task-1".to_owned(),
+            "task-2".to_owned(),
+            "task-3".to_owned(),
+        ];
+        let first = backfill_explicit_bans(&mut st, &ids, &states);
+        assert_eq!(first["applied"], 1);
+        assert_eq!(first["rejected"], 2);
+        assert_eq!(st.mothers[0]["banStatus"], "banned");
+        assert_eq!(st.mothers[0]["recoveryBlocked"], "account_banned");
+        assert_eq!(st.mothers[0]["banEvidence"]["source"], "reauth_backfill");
+        assert_eq!(st.mothers[0]["banEvidence"]["requestId"], "task-1");
+        assert_eq!(st.mothers[0]["banEvidence"]["teamId"], "team-a");
+        assert_eq!(st.mothers[0]["banConfirmedAt"], "2026-12-16T00:00:00.000Z");
+        assert_eq!(st.mothers[0]["bannedAt"], "2026-12-16T00:00:00.000Z");
+        assert_eq!(
+            st.mothers[0]["authorizationResult"]["status"],
+            "account_banned"
+        );
+        assert!(
+            !st.mothers[0]["banEvidence"]
+                .to_string()
+                .contains("diagnostic")
+        );
+        assert_eq!(st.mothers[1]["banEvidence"]["requestId"], "other");
+        let snapshot = st.mothers[0].clone();
+        let replay = backfill_explicit_bans(&mut st, &ids, &states);
+        assert_eq!(replay["applied"], 0);
+        assert_eq!(replay["alreadyRecorded"], 1);
+        assert_eq!(replay["rejected"], 2);
+        assert_eq!(st.mothers[0], snapshot);
+    }
+
     fn context(reauth: Arc<Recorder>) -> Ctx {
         Ctx::new(
             Arc::new(Offline),
@@ -840,11 +1304,12 @@ mod tests {
         let succeeded = marker(&st, "c2");
         assert_eq!(succeeded["status"], "success");
         assert_eq!(succeeded["recheck"]["ok"], false);
-        let membership = model::membership_for(st.child("c2").unwrap(), "team-a").unwrap();
-        assert_eq!(
-            membership["teamAuthTerminal"]["code"],
-            "credentials_required"
-        );
+        // 网关不可达时保留待核实结果，不把查询失败误判为本地登录资料缺失
+        let child = st.child("c2").unwrap();
+        assert_eq!(child["gateway"]["stale"], true);
+        assert_eq!(succeeded["recheck"]["status"], 409);
+        let membership = model::membership_for(child, "team-a").unwrap();
+        assert!(membership["teamAuthTerminal"].is_null());
         assert!(pending_markers(&st).is_empty());
         assert_eq!(
             st.history

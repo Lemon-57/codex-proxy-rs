@@ -16,8 +16,10 @@ use async_trait::async_trait;
 pub use gateway_plugin_sdk::{ErrorCode, PluginFault as Fault, SendState};
 use serde_json::Value;
 
-/// Free 池分组的默认名称
-pub const POOL_GROUP_NAME: &str = "ChatGPT Image";
+/// Free 新号导入和 Team 补位的来源分组。
+pub const FREE_GROUP_NAME: &str = "GPT Free";
+/// 成员回收与订阅降级的目标分组。
+pub const IMAGE_GROUP_NAME: &str = "ChatGPT Image";
 
 /// 以 `Rejected` 构造面向操作员的失败说明
 #[must_use]
@@ -231,9 +233,21 @@ pub trait RsPusher: Send + Sync {
     async fn push(&self, payload: Value) -> Result<Value, Fault>;
 }
 
+/// 只传递任务终态和身份线索，禁止传递原始诊断或登录材料
+pub struct AuthorizationOutcome {
+    pub account_id: String,
+    pub import_email: Option<String>,
+    pub finished_at: u64,
+    pub status: &'static str,
+}
+
 /// 网关账号的原生重新授权；Team 检测确认 OAuth 失效后用它提交
 #[async_trait]
 pub trait RsReauthorizer: Send + Sync {
+    async fn authorization_outcomes(&self) -> Result<Vec<AuthorizationOutcome>, Fault> {
+        Ok(Vec::new())
+    }
+
     /// `request` 为 `{"accounts": [{"accountId"?, "email"?}]}`：优先按 RS 账号 ID 定位，ID 缺失或已删除时按邮箱唯一匹配。
     /// 返回 `{"inactive": bool, "results": [{"key", "accountId", "outcome", "code", "message", "requestId"}]}`；
     /// `key` 为请求里的账号 ID，没有 ID 时为 `email:<小写邮箱>`。

@@ -109,7 +109,7 @@ impl CodexCredentialQuotaService {
         Ok(())
     }
 
-    /// 成功推理解除账号级 429 冷却；OAuth 额度由额度观测维护
+    /// 成功推理解除无明确期限的 429 冷却，保留上游指定的等待期限
     pub async fn record_successful_inference(
         &self,
         account: &ProviderAccount,
@@ -342,15 +342,41 @@ impl CodexCredentialQuotaService {
         retry_after: Option<Duration>,
         observed_at: SystemTime,
     ) -> Result<(), CodexCredentialQuotaError> {
-        let until = observed_at
-            .checked_add(retry_after.unwrap_or(DEFAULT_RATE_LIMIT_COOLDOWN))
-            .unwrap_or(observed_at);
+        if let Some(delay) = retry_after {
+            return self.record_retry_after(account, delay, observed_at).await;
+        }
+        self.store_cooldown(ProviderCooldown::new(
+            account.id().clone(),
+            account.revision(),
+            observed_at + DEFAULT_RATE_LIMIT_COOLDOWN,
+        ))
+        .await
+    }
+
+    pub(crate) async fn record_retry_after(
+        &self,
+        account: &ProviderAccount,
+        delay: Duration,
+        observed_at: SystemTime,
+    ) -> Result<(), CodexCredentialQuotaError> {
+        let Some(until) = observed_at.checked_add(delay).filter(|t| *t > observed_at) else {
+            return Ok(());
+        };
+        self.store_cooldown(ProviderCooldown::new_with_kind(
+            account.id().clone(),
+            account.revision(),
+            until,
+            gateway_core::provider_ports::ProviderCooldownKind::RetryAfter,
+        ))
+        .await
+    }
+
+    async fn store_cooldown(
+        &self,
+        cooldown: ProviderCooldown,
+    ) -> Result<(), CodexCredentialQuotaError> {
         self.cooldowns
-            .put_if_later(ProviderCooldown::new(
-                account.id().clone(),
-                account.revision(),
-                until,
-            ))
+            .put_if_later(cooldown)
             .await
             .map_err(|error| CodexCredentialQuotaError::Store {
                 detail: error.to_string(),

@@ -47,10 +47,10 @@
     },
     "gateway": {
       "title": "Gateway groups",
-      "description": "The Free pool, Team members, and mother accounts are all gateway accounts. The Free pool is the Free accounts in this group, and refills only come from here; joining or leaving a Team switches the gateway account's credentials and group directly.",
+      "description": "Refill from GPT Free. Members join GPT Pro and return to ChatGPT Image after ordinary removal.",
       "refreshGroups": "Refresh groups",
       "poolTitle": "Free pool",
-      "poolHelp": "The Free pool is the Free accounts in this group, and refills only come from here.",
+      "poolHelp": "New Free accounts default to GPT Free. Refills draw only from GPT Free. Removed members return to ChatGPT Image.",
       "memberTitle": "Team members",
       "memberHelp": "Team members (including the admin promoted to owner) live in this group; joining a Team switches the gateway account's credentials and group directly.",
       "motherTitle": "Mother accounts",

@@ -22,7 +22,7 @@ pub fn default_profile(expected: &Value) -> Option<(&'static str, Option<u64>, O
         return Some(("GPT Pro", Some(5), Some(1)));
     }
     plan.eq_ignore_ascii_case("free")
-        .then_some(("GPT Free", None, None))
+        .then_some((gateway_fleet_kit::FREE_GROUP_NAME, None, None))
 }
 
 pub async fn apply(

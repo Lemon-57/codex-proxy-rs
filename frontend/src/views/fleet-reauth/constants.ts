@@ -40,12 +40,6 @@ export const fleetReauthColumns = computed(() => defineTableColumns<FleetReauthA
     width: 126,
   },
   {
-    key: 'supplier',
-    label: t('fleetReauth.table.columns.supplier'),
-    kind: 'meta',
-    width: 148,
-  },
-  {
     key: 'manualExpiry',
     label: t('fleetReauth.table.columns.expiry'),
     kind: 'datetime',

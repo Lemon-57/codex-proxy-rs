@@ -113,6 +113,7 @@ pub(crate) async fn join_workspace(
         });
     }
     let approve = at(body, "approve").as_bool() != Some(false);
+    let refill = approve && flag(internal, "refill");
     if approve && model::seat_claim_for_child(st, &mother_snapshot, &child_snapshot).is_some() {
         return json!({
             "ok": false,
@@ -286,15 +287,17 @@ pub(crate) async fn join_workspace(
                 "fallbackToInvite": false,
             });
         }
-        let roster = sync::read_back(ctx, st, &mother_id).await;
-        if !json::ok(&roster)
-            || !["items", "invitations"].iter().any(|key| {
-                json::arr(&roster, key)
-                    .iter()
-                    .any(|row| text(row, "email").eq_ignore_ascii_case(&email))
-            })
-        {
-            return json::fail(409, "roster_unconfirmed", "邀请已提交，成员或邀请尚未确认");
+        if !refill {
+            let roster = sync::read_back(ctx, st, &mother_id).await;
+            if !json::ok(&roster)
+                || !["items", "invitations"].iter().any(|key| {
+                    json::arr(&roster, key)
+                        .iter()
+                        .any(|row| text(row, "email").eq_ignore_ascii_case(&email))
+                })
+            {
+                return json::fail(409, "roster_unconfirmed", "邀请已提交，成员或邀请尚未确认");
+            }
         }
         let invite_id = {
             let from_result = text(&request_result, "inviteId");
@@ -496,16 +499,63 @@ pub(crate) async fn join_workspace(
                 });
             }
         }
-        let mut approved = accept_workspace_invitation(
-            ctx,
-            st,
-            &mother_id,
-            child_id,
-            &workspace_id,
-            &current_invite_id,
-            &device_id,
-        )
-        .await;
+        let mut approved = if refill {
+            crate::refill::update_rotation_progress(
+                st,
+                &mother_id,
+                "approve",
+                &json!({
+                    "message":"正在接受 Team 邀请", "account":child_email,
+                }),
+            );
+            let response = submit_acceptance(
+                ctx,
+                st,
+                child_id,
+                &workspace_id,
+                &current_invite_id,
+                &device_id,
+            )
+            .await;
+            if let Some(rejected) = acceptance_rejection(&response) {
+                rejected
+            } else if json::ok(&response) {
+                // 接受邀请只预留席位，订阅由补位流程在本次重新授权后确认。
+                let now = now_iso();
+                if let Some(claim) = &seat_claim {
+                    update_seat_claim(
+                        st,
+                        claim,
+                        &json!({
+                            "phase":"accepted_pending_sync", "acceptedAt":now, "updatedAt":now,
+                            "expiresAt":policy::seat_claim_expires_at("accepted_pending_sync",json::now_ms()),
+                        }),
+                    );
+                }
+                st.update_child(child_id, |child| {
+                    set(child, "pendingInviteId", Value::Null);
+                    set(child, "joinStatus", json!("approved_pending_sync"));
+                    set(child, "pendingWorkspaceId", json!(workspace_id));
+                });
+                ctx.checkpoint(st).await;
+                return json!({"ok":true,"accepted":true,"phase":"invite_accept","seatType":seat_type});
+            } else {
+                let mut unknown = response;
+                set(&mut unknown, "acceptAttempted", json!(true));
+                unknown
+            }
+        } else {
+            accept_workspace_invitation(
+                ctx,
+                st,
+                &mother_id,
+                child_id,
+                &workspace_id,
+                &current_invite_id,
+                &device_id,
+            )
+            .await
+        };
         let approved_invite = text(&approved, "inviteId");
         if !approved_invite.is_empty() {
             st.update_child(child_id, |child| {
@@ -515,7 +565,7 @@ pub(crate) async fn join_workspace(
         if !json::ok(&approved) {
             let accept_attempted = flag(&approved, "acceptAttempted")
                 || text(&approved, "message") == "pending_invite_not_found";
-            if accept_attempted {
+            if accept_attempted && !refill {
                 let email_now = st
                     .child(child_id)
                     .map(|child| text(child, "email"))
@@ -1353,11 +1403,49 @@ pub(crate) async fn invite_workspace_member(
     })
 }
 
-/// 被邀请子号用自己的 Free 令牌接受邀请并轮询成员列表确认
-pub(crate) async fn accept_workspace_invitation(
+fn acceptance_rejection(accepted: &Value) -> Option<Value> {
+    if at(accepted, "acceptAttempted").as_bool() == Some(false) {
+        return Some(accepted.clone());
+    }
+    let payload = at(accepted, "payload");
+    if at(payload, "success").as_bool() == Some(false) {
+        let status_code: u16 = if json::ok(accepted) {
+            502
+        } else {
+            let value = json::status(accepted);
+            if value == 0 { 502 } else { value }
+        };
+        let message = {
+            let value = text(payload, "message");
+            if value.is_empty() {
+                "invitation_accept_rejected".to_owned()
+            } else {
+                value
+            }
+        };
+        return Some(json!({
+            "ok": false,
+            "status": status_code,
+            "upstreamStatus": json::status(accepted),
+            "message": message,
+            "payload": payload.clone(),
+            "acceptAttempted": false,
+            "seatAssigned": false,
+        }));
+    }
+    let accepted_status = json::status(accepted);
+    if !json::ok(accepted) && matches!(accepted_status, 400 | 401 | 403 | 404 | 422) {
+        let mut result = accepted.clone();
+        set(&mut result, "acceptAttempted", json!(false));
+        set(&mut result, "seatAssigned", json!(false));
+        return Some(result);
+    }
+    None
+}
+
+async fn submit_acceptance(
     ctx: &Ctx,
     st: &mut State,
-    mother_id: &str,
     child_id: &str,
     workspace_id: &str,
     invite_id: &str,
@@ -1429,6 +1517,23 @@ pub(crate) async fn accept_workspace_invitation(
             return result;
         }
     }
+    accepted
+}
+
+/// 被邀请子号用自己的 Free 令牌接受邀请并轮询成员列表确认
+pub(crate) async fn accept_workspace_invitation(
+    ctx: &Ctx,
+    st: &mut State,
+    mother_id: &str,
+    child_id: &str,
+    workspace_id: &str,
+    invite_id: &str,
+    device_id: &str,
+) -> Value {
+    let accepted = submit_acceptance(ctx, st, child_id, workspace_id, invite_id, device_id).await;
+    if at(&accepted, "acceptAttempted").as_bool() == Some(false) {
+        return accepted;
+    }
     let child_email = st
         .child(child_id)
         .map(|item| text(item, "email"))
@@ -1476,39 +1581,10 @@ pub(crate) async fn accept_workspace_invitation(
             "payload": at(&accepted, "payload").clone(),
         });
     }
+    if let Some(rejected) = acceptance_rejection(&accepted) {
+        return rejected;
+    }
     let payload = at(&accepted, "payload");
-    if at(payload, "success").as_bool() == Some(false) {
-        let status_code: u16 = if json::ok(&accepted) {
-            502
-        } else {
-            let value = json::status(&accepted);
-            if value == 0 { 502 } else { value }
-        };
-        let message = {
-            let value = text(payload, "message");
-            if value.is_empty() {
-                "invitation_accept_rejected".to_owned()
-            } else {
-                value
-            }
-        };
-        return json!({
-            "ok": false,
-            "status": status_code,
-            "upstreamStatus": json::status(&accepted),
-            "message": message,
-            "payload": payload.clone(),
-            "acceptAttempted": false,
-            "seatAssigned": false,
-        });
-    }
-    let accepted_status = json::status(&accepted);
-    if !json::ok(&accepted) && matches!(accepted_status, 400 | 401 | 403 | 404 | 422) {
-        let mut result = accepted.clone();
-        set(&mut result, "acceptAttempted", json!(false));
-        set(&mut result, "seatAssigned", json!(false));
-        return result;
-    }
     let members_ok = json::ok(&members);
     let message = if members_ok {
         "邀请已接受，等待成员列表确认".to_owned()

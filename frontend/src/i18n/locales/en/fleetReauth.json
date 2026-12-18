@@ -62,8 +62,6 @@
       "authPlaceholderDefault": "Authorization status",
       "authPlaceholderBatchSuccess": "Latest batch succeeded",
       "authPlaceholderBatchUnfinished": "Latest batch unfinished",
-      "supplierAria": "Filter by supplier",
-      "allSuppliers": "All suppliers",
       "accountStatusError": "Status error",
       "accountStatusNormal": "Enabled and normal",
       "accountStatusQuotaExhausted": "Enabled, quota exhausted",
@@ -91,6 +89,7 @@
       "unknown": "Unknown"
     },
     "accountStatus": {
+      "syncing": "Syncing",
       "errorDisabled": "Error (disabled)",
       "disabled": "Disabled",
       "normal": "Normal",
@@ -126,7 +125,6 @@
         "plan": "Plan",
         "groups": "Groups",
         "status": "Account status",
-        "supplier": "Supplier",
         "expiry": "Expires",
         "lastUsed": "Last used",
         "result": "Authorization result",

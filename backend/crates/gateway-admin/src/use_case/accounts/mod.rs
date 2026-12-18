@@ -23,8 +23,9 @@ use crate::{
         account_groups::AccountGroupRef,
         accounts::{
             AccountConnectionTestEvent, AccountConnectionTestEventStream, AccountListQuery,
-            AccountPageItem, AccountUpdateResult, AccountUsage, AccountUsageWindowQuery,
-            AccountsUpdateResult, BatchUpdateAccounts, NativeRefreshGroupMove, UpdateAccount,
+            AccountPage, AccountPageItem, AccountUpdateResult, AccountUsage,
+            AccountUsageWindowQuery, AccountsUpdateResult, BatchUpdateAccounts,
+            NativeRefreshGroupMove, UpdateAccount,
         },
         client_keys::ClientKeyBudgetReference,
         observability::TimeRange,
@@ -102,6 +103,21 @@ pub trait AccountsService: Send + Sync {
     ) -> Result<crate::model::accounts::AccountConcurrencyPage, AdminError>;
 
     async fn list(&self, query: AccountListQuery) -> Result<AccountDirectoryPage, AdminError>;
+
+    async fn overload_expiries(
+        &self,
+    ) -> Result<BTreeMap<String, chrono::DateTime<Utc>>, AdminError>;
+
+    async fn reauth_page(
+        &self,
+        query: AccountListQuery,
+    ) -> Result<(AccountPage, BTreeMap<String, chrono::DateTime<Utc>>), AdminError>;
+
+    /// 账号状态及额度窗口，省去并发和本地用量统计
+    async fn status_page(
+        &self,
+        query: AccountListQuery,
+    ) -> Result<(AccountPage, Vec<ProviderQuota>), AdminError>;
 
     async fn export(
         &self,
@@ -293,6 +309,40 @@ impl DefaultAccountsService {
                 .entry(account_id.clone())
                 .or_insert_with(|| Arc::new(futures::lock::Mutex::new(()))),
         )
+    }
+
+    async fn directory_capacity(&self, ids: &[String]) -> Option<BTreeMap<String, u64>> {
+        // 只读取当前页的租约占用；观测失败不能把账号误报为空闲或拖垮目录
+        if ids.is_empty() {
+            None
+        } else {
+            match self.account_runtime.account_runtime(ids).await {
+                Ok(runtime) => runtime.in_flight,
+                Err(error) => {
+                    tracing::warn!(error = %error, "account capacity projection is unavailable");
+                    None
+                }
+            }
+        }
+    }
+
+    async fn directory_page(&self, query: AccountListQuery) -> Result<AccountPage, AdminError> {
+        let providers = &self.providers;
+        let runtime = self
+            .account_runtime
+            .active_rate_limits()
+            .await
+            .map_err(|error| map_store_error(error, "account runtime"))?;
+        self.accounts
+            .list_accounts(
+                query,
+                AccountListContext {
+                    runtime,
+                    plan_sort: Some(providers),
+                },
+            )
+            .await
+            .map_err(|error| map_store_error(error, "account directory"))
     }
 
     async fn read_quotas(
@@ -773,42 +823,94 @@ impl AccountsService for DefaultAccountsService {
             .map_err(|error| map_store_error(error, "account concurrency"))
     }
 
+    async fn status_page(
+        &self,
+        query: AccountListQuery,
+    ) -> Result<(AccountPage, Vec<ProviderQuota>), AdminError> {
+        let page = self.directory_page(query).await?;
+        let quotas = self.read_quotas(&page.items, &BTreeMap::new()).await;
+        Ok((page, quotas))
+    }
+
+    async fn overload_expiries(
+        &self,
+    ) -> Result<BTreeMap<String, chrono::DateTime<Utc>>, AdminError> {
+        self.accounts
+            .overload_expiries()
+            .await
+            .map_err(|error| map_store_error(error, "account overloads"))
+    }
+
+    async fn reauth_page(
+        &self,
+        query: AccountListQuery,
+    ) -> Result<(AccountPage, BTreeMap<String, chrono::DateTime<Utc>>), AdminError> {
+        let (mut page, quotas) = self.status_page(query).await?;
+        let now = Utc::now();
+        let mut windows = Vec::with_capacity(page.items.len());
+        let mut errors = Vec::new();
+        for (item, quota) in page.items.iter_mut().zip(quotas) {
+            let account = &mut item.account;
+            let _ = self.providers.resolve_account_plan(
+                account.provider_kind.as_str(),
+                &mut account.plan_type,
+                Some(&quota),
+            );
+            if account.authentication_kind != "oauth" {
+                continue;
+            }
+            if item.projection.status.as_str() == "error" {
+                errors.push(account.id.clone());
+            }
+            let selected = quota
+                .usage_windows()
+                .min_by_key(|(_, period)| *period)
+                .and_then(|(window, _)| quota_usage_window(&account.id, window));
+            if let Some(window) = selected {
+                windows.push(window);
+            } else {
+                let lookback = self
+                    .providers
+                    .require(&account.provider_kind)
+                    .map(|provider| provider.account_usage_lookback())
+                    .unwrap_or_default();
+                windows.push(AccountUsageWindowQuery {
+                    account_id: account.id.clone(),
+                    models: None,
+                    key: "lookback".to_owned(),
+                    range: lookback
+                        .range(now, self.timezone)
+                        .map_err(|_| AdminError::internal("时间超出支持范围"))?,
+                });
+            }
+        }
+        let (last_used, in_flight) = futures::join!(
+            self.accounts.account_last_used(&windows),
+            self.directory_capacity(&errors)
+        );
+        for item in &mut page.items {
+            if item.projection.status.as_str() == "error" {
+                item.capacity.used_slots = in_flight
+                    .as_ref()
+                    .map(|counts| counts.get(&item.account.id).copied().unwrap_or(0));
+            }
+        }
+        Ok((
+            page,
+            last_used.map_err(|error| map_store_error(error, "account latest usage"))?,
+        ))
+    }
+
     async fn list(&self, query: AccountListQuery) -> Result<AccountDirectoryPage, AdminError> {
         let providers = &self.providers;
-        let runtime = self
-            .account_runtime
-            .active_rate_limits()
-            .await
-            .map_err(|error| map_store_error(error, "account runtime"))?;
-        let page = self
-            .accounts
-            .list_accounts(
-                query,
-                AccountListContext {
-                    runtime,
-                    plan_sort: Some(providers),
-                },
-            )
-            .await
-            .map_err(|error| map_store_error(error, "account directory"))?;
+        let page = self.directory_page(query).await?;
         let now = Utc::now();
         let ids = page
             .items
             .iter()
             .map(|item| item.account.id.clone())
             .collect::<Vec<_>>();
-        // 只读取当前页的租约占用；观测失败不能把账号误报为空闲或拖垮目录
-        let in_flight = if ids.is_empty() {
-            None
-        } else {
-            match self.account_runtime.account_runtime(&ids).await {
-                Ok(runtime) => runtime.in_flight,
-                Err(error) => {
-                    tracing::warn!(error = %error, "account capacity projection is unavailable");
-                    None
-                }
-            }
-        };
+        let in_flight = self.directory_capacity(&ids).await;
         let mut usage_groups = BTreeMap::<AccountUsageLookback, Vec<String>>::new();
         for item in &page.items {
             let lookback = providers

@@ -2,9 +2,10 @@
 //! 所有 `mother_id` 均为 `State::mothers` 的本地记录 ID；空间键与上游工作区 ID 从母号记录读取。
 //!
 //! 移除并补满（一个网关）：
-//! - 子号封禁：母号或管理员可用时，移出该子号、从网关删除，再从 Free 池（ChatGPT Image 分组）补满；
+//! - 子号封禁：母号或管理员可用时，移出该子号、从网关删除，再从 Free 池（GPT Free 分组）补满；
 //! - 管理员封禁：母号可用时，移出管理员、从网关删除、补满，并重新设置一个管理员；母号不可用时不动管理员；
-//! - 额度耗尽轮换只在定时维护且开启「额度耗尽时移出」时执行，受每日轮转上限约束；被轮换的成员回到 Free 池。
+//! - 手动移除并补满按网关账号统计近 24 小时内不同请求的过载，至少两次才轮换普通成员；
+//! - 额度耗尽轮换只在定时维护且开启「额度耗尽时移出」时执行，受每日轮转上限约束；被轮换的成员回到 ChatGPT Image。
 //!
 //! 加入 Team 的账号由网关账号直接转成 Team 成员（换凭据、移入成员分组），没有单独的推送步骤。
 
@@ -22,13 +23,13 @@ mod json {
 
 const ROTATION_STAGES: [(&str, &str); 9] = [
     ("sync", "同步 Team"),
-    ("kick", "移出耗尽账号"),
+    ("kick", "移出符合条件的账号"),
     ("free_auth", "准备 Free 凭据"),
     ("request", "邀请加入"),
     ("approve", "同意进入"),
-    ("member", "确认 Team 成员"),
+    ("team_json", "重新授权受邀账号"),
+    ("member", "确认 Team 订阅"),
     ("owner", "设置所有者"),
-    ("team_json", "获取 Team JSON"),
     ("verify", "复核席位"),
 ];
 
@@ -142,6 +143,71 @@ fn refill_pool_options(base: &Value, pool_ok: bool) -> Value {
     options
 }
 
+// 单空间和全量任务共用一次只读统计。即使任务排队，也按实际移出时间复核窗口。
+async fn manual_options(ctx: &Ctx, st: &mut State, options: &Value, pool: Option<&Value>) -> Value {
+    let mut prepared = options.clone();
+    if json::flag(options, "rotateOverloaded") && !json::flag(options, "skipKick") {
+        match gateway::overload_expiries(ctx).await {
+            Ok(expiries) => json::set(&mut prepared, "overloadExpiries", expiries),
+            Err(error) => json::set(&mut prepared, "overloadError", error),
+        }
+    }
+    let has_overloads = json::at(&prepared, "overloadExpiries")
+        .as_object()
+        .is_some_and(|map| !map.is_empty());
+    let synced;
+    let pool = match pool {
+        Some(pool) => pool,
+        None if has_overloads => {
+            synced = gateway::sync_pool(ctx, st).await;
+            &synced
+        }
+        None => return prepared,
+    };
+    if has_overloads {
+        let check = if json::ok(pool) {
+            gateway::image_group(ctx).await.map(|_| ())
+        } else {
+            Err(json::fail(
+                409,
+                "pool_unavailable",
+                "无法确认 GPT Free 补位分组",
+            ))
+        };
+        if let Err(error) = check {
+            json::del(&mut prepared, "overloadExpiries");
+            json::set(&mut prepared, "overloadError", error);
+        }
+    }
+    refill_pool_options(&prepared, json::ok(pool))
+}
+
+fn overload_cooldown(child: &Value) -> bool {
+    json::arr(child, "workspaceHistory").iter().any(|entry| {
+        json::s(entry, "reason") == "server_is_overloaded"
+            && json::ms_at(entry, "retryAfter").is_some_and(|at| at > json::now_ms())
+    })
+}
+
+fn overload_member(summary: &Value, workspace: &str) -> bool {
+    gateway::summary_known(summary)
+        && !gateway::summary_banned(summary)
+        && json::s(summary, "role") == "member"
+        && !workspace.is_empty()
+        && json::s(summary, "workspaceId") == workspace
+        && !json::flag(summary, "groupMismatch")
+        && !json::flag(summary, "workspaceMismatch")
+        && json::arr(summary, "groups").len() == 1
+        && gateway::team_plan(json::s(summary, "planType"))
+}
+
+fn overload_expiry(summary: &Value, workspace: &str, expiries: &Value) -> Option<i64> {
+    if !overload_member(summary, workspace) {
+        return None;
+    }
+    json::ms_at(expiries, json::s(summary, "accountId")).filter(|at| *at > json::now_ms())
+}
+
 fn pool_unavailable_failure(status: u16) -> Value {
     json!({
         "id": null,
@@ -160,24 +226,6 @@ fn should_record_pool_unavailable(join_target: f64) -> bool {
 
 fn field_not_false(value: &Value, key: &str) -> bool {
     json::at(value, key).as_bool() != Some(false)
-}
-
-fn mother_is_banned(mother: &Value) -> bool {
-    matches!(json::text(mother, "status").as_str(), "banned")
-        || matches!(json::text(mother, "accountStatus").as_str(), "banned")
-        || matches!(json::text(mother, "banStatus").as_str(), "banned")
-        || json::text(mother, "recoveryBlocked") == "account_banned"
-}
-
-/// 该 Team 是否还有未封禁的子号管理员（被设为所有者的子号）
-fn team_has_unbanned_admin(st: &State, mother_id: &str, team: &str) -> bool {
-    st.children.iter().any(|child| {
-        let id = json::text(child, "id");
-        !id.is_empty()
-            && model::is_child_member_of_team(child, team)
-            && !gateway::child_banned(child)
-            && gateway::is_team_admin(st, mother_id, &id)
-    })
 }
 
 fn skipped_team(mother_id: &str, team: &str) -> Value {
@@ -252,7 +300,7 @@ fn ban_block_failure(
     email: &str,
     verdict: &str,
     is_admin: bool,
-    mother_usable: bool,
+    management_available: bool,
 ) -> Option<Value> {
     match verdict {
         "conflict" => Some(json!({
@@ -273,7 +321,7 @@ fn ban_block_failure(
             "code": "gateway_unverified",
             "message": "网关账号状态读取失败，本轮不移出",
         })),
-        "banned" if is_admin && !mother_usable => Some(json!({
+        "banned" if is_admin && !management_available => Some(json!({
             "id": child_id,
             "email": email,
             "ok": false,
@@ -286,8 +334,24 @@ fn ban_block_failure(
     }
 }
 
+pub(crate) fn awaits_ban_sync(child: &Value) -> bool {
+    json::flag(child, "banSignal") && !sync::child_is_banned(child)
+}
+
+/// 网关明确判定封禁，或账号已被网关删除/不存在，才能按封禁移出成员
+pub(crate) fn gateway_ban_or_absent(child: &Value) -> bool {
+    let summary = json::at(child, "gateway");
+    gateway::summary_banned(summary) || matches!(json::s(summary, "role"), "missing" | "deleted")
+}
+
+/// 母号不能进入网关只影响母号分组，不阻断已有管理员执行移除和补位
 fn mother_gateway_failure(result: &Value) -> Option<Value> {
-    if json::ok(result) || json::text(result, "code") == "mother_banned" {
+    if json::ok(result)
+        || matches!(
+            json::text(result, "code").as_str(),
+            "mother_banned" | "mother_credentials_unavailable"
+        )
+    {
         return None;
     }
     Some(json!({
@@ -348,7 +412,15 @@ fn maintenance_rotation_teams(st: &State) -> (Vec<Value>, Vec<Value>) {
     }) {
         let id = json::text(&mother, "id");
         let team = json::text(&mother, "team");
-        if mother_is_banned(&mother) && !team_has_unbanned_admin(st, &id, &team) {
+        if managers::needs_ban_review(&mother) {
+            skipped.push(skipped_team_with_reason(
+                &id,
+                &team,
+                "授权结果待核实，暂停自动操作",
+            ));
+            continue;
+        }
+        if managers::team_management_blocked(st, &id) {
             skipped.push(skipped_team(&id, &team));
             continue;
         }
@@ -359,17 +431,17 @@ fn maintenance_rotation_teams(st: &State) -> (Vec<Value>, Vec<Value>) {
 
 /// 检测之后是否还能补位：母号未封禁或有未封禁的子号管理员
 fn maintenance_refill_allowed(st: &State, mother_id: &str) -> bool {
-    let Some(mother) = st.mother(mother_id) else {
-        return false;
-    };
-    !mother_is_banned(mother) || team_has_unbanned_admin(st, mother_id, &json::text(mother, "team"))
+    st.mother(mother_id)
+        .is_some_and(|m| !managers::needs_ban_review(m))
+        && !managers::team_management_blocked(st, mother_id)
 }
 
 fn active_member_with_email_exact<'a>(members: &'a [Value], email: &str) -> Option<&'a Value> {
     let email = email.to_lowercase();
     members.iter().find(|member| {
-        let member_email = json::s(member, "email");
-        !member_email.is_empty() && member_email.to_lowercase() == email
+        upstream::member_is_active(member)
+            && !email.is_empty()
+            && json::lower_at(member, "email") == email
     })
 }
 
@@ -417,7 +489,7 @@ fn candidate_eligible(
 ) -> bool {
     let team_id = json::s(mother, "team");
     let email = json::lower_at(child, "email");
-    if sync::child_is_banned(child) || json::flag(child, "banSignal") {
+    if overload_cooldown(child) || sync::child_is_banned(child) || json::flag(child, "banSignal") {
         return false;
     }
     if is_team_management_account(child, identities) {
@@ -464,6 +536,9 @@ fn refill_candidate_pool(
         .iter()
         .filter(|child| {
             gateway::pool_ready(child)
+                && !json::arr(json::at(mother, "officialRoster"), "invitations")
+                    .iter()
+                    .any(|row| json::lower_at(row, "email") == json::lower_at(child, "email"))
                 && candidate_eligible(
                     st,
                     mother,
@@ -553,43 +628,6 @@ fn max_joins(options: &Value) -> Option<f64> {
         None
     } else {
         Some(json::num_of(value).unwrap_or(0.0).max(0.0).floor())
-    }
-}
-
-fn apply_pending_sync(child: &mut Value, team_id: &str) {
-    let previous_membership = model::membership_for(child, team_id).cloned();
-    let previous = previous_membership.as_ref().unwrap_or(&Value::Null);
-    let joined_at = truthy_or(
-        &[json::at(child, "joinedAt"), json::at(previous, "joinedAt")],
-        json!(json::now_iso()),
-    );
-    json::set(child, "status", json!("active"));
-    if !json::truthy(json::at(child, "team")) {
-        json::set(child, "team", json!(team_id));
-    }
-    json::set(child, "joinStatus", json!("approved_pending_sync"));
-    json::set(child, "joinedAt", joined_at.clone());
-    if let Some(membership) = model::membership_for_mut(child, team_id, true) {
-        json::set(membership, "team", json!(team_id));
-        json::set(membership, "joinedAt", joined_at);
-        json::set(membership, "status", json!("active"));
-        json::set(
-            membership,
-            "seatType",
-            truthy_or(&[json::at(membership, "seatType")], Value::Null),
-        );
-        json::set(membership, "joinStatus", json!("approved_pending_sync"));
-        json::set(
-            membership,
-            "workspaceTokenStatus",
-            truthy_or(
-                &[json::at(membership, "workspaceTokenStatus")],
-                json!("ready"),
-            ),
-        );
-        json::set(membership, "rejoinEligible", Value::Null);
-        json::set(membership, "retryAfter", Value::Null);
-        json::set(membership, "reason", Value::Null);
     }
 }
 
@@ -867,6 +905,345 @@ pub(crate) fn finish_rotation_progress(
     });
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum Removal {
+    Banned,
+    Scheduled,
+    Overloaded { expires: i64 },
+}
+
+/// 检测与“移除并补满”共用的单成员安全移出链路。
+///
+/// 只移除一个已确认身份的成员：重新读取完整名单、保护最低成员数与所有者、由另一名有效
+/// 管理者调用删除并读回确认，再同步本地记录和网关账号；不执行补位、改分组或提升管理员。
+pub(crate) async fn remove_member_safely(
+    ctx: &Ctx,
+    st: &mut State,
+    mother_id: &str,
+    child_id: &str,
+    reason: Removal,
+    removed_member_ids: &mut Vec<String>,
+    removed_member_emails: &mut Vec<String>,
+) -> Value {
+    let Some(child) = st.child(child_id).cloned() else {
+        return json::fail(404, "member_not_found", "成员记录不存在");
+    };
+    let email = json::text(&child, "email");
+    let banned = matches!(reason, Removal::Banned) || sync::child_is_banned(&child);
+    if banned {
+        if awaits_ban_sync(&child)
+            || gateway::ban_verdict(&child) != "banned"
+            || !gateway_ban_or_absent(&child)
+        {
+            return json!({
+                "ok": false,
+                "fatal": false,
+                "status": 409,
+                "phase": "kick",
+                "code": "gateway_unverified",
+                "message": "封禁移除前复核未通过，未移出成员",
+            });
+        }
+    } else if gateway::ban_verdict(&child) != "clear" {
+        return json!({
+            "ok": false,
+            "fatal": false,
+            "status": 409,
+            "phase": "kick",
+            "code": "member_state_changed",
+            "message": "成员状态已变化，未执行轮换移出",
+        });
+    }
+    let Some(mother) = st.mother(mother_id).cloned() else {
+        return json!({
+            "ok": false,
+            "fatal": true,
+            "status": 404,
+            "phase": "kick",
+            "code": "mother_not_found",
+            "message": "母号不存在",
+        });
+    };
+    if !json::truthy(json::at(&mother, "accountId"))
+        || managers::team_manager_contexts(st, mother_id, &email).is_empty()
+    {
+        return json!({
+            "ok": false,
+            "fatal": true,
+            "status": 400,
+            "phase": "kick",
+            "code": "workspace_owner_token_required",
+            "message": "没有可用的其他管理者执行移出",
+        });
+    }
+    let latest_members = query_all_members(ctx, st, mother_id).await;
+    if json::at(&latest_members, "ok").as_bool() != Some(true) {
+        return json!({
+            "ok": false,
+            "fatal": true,
+            "status": status_or(&latest_members, 502),
+            "phase": "kick",
+            "code": truthy_or(&[json::at(&latest_members, "code")], json!("workspace_members_refresh_failed")),
+            "message": message_or(&latest_members, "workspace_members_refresh_failed"),
+        });
+    }
+    let raw_members = json::arr(&latest_members, "items");
+    let filtered_members =
+        exclude_previously_removed_members(raw_members, removed_member_ids, removed_member_emails);
+    st.update_mother(mother_id, |mother| {
+        json::set(mother, "members", json!(filtered_members));
+    });
+    model::reconcile_seat_claims_with_members(st, mother_id, &json!(filtered_members));
+    let Some(mother) = st.mother(mother_id).cloned() else {
+        return json::fail(404, "mother_not_found", "母号不存在");
+    };
+    let current_member_count = sync::workspace_member_count(&mother, 1);
+    if current_member_count <= 1 {
+        return json!({
+            "ok": false,
+            "fatal": false,
+            "status": 409,
+            "phase": "kick",
+            "code": "minimum_workspace_member_required",
+            "message": "至少保留一个工作区成员",
+        });
+    }
+    let matching_members = json::arr(&mother, "members")
+        .iter()
+        .filter(|member| {
+            upstream::member_is_active(member) && sync::member_matches_child_exact(&child, member)
+        })
+        .collect::<Vec<_>>();
+    let member = match matching_members.as_slice() {
+        [member] => (*member).clone(),
+        [] => {
+            return json!({
+                "ok": false,
+                "fatal": false,
+                "status": 502,
+                "phase": "kick",
+                "code": "member_snapshot_unavailable",
+                "message": "最新成员名单未找到唯一匹配的成员",
+            });
+        }
+        _ => {
+            return json!({
+                "ok": false,
+                "fatal": false,
+                "status": 409,
+                "phase": "kick",
+                "code": "member_identity_ambiguous",
+                "message": "最新成员名单存在多个同身份成员，未执行移出",
+            });
+        }
+    };
+    if !json::truthy(json::at(&member, "id")) {
+        return json!({
+            "ok": false,
+            "fatal": false,
+            "status": 502,
+            "phase": "kick",
+            "code": "member_snapshot_unavailable",
+            "message": "最新成员名单缺少成员 ID",
+        });
+    }
+    if !banned && sync::member_is_protected(&member, &mother) {
+        return json!({
+            "ok": false,
+            "fatal": false,
+            "status": 403,
+            "phase": "kick",
+            "code": "protected_workspace_member",
+            "message": "受保护的工作区成员不能轮换移出",
+        });
+    }
+    let kick_window = sync::selected_kick_window(st, &mother);
+    if let Removal::Overloaded { expires } = reason {
+        let workspace = json::s(&mother, "accountId");
+        let id = json::s(json::at(&child, "gateway"), "accountId");
+        if banned
+            || id.is_empty()
+            || upstream::member_is_owner(&member, &mother)
+            || gateway::is_team_admin(st, mother_id, child_id)
+            || !matches!(
+                json::lower_at(&member, "role").as_str(),
+                "member" | "standard-user" | "standard_user" | "user"
+            )
+            || json::lower_at(&member, "email") != json::lower_at(&child, "email")
+        {
+            return json::fail(
+                409,
+                "overload_member_unconfirmed",
+                "过载账号非普通成员或身份已变化",
+            );
+        }
+        let result = gateway::refresh_child_summary(ctx, st, mother_id, child_id).await;
+        let current = json::at(&result, "gateway");
+        if !json::ok(&result)
+            || json::s(current, "accountId") != id
+            || expires <= json::now_ms()
+            || !overload_member(current, workspace)
+        {
+            return json::fail(
+                409,
+                "overload_unconfirmed",
+                "过载记录已过期或网关账号已变化，跳过移出",
+            );
+        }
+    } else if !banned && kick_window != "time" {
+        // 排队期间额度可能已经重置，按邮箱重新读取当前网关记录
+        let result = gateway::refresh_child_summary(ctx, st, mother_id, child_id).await;
+        let current = json::at(&result, "gateway");
+        if !json::ok(&result)
+            || json::s(current, "workspaceId") != json::s(&mother, "accountId")
+            || gateway::exhausted_until(current, &kick_window).is_none()
+        {
+            return json::fail(
+                409,
+                "quota_unconfirmed",
+                "网关未确认当前窗口额度耗尽，已暂停轮换",
+            );
+        }
+    }
+    let was_admin = gateway::is_team_admin(st, mother_id, child_id);
+    let remote = members::remove_workspace_member(
+        ctx,
+        st,
+        mother_id,
+        &member,
+        &json!({ "excludeManagerEmail": json::text(&member, "email") }),
+    )
+    .await;
+    if !json::ok(&remote) {
+        let roster_unconfirmed = json::s(&remote, "code") == "roster_unconfirmed";
+        let mut failure = merge_object(json!({ "id": child_id, "email": email }), &remote);
+        json::set(&mut failure, "ok", json!(false));
+        json::set(&mut failure, "fatal", json!(roster_unconfirmed));
+        json::set(&mut failure, "phase", json!("kick"));
+        return failure;
+    }
+    push_unique(removed_member_ids, json::at(&member, "id"));
+    push_unique(removed_member_ids, json::at(&member, "accountUserId"));
+    push_unique_string(removed_member_emails, json::s(&member, "email"));
+    let member_id = json::at(&member, "id").clone();
+    st.update_mother(mother_id, |mother| {
+        let kept = json::arr(mother, "members")
+            .iter()
+            .filter(|item| json::at(item, "id") != &member_id)
+            .cloned()
+            .collect::<Vec<_>>();
+        json::set(mother, "members", json!(kept));
+    });
+    let claim = match (st.mother(mother_id), st.child(child_id)) {
+        (Some(mother), Some(child)) => model::seat_claim_for_child(st, mother, child),
+        _ => None,
+    };
+    if let Some(claim) = claim {
+        model::release_seat_claim(st, &claim);
+    }
+    let removed_at = json::now_iso();
+    let Some(child_now) = st.child(child_id) else {
+        return json::fail(404, "member_not_found", "成员记录不存在");
+    };
+    let banned = banned || sync::child_is_banned(child_now);
+    let team = st
+        .mother(mother_id)
+        .map(|mother| json::text(mother, "team"))
+        .unwrap_or_default();
+    let (retry_after, retry_reason) = match reason {
+        _ if banned => (None, "account_banned".to_owned()),
+        Removal::Overloaded { expires } => (
+            Some(json::iso_from_ms(expires)),
+            "server_is_overloaded".to_owned(),
+        ),
+        _ => (
+            sync::quota_retry_after(st, child_now, &kick_window),
+            sync::quota_kick_reason(child_now, &kick_window),
+        ),
+    };
+    let rejoin_eligible = !banned && retry_after.is_some();
+    st.update_child(child_id, |child| {
+        json::set(
+            child,
+            "status",
+            json!(if banned { "banned" } else { "kicked" }),
+        );
+        json::set(child, "retryReason", json!(retry_reason));
+        json::set(child, "rejoinEligible", json!(rejoin_eligible));
+        if let Some(membership) = model::membership_for_mut(child, &team, true) {
+            json::set(membership, "status", json!("kicked"));
+            json::set(membership, "removedAt", json!(removed_at));
+            json::set(membership, "reason", json!(retry_reason));
+            json::set(membership, "retryAfter", json!(retry_after));
+            json::set(membership, "rejoinEligible", json!(rejoin_eligible));
+        }
+        if model::workspace_id_key(json::s(child, "team")) == model::workspace_id_key(&team) {
+            let replacement = json::arr(child, "workspaceHistory")
+                .iter()
+                .find(|entry| {
+                    json::s(entry, "status") == "active" && json::truthy(json::at(entry, "team"))
+                })
+                .and_then(|entry| entry.get("team"))
+                .cloned()
+                .unwrap_or(Value::Null);
+            json::set(child, "team", replacement);
+        }
+    });
+    if let Some(child_now) = st.child(child_id).cloned() {
+        st.update_mother(mother_id, |mother| {
+            managers::remove_team_owner_for_child(mother, &child_now);
+        });
+    }
+    st.update_child(child_id, |child| {
+        if !banned && json::truthy(json::at(child, "team")) {
+            json::set(child, "status", json!("active"));
+        }
+    });
+    if !banned && matches!(reason, Removal::Overloaded { .. }) {
+        gateway::mark_pending_release(
+            st,
+            child_id,
+            mother_id,
+            false,
+            &json!({"code":"image_return_pending","message":"等待回到 ChatGPT Image"}),
+        );
+        ctx.checkpoint(st).await;
+    }
+    let released = gateway::release_member(ctx, st, mother_id, child_id, banned).await;
+    let gateway_ok = json::ok(&released);
+    let gateway_failure = if gateway_ok {
+        Value::Null
+    } else {
+        json!({
+            "id": child_id,
+            "email": email,
+            "ok": false,
+            "status": status_or(&released, 502),
+            "phase": "gateway",
+            "code": truthy_or(&[json::at(&released, "code")], json!("gateway_release_failed")),
+            "message": format!(
+                "已移出 Team，但网关账号未处理：{}",
+                message_or(&released, "gateway_release_failed")
+            ),
+        })
+    };
+    ctx.checkpoint(st).await;
+    json!({
+        "ok": true,
+        "removed": true,
+        "id": child_id,
+        "email": email,
+        "memberId": member_id,
+        "banned": banned,
+        "admin": was_admin,
+        "reason": retry_reason,
+        "removedAt": removed_at,
+        "gatewayOk": gateway_ok,
+        "gatewayRelease": released,
+        "gatewayFailure": gateway_failure,
+    })
+}
+
 /// 原 `refillTeam`（4560-4571）
 pub(crate) async fn refill_team(
     ctx: &Ctx,
@@ -878,6 +1255,10 @@ pub(crate) async fn refill_team(
         return json::fail(404, "mother_not_found", "mother_not_found");
     }
     begin_rotation_progress(st, mother_id);
+    if json::flag(options, "rotateOverloaded") && !json::flag(options, "poolSynced") {
+        let prepared = manual_options(ctx, st, options, None).await;
+        return refill_team_internal(ctx, st, mother_id, &prepared).await;
+    }
     refill_team_internal(ctx, st, mother_id, options).await
 }
 
@@ -898,7 +1279,9 @@ async fn ensure_team_admin(
         .children
         .iter()
         .filter(|child| {
-            model::is_child_member_of_team(child, team) && !gateway::child_banned(child)
+            model::is_child_member_of_team(child, team)
+                && !gateway::child_banned(child)
+                && json::s(child, "joinStatus") != "approved_pending_sync"
         })
         .map(|child| json::text(child, "id"))
         .filter(|id| !id.is_empty())
@@ -1114,6 +1497,44 @@ async fn management_unavailable_result(
     })
 }
 
+/// 补位只读本次授权后的 RS 账号。名单同步独立更新成员资料。
+async fn verify_refill(ctx: &Ctx, st: &State, child_id: &str) -> Result<(), Value> {
+    let email = st
+        .child(child_id)
+        .map(|child| json::lower_at(child, "email"))
+        .unwrap_or_default();
+    if email.is_empty() {
+        return Err(json::fail(
+            409,
+            "refill_email_missing",
+            "补位待确认：缺少账号邮箱",
+        ));
+    }
+    let accounts = gateway::accounts_by_email(ctx, &email).await?;
+    let [account] = accounts.as_slice() else {
+        return Err(json::fail(
+            409,
+            "refill_account_missing",
+            "重新授权后无法按邮箱唯一匹配网关账号",
+        ));
+    };
+    if json::lower_at(account, "planType") != "team" {
+        return Err(json::fail(
+            409,
+            "team_plan_unconfirmed",
+            "重新授权后尚未确认 Team 订阅",
+        ));
+    }
+    if !gateway::refill_verified(account, json::at(&st.settings, "gateway")) {
+        return Err(json::fail(
+            409,
+            "refill_unconfirmed",
+            "已确认 Team 订阅，GPT Pro 唯一分组、启用状态或并发权重未通过核验",
+        ));
+    }
+    Ok(())
+}
+
 /// 原 `refillTeamInternal`（4573-4996）
 pub(crate) async fn refill_team_internal(
     ctx: &Ctx,
@@ -1124,6 +1545,9 @@ pub(crate) async fn refill_team_internal(
     let Some(initial_mother) = st.mother(mother_id).cloned() else {
         return json::fail(404, "mother_not_found", "mother_not_found");
     };
+    if managers::needs_ban_review(&initial_mother) {
+        return managers::review_required();
+    }
     let team = json::s(&initial_mother, "team").to_owned();
     let account_id = json::text(&initial_mother, "accountId");
     let skip_kick = json::flag(options, "skipKick");
@@ -1132,6 +1556,28 @@ pub(crate) async fn refill_team_internal(
     let rotate_exhausted = json::flag(options, "rotateExhausted");
     let pool_synced = json::flag(options, "poolSynced");
     let pool_unavailable_option = json::flag(options, "poolUnavailable");
+    if managers::team_management_blocked(st, mother_id) {
+        let none = Value::Null;
+        let no_admins: Vec<String> = Vec::new();
+        return management_unavailable_result(
+            ctx,
+            st,
+            ManagementEarly {
+                mother_id,
+                team: &team,
+                rotate_exhausted,
+                mother_usable: false,
+                usable_admins: &no_admins,
+                gateway_check: &none,
+                gateway_retried: &none,
+                mother_gateway: &none,
+                workspace: &none,
+                kick_failures: &[],
+                join_failures: &[],
+            },
+        )
+        .await;
+    }
 
     // 0. 令牌与封禁以网关账号为准：母号、管理员、成员
     let gateway_check = gateway::hydrate_team(ctx, st, mother_id).await;
@@ -1582,7 +2028,7 @@ pub(crate) async fn refill_team_internal(
         }));
     }
 
-    // B.3 3. 计算移出候选：封禁的子号与管理员；额度耗尽只在定时维护的轮换里移出。banSignal 账号仍交给封禁链路。
+    // B.3 3. 计算移出候选：封禁的子号与管理员；额度耗尽只在定时维护的轮换里移出。尚未落地为本地封禁的 banSignal 仍交给封禁链路。
     let rotation_budget_before = st
         .mother(mother_id)
         .map_or_else(|| json!({}), model::daily_rotation_budget);
@@ -1592,7 +2038,16 @@ pub(crate) async fn refill_team_internal(
         || "5h".to_owned(),
         |mother| sync::selected_kick_window(st, mother),
     );
-    let kick_description = if !rotate_exhausted {
+    let expiries = json::at(options, "overloadExpiries");
+    if let Some(error) = options.get("overloadError") {
+        kick_failures.push(
+            json!({"ok":false, "phase":"kick", "code":"overload_check_failed",
+            "message":format!("过载轮换跳过：{}", json::s(error,"message"))}),
+        );
+    }
+    let kick_description = if expiries.is_object() {
+        "封禁或近 24 小时至少两次过载的账号".to_owned()
+    } else if !rotate_exhausted {
         "封禁的子号和管理员".to_owned()
     } else if kick_window == "time" {
         format!("封禁或加入超过 {kick_after_hours} 小时的账号")
@@ -1626,6 +2081,7 @@ pub(crate) async fn refill_team_internal(
         })
         .collect::<Vec<_>>();
     let (mother_usable, usable_admins) = gateway::management_state(st, mother_id);
+    let management_available = mother_usable || !usable_admins.is_empty();
     let mut banned_candidates = Vec::new();
     let mut ordinary_candidates = Vec::new();
     if !skip_kick {
@@ -1633,11 +2089,11 @@ pub(crate) async fn refill_team_internal(
             let Some(child) = st.child(child_id) else {
                 continue;
             };
-            if json::flag(child, "banSignal") {
+            if awaits_ban_sync(child) {
                 continue;
             }
             let verdict = gateway::ban_verdict(child);
-            if verdict == "banned" && !gateway::summary_banned(json::at(child, "gateway")) {
+            if verdict == "banned" && !gateway_ban_or_absent(child) {
                 kick_failures.push(json!({"id":child_id,"ok":false,"code":"gateway_unverified","message":"网关未确认封禁，跳过移出"}));
                 continue;
             }
@@ -1648,7 +2104,7 @@ pub(crate) async fn refill_team_internal(
                     &json::text(child, "email"),
                     verdict,
                     is_admin,
-                    mother_usable,
+                    management_available,
                 ) {
                     kick_failures.push(failure);
                 } else if verdict == "banned" {
@@ -1659,6 +2115,7 @@ pub(crate) async fn refill_team_internal(
             let summary = json::at(child, "gateway");
             if !gateway::summary_known(summary)
                 || json::flag(summary, "groupMismatch")
+                || json::flag(summary, "workspaceMismatch")
                 || json::s(summary, "workspaceId") != account_id
             {
                 continue;
@@ -1667,21 +2124,31 @@ pub(crate) async fn refill_team_internal(
                 && if kick_window == "time" {
                     sync::time_kick_expired(st, child, &team, kick_after_hours)
                 } else {
-                    sync::membership_quota_is_exhausted(st, child, &team, &kick_window)
-                        || (json::s(child, "team") == team
-                            && json::at(json::at(child, "lastProbe"), "ok").as_bool() == Some(true)
-                            && sync::quota_is_exhausted(
-                                st,
-                                child,
-                                json::at(child, "lastProbe"),
-                                &kick_window,
-                            ))
+                    gateway::exhausted_until(summary, &kick_window).is_some()
                 };
-            if exhausted {
+            if exhausted
+                || (overload_expiry(summary, &account_id, expiries).is_some()
+                    && !gateway::is_team_admin(st, mother_id, child_id))
+            {
                 ordinary_candidates.push(child_id.clone());
             }
         }
     }
+    let replacements = if !rotate_exhausted && !ordinary_candidates.is_empty() {
+        let identities = policy::team_management_identities(&st.mothers);
+        st.mother(mother_id).map_or(0, |mother| {
+            refill_candidate_pool(
+                st,
+                mother,
+                &identities,
+                force_free_auth,
+                pool_unavailable_option,
+            )
+            .len()
+        })
+    } else {
+        0
+    };
     let removal_candidates = banned_candidates
         .into_iter()
         .chain(ordinary_candidates)
@@ -1700,7 +2167,6 @@ pub(crate) async fn refill_team_internal(
         };
         let email = json::text(&child, "email");
         let banned = gateway::ban_verdict(&child) == "banned";
-        let was_admin = gateway::is_team_admin(st, mother_id, &child_id);
         let budget = st
             .mother(mother_id)
             .map_or_else(|| json!({}), model::daily_rotation_budget);
@@ -1712,221 +2178,66 @@ pub(crate) async fn refill_team_internal(
             }));
             continue;
         }
-        let mother = st
-            .mother(mother_id)
-            .cloned()
-            .unwrap_or_else(|| initial_mother.clone());
-        if managers::team_manager_context(st, mother_id).is_none()
-            || !json::truthy(json::at(&mother, "accountId"))
+        let reason = if banned {
+            Removal::Banned
+        } else if rotate_exhausted {
+            Removal::Scheduled
+        } else if let Some(expires) =
+            overload_expiry(json::at(&child, "gateway"), &account_id, expiries)
         {
-            kick_failures.push(json!({
-                "id": child_id,
-                "email": email,
-                "ok": false,
-                "status": 400,
-                "message": "workspace_credentials_required",
-            }));
-            sync_failed = true;
-            break;
-        }
-        let latest_members = query_all_members(ctx, st, mother_id).await;
-        if json::at(&latest_members, "ok").as_bool() != Some(true) {
-            kick_failures.push(json!({
-                "id": child_id,
-                "email": email,
-                "ok": false,
-                "status": status_or(&latest_members, 502),
-                "message": message_or(&latest_members, "workspace_members_refresh_failed"),
-            }));
-            sync_failed = true;
-            break;
-        }
-        let raw_members = json::arr(&latest_members, "items");
-        let filtered_members = exclude_previously_removed_members(
-            raw_members,
-            &removed_member_ids,
-            &removed_member_emails,
-        );
-        st.update_mother(mother_id, |mother| {
-            json::set(mother, "members", json!(filtered_members));
-        });
-        model::reconcile_seat_claims_with_members(st, mother_id, &json!(filtered_members));
-        let mother = st
-            .mother(mother_id)
-            .cloned()
-            .unwrap_or_else(|| initial_mother.clone());
-        let fallback = i64::try_from(active_ids.len())
-            .unwrap_or(i64::MAX)
-            .saturating_add(1);
-        let current_member_count = sync::workspace_member_count(&mother, fallback);
-        if current_member_count <= 1 {
-            kick_failures.push(json!({
-                "id": child_id,
-                "email": email,
-                "ok": false,
-                "status": 409,
-                "message": "minimum_workspace_member_required",
-            }));
-            break;
-        }
-        let Some(member) =
-            active_member_with_email_exact(json::arr(&mother, "members"), json::s(&child, "email"))
-                .cloned()
-        else {
-            kick_failures.push(json!({
-                "id": child_id,
-                "email": email,
-                "ok": false,
-                "status": 502,
-                "message": "member_snapshot_unavailable",
-            }));
+            if kicked.len() >= replacements {
+                kick_failures.push(json!({"ok":false,"phase":"kick","id":child_id,
+                    "code":"refill_source_empty","message":"GPT Free 可用候选不足，保留过载成员"}));
+                continue;
+            }
+            Removal::Overloaded { expires }
+        } else {
             continue;
         };
-        if !json::truthy(json::at(&member, "id")) {
-            kick_failures.push(json!({
-                "id": child_id,
-                "email": email,
-                "ok": false,
-                "status": 502,
-                "message": "member_snapshot_unavailable",
-            }));
-            continue;
-        }
-        if sync::member_is_protected(&member, &mother) && !banned {
-            kick_failures.push(json!({
-                "id": child_id,
-                "email": email,
-                "ok": false,
-                "status": 403,
-                "message": "protected_workspace_member",
-            }));
-            continue;
-        }
-        let remote = members::remove_workspace_member(
+        let outcome = remove_member_safely(
             ctx,
             st,
             mother_id,
-            &member,
-            &json!({ "excludeManagerEmail": json::text(&member, "email") }),
+            &child_id,
+            reason,
+            &mut removed_member_ids,
+            &mut removed_member_emails,
         )
         .await;
-        if !json::ok(&remote) {
-            kick_failures.push(merge_object(
-                json!({ "id": child_id, "email": email }),
-                &remote,
-            ));
-            if json::s(&remote, "code") == "roster_unconfirmed" {
+        if !json::ok(&outcome) {
+            let fatal = json::flag(&outcome, "fatal");
+            let mut failure = outcome;
+            json::del(&mut failure, "fatal");
+            json::set(&mut failure, "id", json!(child_id));
+            json::set(&mut failure, "email", json!(email));
+            kick_failures.push(failure);
+            if fatal {
                 sync_failed = true;
                 break;
             }
             continue;
         }
-        push_unique(&mut removed_member_ids, json::at(&member, "id"));
-        push_unique(&mut removed_member_ids, json::at(&member, "accountUserId"));
-        push_unique_string(&mut removed_member_emails, json::s(&member, "email"));
-        let member_id = json::at(&member, "id").clone();
-        st.update_mother(mother_id, |mother| {
-            let kept = json::arr(mother, "members")
-                .iter()
-                .filter(|item| json::at(item, "id") != &member_id)
-                .cloned()
-                .collect::<Vec<_>>();
-            json::set(mother, "members", json!(kept));
-        });
-        let claim = match (st.mother(mother_id), st.child(&child_id)) {
-            (Some(mother), Some(child)) => model::seat_claim_for_child(st, mother, child),
-            _ => None,
-        };
-        if let Some(claim) = claim {
-            model::release_seat_claim(st, &claim);
-        }
-        let removed_at = json::now_iso();
-        let Some(child_now) = st.child(&child_id) else {
-            continue;
-        };
-        let banned = banned || sync::child_is_banned(child_now);
-        let retry_after = if banned {
-            None
-        } else {
-            sync::quota_retry_after(st, child_now, &kick_window, &team)
-        };
-        let retry_reason = if banned {
-            "account_banned".to_owned()
-        } else {
-            sync::quota_kick_reason(child_now, &kick_window)
-        };
-        let rejoin_eligible = !banned && retry_after.is_some();
-        st.update_child(&child_id, |child| {
-            json::set(
-                child,
-                "status",
-                json!(if banned { "banned" } else { "kicked" }),
-            );
-            json::set(child, "retryReason", json!(retry_reason));
-            json::set(child, "rejoinEligible", json!(rejoin_eligible));
-            if let Some(membership) = model::membership_for_mut(child, &team, true) {
-                json::set(membership, "status", json!("kicked"));
-                json::set(membership, "removedAt", json!(removed_at));
-                json::set(membership, "reason", json!(retry_reason));
-                json::set(membership, "retryAfter", json!(retry_after));
-                json::set(membership, "rejoinEligible", json!(rejoin_eligible));
-            }
-            if model::workspace_id_key(json::s(child, "team")) == model::workspace_id_key(&team) {
-                let replacement = json::arr(child, "workspaceHistory")
-                    .iter()
-                    .find(|entry| {
-                        json::s(entry, "status") == "active"
-                            && json::truthy(json::at(entry, "team"))
-                    })
-                    .and_then(|entry| entry.get("team"))
-                    .cloned()
-                    .unwrap_or(Value::Null);
-                json::set(child, "team", replacement);
-            }
-        });
-        if let Some(child_now) = st.child(&child_id).cloned() {
-            st.update_mother(mother_id, |mother| {
-                managers::remove_team_owner_for_child(mother, &child_now);
-            });
-        }
-        st.update_child(&child_id, |child| {
-            if !banned && json::truthy(json::at(child, "team")) {
-                json::set(child, "status", json!("active"));
-            }
-        });
-        // 移出后处理网关账号：封禁的删除，轮换出去的回到 Free 池
-        let released = gateway::release_member(ctx, st, mother_id, &child_id, banned).await;
-        if !json::ok(&released) {
-            kick_failures.push(json!({
-                "id": child_id,
-                "email": email,
-                "ok": false,
-                "status": status_or(&released, 502),
-                "phase": "gateway",
-                "code": json::at(&released, "code").clone(),
-                "message": format!(
-                    "已移出 Team，但网关账号未处理：{}",
-                    message_or(&released, "gateway_release_failed")
-                ),
-            }));
+        let gateway_failure = json::at(&outcome, "gatewayFailure").clone();
+        if !gateway_failure.is_null() {
+            kick_failures.push(gateway_failure);
         }
         gateway_releases.push(json!({
             "id": child_id,
             "email": email,
-            "banned": banned,
-            "admin": was_admin,
-            "result": released,
+            "banned": json::at(&outcome, "banned").clone(),
+            "admin": json::at(&outcome, "admin").clone(),
+            "reason": json::at(&outcome, "reason"),
+            "result": json::at(&outcome, "gatewayRelease").clone(),
         }));
-        if was_admin {
+        if json::flag(&outcome, "admin") {
             admin_removed = true;
         }
         kicked.push(child_id);
-        if !banned {
+        if !json::flag(&outcome, "banned") {
             st.update_mother(mother_id, |mother| {
                 model::consume_daily_rotation(mother);
             });
         }
-        ctx.checkpoint(st).await;
     }
 
     join_failures.extend(owner_role_retry_failures);
@@ -2011,15 +2322,8 @@ pub(crate) async fn refill_team_internal(
         .mother(mother_id)
         .cloned()
         .unwrap_or_else(|| initial_mother.clone());
-    let mut candidate_pool =
+    let candidate_pool =
         refill_candidate_pool(st, &mother, &identities, force_free_auth, pool_unavailable);
-    candidate_pool.retain(|id| {
-        st.child(id).is_some_and(|child| {
-            !json::arr(json::at(&mother, "officialRoster"), "invitations")
-                .iter()
-                .any(|row| json::lower_at(row, "email") == json::lower_at(child, "email"))
-        })
-    });
     let mut joined = Vec::new();
     let mut accepted_seats = 0_i64;
     let mut seat_selection_blocked = false;
@@ -2166,82 +2470,22 @@ pub(crate) async fn refill_team_internal(
                     "pushTeamJson": false,
                 }),
                 &json!({
+                    "refill": true,
                     "selectedSeatType": selected_seat_type,
                     "seatReservations": seat_reservations,
                 }),
             )
             .await;
-            if json::s(&remote, "code") == "roster_unconfirmed"
-                || json::s(&remote, "phase") == "seat_capacity"
+            let accepted = json::flag(&remote, "accepted");
+            if accepted {
+                accepted_seats = accepted_seats.saturating_add(1);
+            }
+            if json::s(&remote, "phase") == "seat_capacity"
+                || json::flag(&remote, "seatClaimed") && !accepted
             {
                 seat_selection_blocked = true;
                 join_failures.push(remote);
                 break;
-            }
-            if json::truthy(json::at(&remote, "accepted")) {
-                update_rotation_progress(
-                    st,
-                    mother_id,
-                    "approve",
-                    &json!({
-                        "message": "正在接受 Team 邀请",
-                        "account": child_email,
-                    }),
-                );
-                if json::text(&remote, "phase") != "seat_type_mismatch" {
-                    update_rotation_progress(
-                        st,
-                        mother_id,
-                        "member",
-                        &json!({
-                            "message": "账号已进入 Team，正在确认身份",
-                            "account": child_email,
-                        }),
-                    );
-                    let owner_attempted = st.child(&child_id).is_some_and(|child| {
-                        matches!(json::s(child, "ownerRoleStatus"), "applied" | "failed")
-                    });
-                    if owner_attempted {
-                        update_rotation_progress(
-                            st,
-                            mother_id,
-                            "owner",
-                            &json!({
-                                "message": "正在设置为 Team 所有者",
-                                "account": child_email,
-                            }),
-                        );
-                    }
-                    if json::ok(&remote) || json::text(&remote, "phase") == "team_token" {
-                        update_rotation_progress(
-                            st,
-                            mother_id,
-                            "team_json",
-                            &json!({
-                                "message": if json::ok(&remote) {
-                                    "Team JSON 已获取"
-                                } else {
-                                    "正在获取该空间的 Team JSON"
-                                },
-                                "account": child_email,
-                            }),
-                        );
-                    }
-                }
-            }
-            if json::at(&remote, "accepted").as_bool() == Some(true) {
-                let has_membership = st
-                    .child(&child_id)
-                    .is_some_and(|child| model::membership_for(child, &team).is_some());
-                if !has_membership {
-                    st.update_child(&child_id, |child| {
-                        model::membership_for_mut(child, &team, true);
-                    });
-                }
-            }
-            let accepted = json::truthy(json::at(&remote, "accepted"));
-            if accepted {
-                accepted_seats = accepted_seats.saturating_add(1);
             }
             if !json::ok(&remote) {
                 let phase = json::text(&remote, "phase");
@@ -2273,17 +2517,16 @@ pub(crate) async fn refill_team_internal(
                 ));
                 continue;
             }
-            let team_auth = if json::truthy(json::at(&remote, "teamAuth")) {
-                json::at(&remote, "teamAuth").clone()
-            } else {
-                json!({ "ok": false, "status": 502, "message": "team_token_not_generated" })
-            };
-            let current_account_id = st
-                .mother(mother_id)
-                .map_or_else(String::new, |mother| json::text(mother, "accountId"));
-            st.update_child(&child_id, |child| {
-                json::set(child, "pendingWorkspaceId", json!(current_account_id));
-            });
+            update_rotation_progress(
+                st,
+                mother_id,
+                "team_json",
+                &json!({
+                    "message":"正在重新授权受邀账号并核对 Team 订阅", "account":child_email,
+                }),
+            );
+            let team_auth =
+                auth::acquire_team_json(ctx, st, mother_id, &child_id, &json!({})).await;
             if !json::ok(&team_auth) {
                 let ban_message = upstream::explicit_account_ban_message(&[&team_auth]);
                 if !ban_message.is_empty() {
@@ -2299,14 +2542,7 @@ pub(crate) async fn refill_team_internal(
                         }),
                     );
                 }
-                let join_status = st
-                    .child(&child_id)
-                    .map(|child| json::text(child, "joinStatus"))
-                    .filter(|status| status.starts_with("owner"))
-                    .map_or_else(
-                        || "member_confirmed_token_pending".to_owned(),
-                        |_| "owner_confirmed_token_pending".to_owned(),
-                    );
+                let join_status = "approved_pending_sync";
                 st.update_child(&child_id, |child| {
                     json::set(child, "joinStatus", json!(join_status));
                     if let Some(membership) = model::membership_for_mut(child, &team, true) {
@@ -2328,27 +2564,40 @@ pub(crate) async fn refill_team_internal(
                 }));
                 continue;
             }
-            let adopt_gateway = json::at(&team_auth, "gateway");
-            if !json::ok(adopt_gateway) {
-                let gateway_message = json::text(adopt_gateway, "message");
-                let gateway_reason = if !gateway_message.is_empty() {
-                    gateway_message
-                } else if adopt_gateway.is_object() {
-                    "网关未返回成员确认".to_owned()
-                } else {
-                    "team_auth 未返回 gateway 状态".to_owned()
-                };
-                join_failures.push(json!({
-                    "id": child_id,
-                    "email": child_email,
-                    "ok": false,
-                    "status": status_or(adopt_gateway, 502),
-                    "phase": "gateway",
-                    "code": truthy_or(&[json::at(adopt_gateway, "code")], json!("gateway_member_not_confirmed")),
-                    "message": format!("已加入 Team，但网关账号未转为成员：{gateway_reason}"),
-                }));
+            update_rotation_progress(
+                st,
+                mother_id,
+                "member",
+                &json!({
+                    "message":"正在核对受邀账号的订阅和分组", "account":child_email,
+                }),
+            );
+            if let Err(mut failure) = verify_refill(ctx, st, &child_id).await {
+                st.update_child(&child_id, |child| {
+                    json::set(child, "joinStatus", json!("approved_pending_sync"));
+                    if let Some(membership) = model::membership_for_mut(child, &team, false) {
+                        json::set(membership, "joinStatus", json!("approved_pending_sync"));
+                    }
+                });
+                json::set(&mut failure, "phase", json!("gateway"));
+                json::set(&mut failure, "id", json!(child_id));
+                json::set(&mut failure, "email", json!(child_email));
+                join_failures.push(failure);
+                continue;
             }
+            st.update_child(&child_id, |child| {
+                apply_joined_confirmed(child, &team, &Value::Null);
+                if let Some(membership) = model::membership_for_mut(child, &team, false) {
+                    json::set(
+                        membership,
+                        "seatType",
+                        json::at(&remote, "seatType").clone(),
+                    );
+                }
+                json::set(child, "pendingWorkspaceId", Value::Null);
+            });
             joined.push(child_id);
+            ctx.checkpoint(st).await;
         }
     }
     let unfilled_seats = (join_target - accepted_seats as f64).max(0.0);
@@ -2417,55 +2666,27 @@ pub(crate) async fn refill_team_internal(
         }));
     }
 
-    // B.3 9. 复核成员和席位。
+    // B.3 9. 更新成员资料和席位。
     update_rotation_progress(
         st,
         mother_id,
         "verify",
-        &json!({ "message": "正在复核成员和席位" }),
+        &json!({ "message": "正在更新席位与成员资料" }),
     );
     let synced = sync::sync_mother_workspace(ctx, st, mother_id, &json!({})).await;
-    let synced_members: &[Value] = if json::ok(&synced) {
-        json::arr(&synced, "members")
-    } else {
+    // 末次同步用于更新展示与席位，不以名单可见性否决已确认的 Team 订阅。
+    if !json::ok(&synced) && accepted_seats == 0 {
         join_failures.push(json!({"phase":"read_back","ok":false,"message":message_or(&synced,"workspace_sync_failed")}));
-        &[]
-    };
-    let joined_emails = synced_members
-        .iter()
-        .filter(|member| upstream::member_is_active(member))
-        .filter_map(|member| {
-            let email = json::s(member, "email");
-            (!email.is_empty()).then(|| email.to_lowercase())
-        })
-        .collect::<Vec<_>>();
-    let mut pending_sync = Vec::new();
-    for child_id in &joined {
-        let Some(child) = st.child(child_id).cloned() else {
-            continue;
-        };
-        let email_for_compare = json::s(&child, "email").to_lowercase();
-        if !joined_emails
-            .iter()
-            .any(|joined_email| joined_email == &email_for_compare)
+    }
+    for id in &joined {
+        if json::ok(&synced)
+            && let Some(child) = st.child(id)
+            && let Some(member) = active_member_with_email_exact(
+                json::arr(&synced, "members"),
+                json::s(child, "email"),
+            )
         {
-            st.update_child(child_id, |child| apply_pending_sync(child, &team));
-            pending_sync.push(child_id.clone());
-            join_failures.push(json!({
-                "id": child_id,
-                "email": json::text(&child, "email"),
-                "ok": false,
-                "status": 202,
-                "message": "membership_not_visible_after_approval",
-            }));
-        } else {
-            let joined_member =
-                active_member_with_email_exact(synced_members, json::s(&child, "email"))
-                    .cloned()
-                    .unwrap_or(Value::Null);
-            st.update_child(child_id, |child| {
-                apply_joined_confirmed(child, &team, &joined_member);
-            });
+            st.update_child(id, |child| apply_joined_confirmed(child, &team, member));
         }
     }
     if accepted_seats > 0 {
@@ -2493,14 +2714,18 @@ pub(crate) async fn refill_team_internal(
         .cloned()
         .unwrap_or_else(|| initial_mother.clone());
     let rotation_budget_after = model::daily_rotation_budget(&mother);
-    let joined_count = accepted_seats.max(i64::try_from(joined.len()).unwrap_or(i64::MAX));
-    let pending_setup =
-        accepted_seats.saturating_sub(i64::try_from(joined.len()).unwrap_or(i64::MAX));
+    let joined_count = joined.len();
+    let pending_setup = accepted_seats
+        .saturating_sub(i64::try_from(joined_count).unwrap_or(i64::MAX))
+        .max(0);
     let mut detail = format!("{team} ");
     if skip_kick {
         detail.push_str("仅补空位，不移出账号，");
     }
-    detail.push_str(&format!("移出 {} 个，加入 {joined_count}", kicked.len()));
+    detail.push_str(&format!(
+        "移出 {} 个，补位成功 {joined_count} 个",
+        kicked.len()
+    ));
     let deleted_count = gateway_releases
         .iter()
         .filter(|item| json::text(json::at(item, "result"), "action") == "deleted")
@@ -2519,9 +2744,6 @@ pub(crate) async fn refill_team_internal(
     }
     if unfilled_seats > 0.0 {
         detail.push_str(&format!("，未补齐 {} 个空位", number_text(unfilled_seats)));
-    }
-    if !pending_sync.is_empty() {
-        detail.push_str(&format!("（{} 个等待成员同步）", pending_sync.len()));
     }
     if !rotation_limit_skipped.is_empty() {
         detail.push_str(&format!(
@@ -2557,7 +2779,7 @@ pub(crate) async fn refill_team_internal(
                 json!({
                     "id": child_id,
                     "email": json::text(child, "email"),
-                    "pendingSync": pending_sync.iter().any(|id| id == child_id),
+                    "pendingSync": false,
                 })
             })
         })
@@ -2634,7 +2856,7 @@ pub(crate) async fn refill_team_internal(
             "joined": joined_count,
             "accepted": accepted_seats,
             "pendingSetup": pending_setup,
-            "pendingSync": pending_sync.len(),
+            "pendingSync": 0,
             "pushed": 0,
             "skipped": rotation_limit_skipped.len(),
             "unfilledSeats": number_value(unfilled_seats),
@@ -2653,11 +2875,6 @@ pub(crate) async fn refill_team_internal(
         .map(|child| model::public_child(child, None))
         .collect::<Vec<_>>();
     let public_joined = joined
-        .iter()
-        .filter_map(|child_id| st.child(child_id))
-        .map(|child| model::public_child(child, None))
-        .collect::<Vec<_>>();
-    let public_pending = pending_sync
         .iter()
         .filter_map(|child_id| st.child(child_id))
         .map(|child| model::public_child(child, None))
@@ -2683,7 +2900,7 @@ pub(crate) async fn refill_team_internal(
         "joined": public_joined,
         "acceptedSeats": accepted_seats,
         "unfilledSeats": number_value(unfilled_seats),
-        "pendingSync": public_pending,
+        "pendingSync": [],
         "kickFailures": kick_failures,
         "joinFailures": join_failures,
         "rotationLimitSkipped": rotation_limit_skipped,
@@ -2752,13 +2969,21 @@ pub(crate) async fn refill_all_teams(
             continue;
         }
         let team = json::text(mother, "team");
-        if mother_is_banned(mother) && !team_has_unbanned_admin(st, &id, &team) {
+        if managers::needs_ban_review(mother) {
+            skipped.push(skipped_team_with_reason(
+                &id,
+                &team,
+                "授权结果待核实，暂停自动操作",
+            ));
+            continue;
+        }
+        if managers::team_management_blocked(st, &id) {
             skipped.push(skipped_team(&id, &team));
             continue;
         }
         configured.push(id);
     }
-    let team_options = refill_pool_options(options, pool_ok);
+    let team_options = manual_options(ctx, st, options, Some(&pool)).await;
     let total = u64::try_from(configured.len()).unwrap_or(u64::MAX);
     let mut teams = Vec::with_capacity(configured.len());
     let mut cancelled = false;
@@ -3095,9 +3320,733 @@ mod tests {
         }
     }
 
+    #[derive(Default)]
+    struct WorkspaceHost {
+        invite_response: Option<Value>,
+        released_account: std::sync::Mutex<Option<Value>>,
+        directory: Option<Vec<Value>>,
+        members: std::sync::Mutex<Vec<Value>>,
+        requests: std::sync::Mutex<Vec<(String, String)>>,
+    }
+
+    #[async_trait]
+    impl FleetHost for WorkspaceHost {
+        async fn call(&self, _: &str, _: Value, _: Vec<u8>) -> Result<(Value, Vec<u8>), Fault> {
+            Err(fault("offline"))
+        }
+        async fn admin_http(
+            &self,
+            method: &str,
+            uri: &str,
+            _: Vec<(String, Vec<u8>)>,
+            body: Vec<u8>,
+            _: Duration,
+        ) -> Result<HttpReply, Fault> {
+            let Some(items) = &self.directory else {
+                return Err(fault("offline"));
+            };
+            let reply = |data: Value| {
+                Ok(HttpReply {
+                    status: 200,
+                    headers: vec![],
+                    body: serde_json::to_vec(&json!({"code":200,"data":data})).unwrap(),
+                })
+            };
+            if uri.starts_with("/api/admin/account-groups/options?") {
+                return reply(
+                    json!({"items":[{"id":"img","name":"ChatGPT Image"},{"id":"free","name":"GPT Free"},{"id":"pro","name":"GPT Pro"}]}),
+                );
+            }
+            if uri == "/api/admin/accounts/overload-expiries" {
+                return reply(json!({"rs":json::iso_from_ms(json::now_ms()+60000)}));
+            }
+            let mut released = self.released_account.lock().unwrap();
+            match (method, uri) {
+                ("GET", "/api/admin/accounts/detail?accountId=rs") => {
+                    return reply(released.clone().unwrap_or_else(|| items[0].clone()));
+                }
+                ("POST", "/api/admin/accounts/refresh") => {
+                    assert_eq!(
+                        serde_json::from_slice::<Value>(&body).unwrap()["accountId"],
+                        "rs"
+                    );
+                    *released = Some(
+                        json!({"id":"rs","email":"target@example.com","accountId":"personal","planType":"free","enabled":true,"hasRefreshToken":true}),
+                    );
+                    return reply(json!({}));
+                }
+                ("POST", "/api/admin/accounts/batch-update") => {
+                    let patch: Value = serde_json::from_slice(&body).unwrap();
+                    assert_eq!(patch["accountIds"], json!(["rs"]));
+                    assert_eq!(patch["groupIds"], json!(["img"]));
+                    released.as_mut().unwrap()["groups"] =
+                        json!([{"id":"img","name":"ChatGPT Image"}]);
+                    return reply(json!({}));
+                }
+                _ => {}
+            }
+            assert_eq!(method, "GET");
+            assert!(
+                uri.starts_with("/api/admin/accounts?")
+                    || uri.starts_with("/api/admin/accounts/status-page?")
+            );
+            Ok(HttpReply {
+                status: 200,
+                headers: vec![],
+                body: serde_json::to_vec(
+                    &json!({"code":200,"data":{"items":items,"page":{"total":items.len()}}}),
+                )
+                .unwrap(),
+            })
+        }
+        async fn http(&self, _: HttpRoute, call: HttpCall) -> Result<HttpReply, Fault> {
+            self.requests
+                .lock()
+                .unwrap()
+                .push((call.method.clone(), call.url.clone()));
+            let reply = |status: u16, body: Value| {
+                Ok(HttpReply {
+                    status,
+                    headers: vec![],
+                    body: serde_json::to_vec(&body).unwrap(),
+                })
+            };
+            if let Some(response) = &self.invite_response {
+                if call.method == "POST" && call.url.ends_with("/invites") {
+                    return reply(
+                        200,
+                        json!({"account_invites":[{"id":"invite-a","email":"target@example.com"}]}),
+                    );
+                }
+                if call.method == "POST" && call.url.ends_with("/invites/accept") {
+                    return reply(200, response.clone());
+                }
+                if call.url.contains("/subscriptions?") {
+                    return reply(
+                        200,
+                        json!({"seats_entitled":5,"seats_in_use":1,"seat_capacity":[{"type":"default","paid":5,"available":4,"held":0}]}),
+                    );
+                }
+            }
+            if call.method == "GET" && call.url.contains("/users?") {
+                let members = self.members.lock().unwrap().clone();
+                return reply(
+                    200,
+                    json!({
+                        "items": members,
+                        "total": members.len(),
+                        "hasTotal": true,
+                        "offset": 0,
+                        "limit": 100,
+                    }),
+                );
+            }
+            if call.method == "GET" && call.url.contains("/invites?") {
+                return reply(200, json!({"items": [], "total": 0}));
+            }
+            if call.method == "DELETE" && call.url.contains("/users/") {
+                let member_id = call
+                    .url
+                    .rsplit('/')
+                    .next()
+                    .unwrap_or_default()
+                    .split('?')
+                    .next()
+                    .unwrap_or_default()
+                    .to_owned();
+                self.members
+                    .lock()
+                    .unwrap()
+                    .retain(|member| json::s(member, "id") != member_id);
+                return reply(200, json!({"success": true}));
+            }
+            Err(fault("unexpected_workspace_http"))
+        }
+        async fn doc_get(&self, _: &str, _: &str) -> Result<Option<Doc>, Fault> {
+            Ok(None)
+        }
+        async fn doc_put(&self, _: &str, _: &str, _: Value, _: Option<u64>) -> Result<u64, Fault> {
+            Ok(1)
+        }
+        async fn doc_set(&self, _: &str, _: &str, _: Value) -> Result<u64, Fault> {
+            Ok(1)
+        }
+        async fn doc_delete(&self, _: &str, _: &str) -> Result<bool, Fault> {
+            Ok(true)
+        }
+        async fn doc_list(&self, _: &str) -> Result<Vec<Doc>, Fault> {
+            Ok(Vec::new())
+        }
+        fn data_dir(&self) -> &Path {
+            Path::new(".")
+        }
+    }
+
+    #[async_trait]
+    impl ProtocolRunner for WorkspaceHost {
+        async fn run(&self, _: Value, _: Duration) -> Result<Value, Fault> {
+            Err(fault("offline"))
+        }
+    }
+
+    #[async_trait]
+    impl RsPusher for WorkspaceHost {
+        async fn push(&self, _: Value) -> Result<Value, Fault> {
+            Err(fault("offline"))
+        }
+    }
+
+    #[async_trait]
+    impl RsReauthorizer for WorkspaceHost {
+        async fn reauthorize(&self, _: Value) -> Result<Value, Fault> {
+            Err(fault("offline"))
+        }
+        async fn reauth_jobs(&self, _: Vec<String>) -> Result<Value, Fault> {
+            Ok(json!({}))
+        }
+    }
+
+    fn workspace_ctx(host: Arc<WorkspaceHost>) -> Ctx {
+        Ctx::new(host.clone(), host.clone(), host.clone(), host)
+    }
+
+    #[test]
+    fn overview_keeps_search_emails_and_only_expands_the_requested_team() {
+        let snapshot = json!({
+            "mothers":[{"id":"a","email":"owner@example.org","members":[{}],"token":"excluded"}],
+            "teams":[
+                {"id":"a","currentAccounts":[{"email":" A+1@Example.org ","role":"account-owner"}]},
+                {"id":"b","currentAccounts":[{"email":"a+2@example.org"}]}
+            ],
+            "children":[
+                {"id":"c1","email":"a+1@example.org","joinedTeams":[{"team":"ws-a"}]},
+                {"id":"c2","email":"a+2@example.org"}
+            ]
+        });
+        let list = model::team_overview(&snapshot, None);
+        assert_eq!(list["teams"][0]["memberEmails"], json!(["a+1@example.org"]));
+        assert!(list["teams"][0].get("currentAccounts").is_none());
+        assert!(list["mothers"][0].get("members").is_none());
+        assert!(!list.to_string().contains("excluded"));
+        assert_eq!(list["children"], json!([]));
+        let detail = model::team_overview(&snapshot, Some("a"));
+        assert_eq!(
+            detail["teams"][0]["currentAccounts"],
+            snapshot["teams"][0]["currentAccounts"]
+        );
+        assert!(detail["teams"][1].get("currentAccounts").is_none());
+        assert_eq!(detail["children"], json!([snapshot["children"][0]]));
+        assert_eq!(model::team_overview(&snapshot, Some("gone")), list);
+    }
+
+    #[tokio::test]
+    async fn summary_excludes_invites_and_separates_workspace_from_group() {
+        let snapshot = json!({
+        "mothers":[
+            {"id":"a","email":"a@example.org","accountId":"ws-a","banStatus":"banned"},
+            {"id":"b","email":"b@example.org","accountId":"ws-b","teamName":"team-42"}
+        ],
+        "teams":[
+            {"id":"a","currentAccounts":[{"email":"a@example.org"},{"email":"child@example.org","status":"banned"},{"email":"invite@example.org","status":"invite_pending"}]},
+            {"id":"b","currentAccounts":[{"email":"other@example.org"},{"email":"wrong@example.org"},{"email":"pool@example.org"}]},
+            {"id":"empty","currentAccounts":[]}
+        ]});
+        let ctx = workspace_ctx(Arc::new(WorkspaceHost {
+            directory: Some(vec![
+                json!({"id":"x","email":"other@example.org","accountId":"ws-a","planType":"team","groups":[{"name":"GPT Pro"}]}),
+                json!({"id":"y","email":"wrong@example.org","accountId":"ws-b","planType":"team","groups":[{"name":"ChatGPT Team"}]}),
+                json!({"id":"z","email":"pool@example.org","accountId":"personal","planType":"free","groups":[{"name":"ChatGPT Image"}]}),
+            ]),
+            ..Default::default()
+        }));
+        for id in [None, Some("a"), Some("b")] {
+            let mut view = model::team_overview(&snapshot, id);
+            gateway::project_directory(&ctx, &mut view, true).await;
+            assert!(!view.to_string().contains("_memberFacts"));
+            assert_eq!(
+                view["teams"][0]["memberSummary"],
+                json!({"total":2,"banned":2,"groupMismatch":0})
+            );
+            assert_eq!(view["teams"][1]["memberSummary"]["groupMismatch"], 1);
+            if id == Some("b") {
+                let rows = &view["teams"][1]["currentAccounts"];
+                assert_eq!(rows[0]["gateway"]["workspaceMismatch"], true);
+                assert_eq!(rows[0]["gateway"]["groupMismatch"], false);
+                assert_eq!(rows[1]["gateway"]["groupMismatch"], true);
+                assert_eq!(rows[2]["gateway"]["workspaceMismatch"], true);
+                assert_eq!(rows[2]["gateway"]["groupMismatch"], false);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn detail_links_unique_emails_without_merging_plus_aliases() {
+        let mut view = json!({
+            "mothers":[{"id":"m","email":" Owner+1@example.com ","accountId":"ws-a"}],
+            "teams":[{"id":"m","currentAccounts":[{"email":"owner+1@example.com"},{"email":"owner+2@example.com"},{"email":"owner@example.com"}]}]
+        });
+        let account = json!({"id":"one","accountId":"ws-a","email":"OWNER+1@example.com","status":"error","errorReason":"account_banned","groups":[{"name":"ChatGPT Team"}]});
+        let duplicate = json!({"id":"two","email":"owner+2@example.com"});
+        let ctx = workspace_ctx(Arc::new(WorkspaceHost {
+            directory: Some(vec![
+                account,
+                duplicate,
+                json!({"id":"three","email":"owner+2@example.com"}),
+            ]),
+            ..Default::default()
+        }));
+        gateway::project_directory(&ctx, &mut view, false).await;
+        let rows = &view["teams"][0]["currentAccounts"];
+        assert_eq!(rows[0]["gateway"], view["mothers"][0]["gateway"]);
+        assert_eq!(rows[0]["gateway"]["errorReason"], "account_banned");
+        assert_eq!(rows[1]["gateway"]["stale"], true);
+        assert_eq!(rows[2]["gateway"]["role"], "missing");
+        view["mothers"][0]["gateway"] = json!({"status":"normal"});
+        gateway::project_directory(&ctx, &mut view, true).await;
+        assert_eq!(
+            view["mothers"][0]["gateway"]["errorReason"],
+            "account_banned"
+        );
+        assert!(
+            gateway::accounts_by_email(&ctx, "OWNER+2@example.com")
+                .await
+                .is_err()
+        );
+        gateway::project_directory(&offline_ctx(), &mut view, false).await;
+        assert_eq!(view["mothers"][0]["gateway"]["stale"], true);
+        assert_eq!(
+            view["teams"][0]["currentAccounts"][0]["gateway"]["stale"],
+            true
+        );
+    }
+
+    fn removal_member(id: &str, email: &str, role: &str) -> Value {
+        json!({
+            "id": id,
+            "email": email,
+            "role": role,
+            "status": "active",
+            "accountUserId": format!("{id}__ws-a"),
+        })
+    }
+
+    fn removal_state(host: &WorkspaceHost, child: Value) -> State {
+        let members = host.members.lock().unwrap().clone();
+        let mother = json!({
+            "id": "m1",
+            "team": "team-a",
+            "accountId": "ws-a",
+            "email": "mother@example.com",
+            "accessToken": team_token("ws-a"),
+            "members": members,
+            "ownerAccounts": [],
+        });
+        State::for_test(json!({}), vec![mother], vec![child])
+    }
+
+    fn banned_removal_child() -> Value {
+        json!({
+            "id": "target",
+            "email": "target@example.com",
+            "status": "banned",
+            "banStatus": "banned",
+            "banReason": "OpenAI 账号已被停用或封禁",
+            "bannedAt": "2026-12-16T00:00:00.000Z",
+            "memberId": "remote-target",
+            "accountUserId": "remote-target__ws-a",
+            "team": "team-a",
+            "workspaceHistory": [{
+                "team": "team-a",
+                "status": "active",
+                "role": "member",
+            }],
+            "gateway": {
+                "accountId": "acct-target",
+                "role": "deleted",
+                "status": "error",
+                "errorReason": "account_banned",
+                "enabled": false,
+                "hasRefreshToken": false,
+                "workspaceId": "ws-a",
+                "checkedAt": "2026-12-17T00:00:00.000Z",
+            },
+        })
+    }
+
     fn offline_ctx() -> Ctx {
         let host = Arc::new(Offline::default());
         Ctx::new(host.clone(), host.clone(), host.clone(), host)
+    }
+
+    #[tokio::test]
+    async fn refill_acceptance_does_not_poll_rosters_or_confirm_membership() {
+        for accepted in [true, false] {
+            let host = Arc::new(WorkspaceHost {
+                invite_response: Some(json!({"success":accepted})),
+                ..Default::default()
+            });
+            let child = json!({"id":"target","email":"target@example.com","accessToken":"fixture","status":"ready"});
+            let mut st = removal_state(&host, child);
+            st.update_mother("m1",|m| m["seatSnapshot"]=json!({"seatsEntitled":5,"seatsInUse":1,"seatCapacity":[{"type":"default","paid":5,"available":4,"held":0}]}));
+            let result = join::join_workspace(
+                &workspace_ctx(host.clone()),
+                &mut st,
+                "target",
+                &json!({"motherId":"m1","workspaceId":"ws-a","approve":true}),
+                &json!({"refill":true,"selectedSeatType":"default"}),
+            )
+            .await;
+            assert_eq!(json::ok(&result), accepted, "{result}");
+            assert_eq!(json::flag(&result, "accepted"), accepted);
+            let child = st.child("target").unwrap();
+            assert!(!model::is_child_member_of_team(child, "team-a"));
+            assert_eq!(
+                model::seat_claim_for_child(&st, st.mother("m1").unwrap(), child).is_some(),
+                accepted
+            );
+            let calls = host.requests.lock().unwrap();
+            let invite = calls
+                .iter()
+                .position(|(method, url)| method == "POST" && url.ends_with("/invites"))
+                .unwrap();
+            assert!(
+                calls
+                    .iter()
+                    .skip(invite + 1)
+                    .all(|(_, url)| !url.contains("/users?") && !url.contains("/invites?"))
+            );
+            assert_eq!(
+                calls
+                    .iter()
+                    .filter(|(_, url)| url.ends_with("/invites/accept"))
+                    .count(),
+                1
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn refill_count_uses_gateway_plan_group_and_configuration_only() {
+        let account = json!({"id":"a", "email":"user+1@example.org", "name":"Display",
+            "accountId":"another-workspace", "planType":"Team", "enabled":true,
+            "groups":[{"name":"GPT Pro"}], "concurrencyLimit":3, "weight":2});
+        let settings = json!({"gateway":{"member":{"concurrencyLimit":3,"weight":2}}});
+        let child = json!({"id":"child", "email":"User+1@example.org"});
+        let st = State::for_test(settings, vec![], vec![child]);
+        for (patch, expected) in [
+            (json!({}), true),
+            (json!({"planType":"free"}), false),
+            (json!({"groups":[{"name":"ChatGPT Image"}]}), false),
+            (
+                json!({"groups":[{"name":"GPT Pro"},{"name":"GPT Free"}]}),
+                false,
+            ),
+            (json!({"enabled":false}), false),
+            (json!({"weight":1}), false),
+            (json!({"concurrencyLimit":5}), false),
+        ] {
+            let host = Arc::new(WorkspaceHost {
+                directory: Some(vec![merge_object(account.clone(), &patch)]),
+                ..Default::default()
+            });
+            let result = verify_refill(&workspace_ctx(host), &st, "child").await;
+            assert_eq!(result.is_ok(), expected, "{patch}");
+            if !expected {
+                let error = result.unwrap_err();
+                let code = if patch.get("planType").is_some() {
+                    "team_plan_unconfirmed"
+                } else {
+                    "refill_unconfirmed"
+                };
+                assert_eq!(error["code"], code);
+            }
+        }
+        assert!(verify_refill(&offline_ctx(), &st, "child").await.is_err());
+    }
+
+    #[tokio::test]
+    async fn overload_returns_to_image_and_cannot_refill_from_it() {
+        let account = json!({"id":"rs","email":"target@example.com","accountId":"ws-a","planType":"team",
+            "enabled":true,"hasRefreshToken":true,"status":"normal","groups":[{"id":"pro","name":"GPT Pro"}]});
+        let host = Arc::new(WorkspaceHost {
+            directory: Some(vec![account.clone()]),
+            ..Default::default()
+        });
+        *host.members.lock().unwrap() = vec![
+            removal_member("admin", "admin@example.com", "account-owner"),
+            removal_member("remote-target", "target@example.com", "standard-user"),
+        ];
+        let child = json!({"id":"target","email":"target@example.com","team":"team-a","status":"active","memberId":"remote-target",
+            "gateway":gateway::account_summary(&account,"member")});
+        let mut st = removal_state(&host, child.clone());
+        st.settings["gateway"] = json!({"poolGroupId":"img"});
+        let ctx = workspace_ctx(host.clone());
+        let groups = gateway::resolve_groups(&ctx, &mut st, false).await.unwrap();
+        assert_eq!(groups.pool.id, "free");
+        let expiries = gateway::overload_expiries(&ctx).await.unwrap();
+        let summary = &child["gateway"];
+        let expires = overload_expiry(summary, "ws-a", &expiries).unwrap();
+        assert!(overload_expiry(summary, "other", &expiries).is_none());
+        assert!(overload_expiry(summary, "ws-a", &json!({})).is_none());
+        let expired = Removal::Overloaded {
+            expires: json::now_ms() - 1,
+        };
+        let skipped = remove_member_safely(
+            &ctx,
+            &mut st,
+            "m1",
+            "target",
+            expired,
+            &mut vec![],
+            &mut vec![],
+        )
+        .await;
+        assert_eq!(skipped["code"], "overload_unconfirmed", "{skipped}");
+        assert_eq!(host.members.lock().unwrap().len(), 2);
+        let result = remove_member_safely(
+            &ctx,
+            &mut st,
+            "m1",
+            "target",
+            Removal::Overloaded { expires },
+            &mut vec![],
+            &mut vec![],
+        )
+        .await;
+        assert_eq!(result["gatewayRelease"]["action"], "returned", "{result}");
+        assert_eq!(result["banned"], false);
+        let returned = st.child("target").unwrap();
+        assert_eq!(returned["gateway"]["role"], "image");
+        assert_eq!(returned["retryReason"], "server_is_overloaded");
+        assert!(overload_cooldown(returned));
+        assert!(!gateway::pool_ready(returned));
+        assert!(returned.get("gatewayRelease").is_none());
+    }
+
+    #[tokio::test]
+    async fn quota_recheck_keeps_member_when_gateway_has_recovered() {
+        let host = Arc::new(WorkspaceHost {
+            directory: Some(vec![json!({
+                "id":"rs", "email":"target@example.com", "accountId":"ws-a",
+                "status":"normal", "enabled":true, "hasRefreshToken":true,
+                "groups":[{"name":"GPT Pro"}]
+            })]),
+            ..Default::default()
+        });
+        *host.members.lock().unwrap() = vec![
+            removal_member("remote-admin", "admin@example.com", "account-owner"),
+            removal_member("remote-target", "target@example.com", "member"),
+        ];
+        let child = json!({
+            "id":"target", "email":"target@example.com", "memberId":"remote-target",
+            "team":"team-a", "status":"active", "gateway":{"role":"member","accountId":"rs","status":"quota_exhausted"}
+        });
+        let mut st = removal_state(&host, child);
+        let result = remove_member_safely(
+            &workspace_ctx(host.clone()),
+            &mut st,
+            "m1",
+            "target",
+            Removal::Scheduled,
+            &mut Vec::new(),
+            &mut Vec::new(),
+        )
+        .await;
+        assert_eq!(result["code"], "quota_unconfirmed", "{result}");
+        assert_eq!(st.child("target").unwrap()["gateway"]["status"], "normal");
+        assert!(
+            host.requests
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|(method, _)| method == "GET")
+        );
+    }
+
+    #[tokio::test]
+    async fn safe_removal_deletes_only_the_exact_member_and_reads_back() {
+        let host = Arc::new(WorkspaceHost::default());
+        *host.members.lock().unwrap() = vec![
+            removal_member("remote-admin", "admin@example.com", "account-owner"),
+            removal_member("remote-target", "target@example.com", "member"),
+            removal_member("remote-other", "other@example.com", "member"),
+        ];
+        let mut st = removal_state(&host, banned_removal_child());
+        let ctx = workspace_ctx(host.clone());
+        let mut removed_ids = Vec::new();
+        let mut removed_emails = Vec::new();
+        let result = remove_member_safely(
+            &ctx,
+            &mut st,
+            "m1",
+            "target",
+            Removal::Banned,
+            &mut removed_ids,
+            &mut removed_emails,
+        )
+        .await;
+        assert!(json::ok(&result), "{result}");
+        assert!(json::flag(&result, "removed"));
+        assert_eq!(result["memberId"], "remote-target");
+        assert_eq!(result["banned"], true);
+        assert_eq!(result["gatewayOk"], false);
+        let requests = host.requests.lock().unwrap().clone();
+        assert_eq!(
+            requests
+                .iter()
+                .filter(|(method, _)| method == "DELETE")
+                .count(),
+            1
+        );
+        assert!(
+            requests
+                .iter()
+                .all(|(method, _)| method == "GET" || method == "DELETE")
+        );
+        assert!(
+            requests
+                .iter()
+                .any(|(_, url)| url.ends_with("/users/remote-target"))
+        );
+        assert_eq!(host.members.lock().unwrap().len(), 2);
+        assert_eq!(st.child("target").unwrap()["status"], "banned");
+        assert_eq!(
+            st.mother("m1").unwrap()["members"].as_array().map(Vec::len),
+            Some(2)
+        );
+        assert_eq!(removed_ids, vec!["remote-target", "remote-target__ws-a"]);
+        assert_eq!(removed_emails, vec!["target@example.com"]);
+        assert!(st.mother("m1").unwrap().get("rotationProgress").is_none());
+    }
+
+    #[tokio::test]
+    async fn safe_removal_refuses_gateway_conflict_before_touching_roster() {
+        let host = Arc::new(WorkspaceHost::default());
+        let mut child = banned_removal_child();
+        child["gateway"] = json!({
+            "accountId": "acct-target",
+            "role": "member",
+            "status": "active",
+            "errorReason": "",
+            "enabled": true,
+            "hasRefreshToken": true,
+            "workspaceId": "ws-a",
+            "checkedAt": "2026-12-17T00:00:00.000Z",
+        });
+        let mut st = removal_state(&host, child);
+        let ctx = workspace_ctx(host.clone());
+        let result = remove_member_safely(
+            &ctx,
+            &mut st,
+            "m1",
+            "target",
+            Removal::Banned,
+            &mut Vec::new(),
+            &mut Vec::new(),
+        )
+        .await;
+        assert_eq!(result["code"], "gateway_unverified");
+        assert!(host.requests.lock().unwrap().is_empty());
+        assert_eq!(st.child("target").unwrap()["status"], "banned");
+    }
+
+    #[tokio::test]
+    async fn safe_removal_requires_another_valid_manager() {
+        let host = Arc::new(WorkspaceHost::default());
+        let mother = json!({
+            "id": "m1",
+            "team": "team-a",
+            "accountId": "ws-a",
+            "email": "mother@example.com",
+            "status": "banned",
+            "banStatus": "banned",
+            "bannedAt": "2026-12-16T00:00:00.000Z",
+            "accessToken": team_token("ws-a"),
+            "members": [
+                removal_member("remote-target", "target@example.com", "account-owner"),
+                removal_member("remote-other", "other@example.com", "member"),
+            ],
+        });
+        let mut child = banned_removal_child();
+        child["workspaceHistory"][0]["role"] = json!("account-owner");
+        child["workspaceTokens"] = json!({
+            "ws-a": {"accessToken": team_token("ws-a")},
+        });
+        let mut st = State::for_test(json!({}), vec![mother], vec![child]);
+        let ctx = workspace_ctx(host.clone());
+        let result = remove_member_safely(
+            &ctx,
+            &mut st,
+            "m1",
+            "target",
+            Removal::Banned,
+            &mut Vec::new(),
+            &mut Vec::new(),
+        )
+        .await;
+        assert_eq!(result["code"], "workspace_owner_token_required");
+        assert!(host.requests.lock().unwrap().is_empty());
+        assert_eq!(st.child("target").unwrap()["status"], "banned");
+    }
+
+    #[tokio::test]
+    async fn safe_removal_protects_last_member_and_ambiguous_roster_identity() {
+        let host = Arc::new(WorkspaceHost::default());
+        *host.members.lock().unwrap() = vec![removal_member(
+            "remote-target",
+            "target@example.com",
+            "member",
+        )];
+        let mut st = removal_state(&host, banned_removal_child());
+        let ctx = workspace_ctx(host.clone());
+        let result = remove_member_safely(
+            &ctx,
+            &mut st,
+            "m1",
+            "target",
+            Removal::Banned,
+            &mut Vec::new(),
+            &mut Vec::new(),
+        )
+        .await;
+        assert_eq!(result["code"], "minimum_workspace_member_required");
+        assert!(
+            host.requests
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|(method, _)| method != "DELETE")
+        );
+
+        let ambiguous_host = Arc::new(WorkspaceHost::default());
+        *ambiguous_host.members.lock().unwrap() = vec![
+            removal_member("remote-a", "target@example.com", "member"),
+            removal_member("remote-b", "target@example.com", "member"),
+        ];
+        let mut child = banned_removal_child();
+        json::del(&mut child, "memberId");
+        json::del(&mut child, "accountUserId");
+        let mut st = removal_state(&ambiguous_host, child);
+        let ctx = workspace_ctx(ambiguous_host.clone());
+        let result = remove_member_safely(
+            &ctx,
+            &mut st,
+            "m1",
+            "target",
+            Removal::Banned,
+            &mut Vec::new(),
+            &mut Vec::new(),
+        )
+        .await;
+        assert_eq!(result["code"], "member_identity_ambiguous");
+        assert!(
+            ambiguous_host
+                .requests
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|(method, _)| method != "DELETE")
+        );
     }
 
     #[tokio::test]
@@ -3275,6 +4224,7 @@ mod tests {
                 "hasRefreshToken": true,
                 "status": "normal",
                 "accountId": "acct_pool",
+                "groups":[{"name":"GPT Free"}],
             },
         });
         let st = State::for_test(json!({}), vec![mother.clone()], vec![stale_pool_child]);
@@ -3358,6 +4308,61 @@ mod tests {
     }
 
     #[test]
+    fn confirmed_local_bans_with_historical_signals_are_not_deferred() {
+        let confirmed = json!({
+            "status": "banned",
+            "banStatus": "banned",
+            "banSignal": { "state": "confirmed", "source": "rs+plugin" },
+        });
+        let pending = json!({
+            "status": "active",
+            "banStatus": "clear",
+            "banSignal": { "state": "pending", "source": "rs" },
+        });
+        assert!(!awaits_ban_sync(&confirmed));
+        assert!(awaits_ban_sync(&pending));
+        assert!(!awaits_ban_sync(&json!({ "status": "active" })));
+    }
+
+    #[test]
+    fn ban_removal_accepts_gateway_ban_or_absent_account() {
+        let child = |gateway: Value| json!({ "status": "banned", "gateway": gateway });
+        let missing = child(json!({ "role": "missing", "checkedAt": "2026-12-16T15:50:00Z" }));
+        let deleted = child(json!({ "role": "deleted", "errorReason": "account_banned" }));
+        let reported = child(json!({
+            "role": "member",
+            "accountId": "acct_1",
+            "enabled": true,
+            "hasRefreshToken": true,
+            "status": "normal",
+            "errorReason": "account_banned",
+        }));
+        let healthy = child(json!({
+            "role": "member",
+            "accountId": "acct_1",
+            "enabled": true,
+            "hasRefreshToken": true,
+            "status": "normal",
+            "errorReason": "",
+        }));
+        let unconfirmed_active = child(json!({
+            "role": "pool",
+            "accountId": "acct_1",
+            "enabled": true,
+            "hasRefreshToken": false,
+            "status": "normal",
+            "errorReason": "",
+        }));
+        assert_eq!(gateway::ban_verdict(&missing), "banned");
+        assert_eq!(gateway::ban_verdict(&healthy), "conflict");
+        assert!(gateway_ban_or_absent(&missing));
+        assert!(gateway_ban_or_absent(&deleted));
+        assert!(gateway_ban_or_absent(&reported));
+        assert!(!gateway_ban_or_absent(&healthy));
+        assert!(!gateway_ban_or_absent(&unconfirmed_active));
+    }
+
+    #[test]
     fn mother_gateway_failure_records_only_unexpected_codes() {
         assert!(mother_gateway_failure(&json!({ "ok": true, "status": 200 })).is_none());
         assert!(
@@ -3365,6 +4370,14 @@ mod tests {
                 "ok": false,
                 "status": 409,
                 "code": "mother_banned",
+            }))
+            .is_none()
+        );
+        assert!(
+            mother_gateway_failure(&json!({
+                "ok": false,
+                "status": 409,
+                "code": "mother_credentials_unavailable",
             }))
             .is_none()
         );
@@ -3503,6 +4516,199 @@ mod tests {
         assert!(!is_management_unavailable(
             &json!({ "ok": false, "code": "management_unavailable" })
         ));
+    }
+
+    #[tokio::test]
+    async fn recorded_mother_ban_skips_credential_recovery_and_refill() {
+        let ctx = offline_ctx();
+        let mother = json!({
+            "id": "m1",
+            "team": "team-a",
+            "accountId": "ws-a",
+            "email": "mother@example.com",
+            "status": "unconfigured",
+            "managementStatus": "auth_required",
+            "banStatus": "banned",
+            "recoveryBlocked": "account_banned",
+            "banReason": "OpenAI 账号已被停用或封禁",
+            "ownerAccounts": [{
+                "email": "mother@example.com",
+                "password": "offline-fixture",
+                "totp": "offline-fixture",
+                "refreshToken": "offline-fixture",
+            }],
+        });
+        let mut st = State::for_test(json!({ "autoRefill": true }), vec![mother], vec![]);
+
+        let recovery = managers::recover_team_manager_token(
+            &ctx,
+            &mut st,
+            "m1",
+            &json!({ "force": true, "allowCredentialLogin": true }),
+        )
+        .await;
+        assert_eq!(json::s(&recovery, "code"), "account_banned");
+        assert_eq!(recovery["source"], "recorded_account_ban");
+        assert!(
+            st.mother("m1")
+                .unwrap()
+                .get("lastManagerRecoveryAttemptAt")
+                .is_none()
+        );
+
+        let blocked = sync::sync_mother_workspace(&ctx, &mut st, "m1", &json!({})).await;
+        assert!(!json::ok(&blocked));
+        let stored = st.mother("m1").unwrap();
+        assert!(json::ms_at(stored, "lastWorkspaceSyncAt").is_some());
+        assert!(!json::ok(&stored["lastMembersProbe"]));
+        assert!(stored["lastSuccessfulMembersSyncAt"].is_null());
+
+        let result = refill_team_internal(&ctx, &mut st, "m1", &json!({})).await;
+        assert_eq!(result["status"], 409);
+        assert_eq!(result["code"], "management_unavailable");
+        assert_eq!(result["skipped"], true);
+        assert_eq!(result["team"], "team-a");
+        assert!(is_management_unavailable(&result));
+        assert!(
+            st.mother("m1")
+                .unwrap()
+                .get("lastManagerRecoveryAttemptAt")
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn linked_member_check_reads_gateway_windows_and_preserves_local_history() {
+        let now = json::now_ms();
+        let account = json!({
+            "id":"rs", "accountId":"ws-a", "enabled":true, "status":"quota_exhausted", "hasRefreshToken":true,
+            "quota":{"refreshedAt":json::iso_from_ms(now),"windows":[
+                {"accountWide":true,"windowSeconds":18000,"usedPercent":100,"limitReached":true,"resetAt":json::iso_from_ms(now + 60_000)}
+            ]}
+        });
+        let mother = json!({"id":"m1","accountId":"ws-a","team":"team-a"});
+        let child = json!({"id":"c1","team":"team-a","email":"member@example.org","quota5h":92,
+            "gateway":gateway::account_summary(&account,"member")});
+        let mut st = State::for_test(json!({}), vec![mother.clone()], vec![child.clone()]);
+        let result = sync::check_member(&offline_ctx(), &mut st, "m1", &mother, "c1", "5h")
+            .await
+            .unwrap();
+        assert_eq!(result["quotaSource"], "gateway");
+        assert_eq!(result["quota5h"], 0.0);
+        assert!(result["quota7d"].is_null());
+        assert_eq!(st.child("c1"), Some(&child));
+    }
+
+    #[tokio::test]
+    async fn check_member_skips_recorded_ban_without_probe_or_marker_loss() {
+        let ctx = offline_ctx();
+        let mother = json!({
+            "id": "m1",
+            "team": "team-a",
+            "accountId": "ws-a",
+        });
+        let child = json!({
+            "id": "c1",
+            "email": "banned-child@example.com",
+            "team": "team-a",
+            "status": "banned",
+            "banStatus": "banned",
+            "banReason": "OpenAI 账号已被停用或封禁",
+            "bannedAt": "2026-12-16T00:00:00Z",
+        });
+        let mut st = State::for_test(json!({}), vec![mother.clone()], vec![child]);
+        let row = sync::check_member(&ctx, &mut st, "m1", &mother, "c1", "5h")
+            .await
+            .expect("member row");
+        assert_eq!(row["banned"], true);
+        assert_eq!(row["probeSkipped"], true);
+        assert_eq!(row["tokenRecovery"]["attempted"], false);
+        let stored = st.child("c1").unwrap();
+        assert_eq!(stored["banStatus"], "banned");
+        assert_eq!(stored["bannedAt"], "2026-12-16T00:00:00Z");
+        assert_eq!(stored["banReason"], "OpenAI 账号已被停用或封禁");
+    }
+
+    #[tokio::test]
+    async fn recover_skips_recorded_banned_admin_credentials() {
+        let ctx = offline_ctx();
+        let mother = json!({
+            "id": "m1",
+            "team": "team-a",
+            "accountId": "ws-a",
+            "email": "mother@example.com",
+            "status": "online",
+            "ownerAccounts": [{
+                "email": "banned-admin@example.com",
+                "password": "offline-fixture",
+                "totp": "offline-fixture",
+                "refreshToken": "offline-fixture",
+            }],
+        });
+        let child = json!({
+            "id": "c1",
+            "email": "banned-admin@example.com",
+            "status": "banned",
+            "banStatus": "banned",
+            "workspaceHistory": [{
+                "team": "team-a",
+                "status": "active",
+                "role": "account-owner",
+            }],
+        });
+        let mut st = State::for_test(json!({}), vec![mother], vec![child]);
+        let result = managers::recover_team_manager_token(
+            &ctx,
+            &mut st,
+            "m1",
+            &json!({ "force": true, "allowCredentialLogin": true }),
+        )
+        .await;
+        assert!(!json::ok(&result));
+        assert_eq!(json::s(&result, "code"), "");
+        assert!(json::arr(&result, "failures").is_empty());
+        assert_eq!(st.child("c1").unwrap()["banStatus"], "banned");
+    }
+
+    #[tokio::test]
+    async fn check_team_stops_after_all_management_credentials_fail() {
+        let ctx = offline_ctx();
+        let mother = json!({
+            "id": "m1",
+            "team": "team-a",
+            "accountId": "ws-a",
+            "email": "mother@example.com",
+            "status": "unconfigured",
+            "managementStatus": "auth_required",
+            "password": "offline-fixture",
+            "totp": "offline-fixture",
+            "ownerAccounts": [],
+        });
+        let mut st = State::for_test(json!({}), vec![mother], vec![]);
+        let result = sync::check_team(&ctx, &mut st, "m1").await;
+        assert_eq!(result["code"], "management_unavailable");
+        assert_eq!(result["managementUnavailable"], true);
+        assert_eq!(result["skipped"], true);
+        assert_eq!(result["ownerProbe"], Value::Null);
+        assert!(json::arr(&result, "results").is_empty());
+        assert_eq!(json::int(&result, "checked"), Some(0));
+    }
+
+    #[tokio::test]
+    async fn ambiguous_ban_skips_without_writing_an_account_ban() {
+        let ctx = offline_ctx();
+        let mother = json!({"id":"m","accountId":"ws","team":"ws","authorizationResult":{"status":"ban_review"}});
+        let mut st = State::for_test(json!({}), vec![mother.clone()], vec![]);
+        assert!(maintenance_rotation_teams(&st).0.is_empty());
+        assert_eq!(
+            sync::check_team(&ctx, &mut st, "m").await["code"],
+            "ban_review"
+        );
+        assert_eq!(
+            refill_team_internal(&ctx, &mut st, "m", &json!({})).await["code"],
+            "ban_review"
+        );
+        assert_eq!(st.mothers[0], mother);
     }
 
     #[test]

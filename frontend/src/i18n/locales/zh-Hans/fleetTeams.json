@@ -1,20 +1,21 @@
 {
   "fleetTeams": {
     "title": "Team 空间",
-    "description": "管理 Team 所有者、席位与成员轮转。Free 池即网关的 ChatGPT Image 分组，母号在 ChatGPT Team 分组，Team 成员在 GPT Pro 分组（分组以运维设置为准）。",
+    "description": "从 GPT Free 补位，加入 Team 后进入 GPT Pro，正常移出后回到 ChatGPT Image。",
     "confirm": {
       "refillAllTitle": "移除并补满全部 Team",
-      "refillAllDescription": "将对所有可用 Team 执行一轮维护：处理封禁成员、清理网关账号并从 Free 池补满空位。",
+      "refillAllDescription": "检查封禁和过载成员，从 GPT Free 补满空位。",
       "refillAllAction": "移除并补满全部",
-      "refillAllBody": "子号封禁且母号或管理员可用时，移出并从网关删除，再从 Free 池补满；管理员封禁且母号可用时，移出、从网关删除、补满并重新设置管理员；母号不可用时不动管理员。额度耗尽的成员不会在这里移出，只在定时维护开启「额度耗尽时轮换」时轮换。",
+      "refillAllBody": "近 24 小时内至少 2 个独立请求出现 server_is_overloaded 的普通成员，按每日上限移出并转入 ChatGPT Image。封禁成员移出后从网关删除。管理员封禁时仅在母号可用时移出并补设管理员。",
       "fillFromPool": "「只补空位」从 Free 池补号。",
       "refillAllDetail": "操作不可撤销，将加入后台任务队列。",
       "refillTeamTitle": "移除并补满该 Team",
-      "refillTeamDescription": "检查并移出封禁成员，从网关删除后再从 Free 池补满空位。",
+      "refillTeamDescription": "检查封禁和过载成员，从 GPT Free 补满空位。",
       "refillTeamAction": "移除并补位",
-      "refillTeamBody": "确认对“{name}”执行移除与补位流程？子号封禁且母号或管理员可用时，移出并从网关删除，再从 Free 池补满；管理员封禁且母号可用时，移出、从网关删除、补满并重新设置管理员；母号不可用时不动管理员。额度耗尽的成员不会在这里移出，只在定时维护开启「额度耗尽时轮换」时轮换。",
+      "refillTeamBody": "确认对“{name}”执行移除与补位流程？近 24 小时内至少 2 个独立请求出现 server_is_overloaded 的普通成员，按每日上限移出并转入 ChatGPT Image。封禁成员移出后从网关删除。管理员封禁时仅在母号可用时移出并补设管理员。",
       "deleteTitle": "删除 Team 记录",
       "deleteDescription": "只会删除本地 Team 记录。",
+      "deleteMany": "确认删除以下 {count} 个本地 Team 记录？",
       "deleteBody": "确认从管理端删除“{name}”？",
       "deleteDetail": "不会删除远端 Team、Free 账号或网关账号，但会解除本地账号关联。"
     },
@@ -26,6 +27,10 @@
       "title": "Team 详情 · {name}",
       "description": "查看成员、额度、网关账号并执行成员操作。",
       "dailyRemaining": "今日剩余 {count} 次",
+      "lastFailed": "最近同步失败",
+      "lastAttempt": "最近同步尝试",
+      "snapshotHint": "当前显示上次成功同步的名单",
+      "syncReason": "查看原因",
       "lastSync": "最近同步成功",
       "memberCount": "{count} 个成员",
       "membersTitle": "成员",
@@ -40,6 +45,11 @@
       "promoteMembers": "设为所有者（{count}）",
       "removeSelected": "移出（{count}）",
       "noMembers": "暂无成员数据",
+      "deleteSelected": "删除所选",
+      "selectFiltered": "全选筛选结果（{count}）",
+      "clearSelection": "取消全选",
+      "checkedTeams": "已选 {count} 个 Team",
+      "selectTeam": "选择 {name}",
       "selectAllMembers": "选择全部可操作成员",
       "selectMember": "选择 {email}",
       "fixedPrimary": "固定主号",
@@ -144,6 +154,9 @@
       "jobSubmitted": "后台任务已提交",
       "teamCreated": "Team 已添加",
       "teamUpdated": "Team 配置已保存",
+      "deletedCount": "已删除 {count} 个本地 Team 记录",
+      "deleteUnconfirmed": "未确认删除结果",
+      "deleteFailed": "已删除 {removed} 个，{failed} 个未确认。{reason}",
       "teamDeleted": "本地 Team 记录已删除",
       "teamDiscovered": "Team 已识别并保存"
     },
@@ -162,7 +175,7 @@
       "joinedAt": "加入时间",
       "quota5h": "5h 额度",
       "quota7d": "7d 额度",
-      "gatewayAccount": "网关账号"
+      "gatewayAccount": "分组"
     },
     "filters": {
       "searchLabel": "搜索 Team 空间",
@@ -209,8 +222,8 @@
       "failedNotice": "{label}失败：{error}",
       "failedDetailNotice": "{label}失败：{error} · {detail}",
       "gatewayDeleted": "从网关删除 {count} 个账号",
-      "releasedReturned": "{count} 个回到 Free 池",
-      "releasedDisabled": "{count} 个未能回到 Free 池，已停用等待重新授权",
+      "releasedReturned": "{count} 个回到 ChatGPT Image",
+      "releasedDisabled": "{count} 个未能回到 ChatGPT Image，已停用等待重新授权",
       "releasedDeleted": "{count} 个封禁已删除",
       "releasedAbsent": "{count} 个网关无对应账号",
       "releaseFailed": "{count} 个网关账号未处理",
@@ -233,9 +246,9 @@
       "skippedManagementNotice": "{label} · 已跳过 · 管理权限失效",
       "skippedManagementTeamsReason": "已跳过 {count} 个 Team · 管理权限失效",
       "skippedManagementTeamsNotice": "{label} · 已跳过 {count} 个 Team · 管理权限失效",
-      "oldOwnerPooled": "旧母号已放回 Free 池（{group}）",
-      "oldOwnerPooledWithoutGroup": "旧母号已放回 Free 池",
-      "oldOwnerPoolFailed": "旧母号放回 Free 池失败：{reason}",
+      "oldOwnerPooled": "旧母号已放回 {group}",
+      "oldOwnerPooledWithoutGroup": "旧母号已放回 ChatGPT Image",
+      "oldOwnerPoolFailed": "旧母号放回 ChatGPT Image失败：{reason}",
       "cancel": "取消任务",
       "cancelling": "正在取消",
       "failureDetails": "失败明细",
@@ -271,6 +284,10 @@
       "remote": "远端"
     },
     "memberStatus": {
+      "otherWorkspace": "其他空间",
+      "image": "图片组",
+      "freePool": "补位池",
+      "snapshot": "历史名单",
       "mismatch": "分组异常",
       "disabled": "已禁用",
       "unlinked": "未关联",
@@ -280,6 +297,12 @@
       "membership": "成员状态",
       "banned": "已封禁",
       "cooldown": "冷却中",
+      "unverified": "待核实",
+      "quotaReview": "额度待核实",
+      "quotaReviewReason": "网关状态与有效额度窗口未能相互确认，已暂停按该额度移出",
+      "localQuota": "本地额度",
+      "observed": "RS 更新 {time}",
+      "reset": "重置 {time}",
       "exhausted": "额度耗尽",
       "invitePending": "邀请待接受",
       "manualRequired": "需人工处理",
@@ -294,6 +317,7 @@
       "partial": "部分完成",
       "failed": "失败",
       "none": "暂无记录",
+      "removalUnconfirmed": "已提交移出请求，尚未确认成员离开",
       "noSummary": "暂无进度摘要"
     },
     "recover": {
@@ -347,6 +371,16 @@
       "unconfigured": "未配置",
       "loginRequired": "需登录",
       "banned": "已封禁",
+      "authorizationReview": "授权结果待核实",
+      "allBanned": "全员封禁",
+      "syncFailed": "同步失败",
+      "attention": "需核实",
+      "snapshotBans": "快照 {banned}/{total} 封禁",
+      "banCount": "封禁 {banned}/{total}",
+      "wrongGroups": "{count} 个账号分组不符",
+      "motherState": "母号 · {status}",
+      "managementReady": "管理可用",
+      "adminReady": "管理员可管理",
       "managementInvalid": "管理权限失效",
       "subscriptionBlocked": "订阅同步受阻",
       "managementBlocked": "管理同步受阻",
@@ -354,7 +388,22 @@
       "discoveryPending": "待识别",
       "motherInGateway": "母号在 ChatGPT Team 分组",
       "motherNotInGateway": "母号未入网关",
-      "noWorkspace": "未配置空间 ID"
+      "noWorkspace": "未配置空间 ID",
+      "banFirst": "首次确认：{time}",
+      "banLast": "最近确认：{time}",
+      "banSource": "来源：{source}",
+      "banEvidence": "证据：{evidence}",
+      "banAutoStopped": "自动重登与重新授权已停止",
+      "banSources": {
+        "reauth": "重新授权",
+        "reauth_import": "重新授权导入",
+        "team_quota_probe": "Team 额度探测",
+        "team_oauth_recovery": "Team OAuth 自动重登",
+        "team_credential_login": "Team 凭据登录",
+        "gateway_summary": "网关摘要",
+        "manual_backfill": "历史回填",
+        "unknown": "未知来源"
+      }
     },
     "time": {
       "notChecked": "未检测",
@@ -373,7 +422,7 @@
     },
     "transfer": {
       "title": "转移 Team",
-      "description": "把 Team 空间交给一个未加入任何 Team 的 Free 账号；旧母号会被移出并放回网关的 Free 池（ChatGPT Image 分组）。",
+      "description": "把 Team 空间交给一个未加入任何 Team 的 Free 账号；旧母号会被移出并放回网关的 ChatGPT Image 分组。",
       "loading": "正在读取转移候选…",
       "loadFailed": "无法读取转移候选",
       "emptyTitle": "没有转移候选",
@@ -391,7 +440,7 @@
       "from": "转出",
       "to": "接收",
       "warningTitle": "上游变更不可撤销",
-      "warning": "旧母号会被移出并放回 Free 池（ChatGPT Image 分组）；席位已满时会先用其他所有者释放席位。",
+      "warning": "旧母号会被移出并放回 ChatGPT Image 分组；席位已满时会先用其他所有者释放席位。",
       "teamCount": "{count} 个 Team",
       "accountCount": "{count} 个 Free 账号",
       "submit": "转移 Team",
@@ -399,7 +448,7 @@
       "confirmDescription": "该操作会真实调用 OpenAI 和网关，且不可撤销。",
       "confirmAction": "确认转移",
       "confirmBody": "确认将 {team} 转移给 {account}？",
-      "confirmDetail": "新账号会被邀请、提升为所有者并成为新母号；旧母号会被移出并放回 Free 池（ChatGPT Image 分组）。"
+      "confirmDetail": "新账号会被邀请、提升为所有者并成为新母号；旧母号会被移出并放回 ChatGPT Image 分组。"
     }
   }
 }

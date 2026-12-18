@@ -539,6 +539,7 @@ async fn account_cooldown_returns_an_instant_and_server_formatted_recovery() {
                 AccountCooldownKind::ErrorProtectionProbe,
                 Some("等待探测成功"),
             ),
+            (Some(334), AccountCooldownKind::RetryAfter, None),
             (Some(20), AccountCooldownKind::RateLimit, None),
             (None, AccountCooldownKind::RateLimit, None),
         ] {
@@ -621,7 +622,12 @@ async fn account_cooldown_returns_an_instant_and_server_formatted_recovery() {
                         until
                     );
                     let expected = expected.map(str::to_owned).unwrap_or_else(|| {
-                        zone.local(until).format("%Y-%m-%d %H:%M:%S").to_string()
+                        let time = zone.local(until).format("%Y-%m-%d %H:%M:%S").to_string();
+                        if kind == AccountCooldownKind::RetryAfter {
+                            format!("上游 Retry-After，剩余 334 秒，{time} 恢复")
+                        } else {
+                            time
+                        }
                     });
                     assert_eq!(quota["rateLimitRecoveryDisplay"], expected);
                 }

@@ -46,10 +46,10 @@ use crate::credential::eligibility::{
 use crate::credential::repository::CredentialRepositoryError;
 use crate::credential::scheduling_projection::SchedulingProjectionKey;
 use crate::credential::types::{CODEX_AUTHENTICATION_KIND_OAUTH, RuntimeCodexCookie};
-use crate::credential::{CODEX_AUTHENTICATION_KIND_API_KEY, ResponsesTransport};
+use crate::credential::{
+    CODEX_AUTHENTICATION_KIND_API_KEY, ResponsesTransport, SESSION_AFFINITY_TIMEOUT,
+};
 
-// 绑定失败会阻止发送，预算容纳短暂调度抖动；可丢失的策略排除记录保持独立预算
-const SESSION_AFFINITY_TIMEOUT: Duration = Duration::from_millis(500);
 const PLANNED_RESET_LOOKUP_TIMEOUT: Duration = Duration::from_millis(50);
 
 pub struct SelectCodexCredential<'a> {
@@ -279,12 +279,14 @@ struct AffinityTelemetry {
 struct AccountConstraints<'a> {
     attempt: &'a AttemptContext,
     continuation_account: Option<&'a ProviderAccountId>,
+    file_account: Option<&'a ProviderAccountId>,
 }
 
 impl<'a> AccountConstraints<'a> {
     fn resolve(
         attempt: &'a AttemptContext,
         provider: &ProviderKind,
+        model: CodexSelectionModel<'a>,
     ) -> Result<Self, CredentialSelectionError> {
         let continuation_account = match attempt.continuation_attempt() {
             ContinuationAttempt::Native => attempt
@@ -299,9 +301,14 @@ impl<'a> AccountConstraints<'a> {
             | ContinuationAttempt::ReplayAny
             | ContinuationAttempt::RotateForClientReplay(_) => None,
         };
+        // 已直传的文件只能由创建账号访问，账号满载和重试均沿用固定归属
+        let file_account = match model {
+            CodexSelectionModel::Video(_, owner) => owner,
+            _ => None,
+        };
         if attempt
             .required_account()
-            .zip(continuation_account)
+            .zip(continuation_account.or(file_account))
             .is_some_and(|(required, owner)| required != owner)
         {
             return Err(CredentialSelectionError::NoEligibleCredential);
@@ -309,6 +316,7 @@ impl<'a> AccountConstraints<'a> {
         Ok(Self {
             attempt,
             continuation_account,
+            file_account,
         })
     }
 
@@ -316,6 +324,7 @@ impl<'a> AccountConstraints<'a> {
         self.attempt
             .required_account()
             .or(self.continuation_account)
+            .or(self.file_account)
     }
 
     fn validate_binding(
@@ -833,7 +842,7 @@ impl CodexCredentialSelector {
         } else {
             ProviderConcurrencyPool::Shared
         };
-        let constraints = AccountConstraints::resolve(request.attempt, &self.provider_kind)?;
+        let constraints = AccountConstraints::resolve(request.attempt, &self.provider_kind, model)?;
         let pinned_account = constraints.pinned_account();
         let requirements = CandidateRequirements {
             scope: request.attempt.account_scope().map(Arc::as_ref),
@@ -2113,13 +2122,20 @@ fn no_candidate_error(
     session_exclusions: Option<&ProviderSessionExclusions>,
     quota_exhausted: bool,
 ) -> CredentialSelectionError {
-    // 仅本轮仍在范围内的原生模型限流提供等待提示
+    // 固定归属的整号退避与模型限流都返回等待提示，普通空池保留原有错误语义
     let remaining = candidates
         .iter()
         .filter(|candidate| !context.excluded_accounts.contains(candidate.account.id()));
     let cooldown_retry = remaining
         .clone()
-        .filter(|candidate| model_rate_limited_accounts.contains(candidate.account.id()))
+        .filter(|candidate| {
+            model_rate_limited_accounts.contains(candidate.account.id())
+                || (pinned_account.is_some()
+                    && candidate
+                        .signals
+                        .cooldown
+                        .is_some_and(|c| c.kind == AccountCooldownKind::RetryAfter))
+        })
         .filter(|candidate| pinned_account.is_none_or(|id| candidate.account.id() == id))
         .filter(|candidate| context.allows_shift(candidate))
         .filter(|candidate| {
@@ -2136,7 +2152,7 @@ fn no_candidate_error(
                 == AccountStatus::RateLimited
         })
         .filter_map(|candidate| candidate.signals.cooldown)
-        .filter(|cooldown| cooldown.kind == AccountCooldownKind::RateLimit)
+        .filter(|cooldown| !cooldown.kind.is_error_protection())
         .filter_map(|cooldown| cooldown.until.duration_since(context.now).ok())
         .min();
     let shortest_retry = minimum_duration(shortest_retry, cooldown_retry);

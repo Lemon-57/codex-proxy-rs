@@ -661,11 +661,15 @@ pub(crate) async fn authenticate_team_owner(ctx: &Ctx, record: &Value, options: 
             "该账号不是此 Team 的所有者或管理员，原账号已保留",
         );
     }
+    let invitations = crate::join::pending_invitations(ctx, &authenticated)
+        .await
+        .ok();
     json!({
         "ok": true,
         "status": 200,
         "record": authenticated,
         "members": at(&probe, "items").clone(),
+        "invitations": invitations,
     })
 }
 
@@ -757,20 +761,24 @@ fn commit_onboarded_team_inner(
         id
     };
     st.update_mother(&mother_id, |mother| {
-        set(
-            mother,
-            "members",
-            truthy_or(&[at(result, "members")], json!([])),
-        );
-        let total = at(result, "members")
-            .as_array()
-            .map_or(0, std::vec::Vec::len);
-        set(
-            mother,
-            "lastMembersProbe",
-            json!({ "ok": true, "status": 200, "message": "ok", "total": total }),
-        );
-        set(mother, "lastWorkspaceSyncAt", json!(now_iso()));
+        if let Some(members) = at(result, "members").as_array() {
+            let now = now_iso();
+            if let Some(invites) = at(result, "invitations").as_array() {
+                let roster = json!({
+                    "ok": true, "status": 200, "message": "ok",
+                    "items": members, "invitations": invites,
+                });
+                sync::save_roster(mother, &roster, &now);
+            } else {
+                // A member-only read cannot replace a verified invitation snapshot.
+                set(mother, "members", json!(members));
+                if at(mother, "officialRoster").is_null() {
+                    set(mother, "lastSuccessfulMembersSyncAt", json!(now));
+                }
+                let failure = fail(502, "invitations_failed", "成员已读取，邀请名单未核实");
+                sync::save_roster(mother, &failure, &now);
+            }
+        }
         set(mother, "status", json!("online"));
     });
     if !child_id.is_empty() {

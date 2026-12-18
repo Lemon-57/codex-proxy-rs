@@ -380,6 +380,17 @@ pub(super) async fn apply_failure(
     if !context.allows_account_state_mutation {
         return;
     }
+    // 明确的容量退避从收到失败时起约束后续选号，独立于本次请求能否重放
+    if failure.error.kind() == ProviderErrorKind::UpstreamCapacityUnavailable
+        && let Some(delay) = failure.error.retry_after()
+        && let Err(error) = context
+            .quota
+            .record_retry_after(account, delay, std::time::SystemTime::now())
+            .await
+    {
+        tracing::warn!(account_id = %account.id(), error = %error,
+            "Failed to persist OpenAI Retry-After cooldown");
+    }
     synchronize_passive_quota_headers(
         context.quota,
         account,

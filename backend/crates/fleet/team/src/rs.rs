@@ -162,13 +162,14 @@ pub(crate) async fn load_accounts_by_email(
             None,
         )
         .await?;
-        let items = data
-            .get("items")
-            .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default();
+        let items = data.get("items").and_then(Value::as_array).ok_or_else(|| {
+            (
+                "directory_incomplete".to_owned(),
+                "网关账号目录未完整读回".to_owned(),
+            )
+        })?;
         fetched = fetched.saturating_add(items.len());
-        for account in &items {
+        for account in items {
             let direct = json::at(account, "email");
             let account_email = if json::truthy(direct) {
                 json::text_of(direct)
@@ -176,16 +177,28 @@ pub(crate) async fn load_accounts_by_email(
                 json::text(json::at(account, "credentials"), "email")
             };
             if account_email.trim().to_lowercase() == needle {
+                if !matches.is_empty() {
+                    return Err((
+                        "gateway_ambiguous".to_owned(),
+                        "同邮箱存在多个网关账号".to_owned(),
+                    ));
+                }
                 matches.push(account.clone());
             }
         }
-        if items.len() < 100 {
-            return Ok(matches);
-        }
-        if json::int(&data, "total")
-            .filter(|total| *total > 0)
-            .is_some_and(|total| i64::try_from(fetched).is_ok_and(|count| count >= total))
-        {
+        let total =
+            json::int(json::at(&data, "page"), "total").or_else(|| json::int(&data, "total"));
+        if let Some(total) = total {
+            if i64::try_from(fetched).ok() == Some(total) {
+                return Ok(matches);
+            }
+            if items.len() < 100 {
+                return Err((
+                    "directory_incomplete".to_owned(),
+                    "网关账号目录未完整读回".to_owned(),
+                ));
+            }
+        } else if items.len() < 100 {
             return Ok(matches);
         }
     }

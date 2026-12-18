@@ -1566,7 +1566,10 @@ fn planned_request_with_presentation(
     ProviderRequest::new(operation, plan.candidates()[0].clone())
 }
 
-fn planned_provider_endpoint_request(provider_name: &str, operation: Operation) -> ProviderRequest {
+pub(super) fn planned_provider_endpoint_request(
+    provider_name: &str,
+    operation: Operation,
+) -> ProviderRequest {
     let provider = ProviderKind::new(provider_name).expect("provider");
     let account_scope = Arc::new(FrozenAccountScope::new(
         Arc::new(RuntimeAccountDirectory::new(BTreeMap::from([(
@@ -1829,7 +1832,7 @@ fn context_with_pricing(
     )
 }
 
-fn context_for_request(
+pub(super) fn context_for_request(
     request: RequestAttemptContext,
     cancellation: CancellationToken,
 ) -> AttemptContext {
@@ -9456,6 +9459,8 @@ async fn usage_limit_failure_recovers_with_credits_without_replaying_the_failed_
 
 #[tokio::test]
 async fn capacity_http_and_websocket_opening_rejections_use_bounded_business_retry() {
+    use gateway_core::provider_ports::{ProviderCooldownKind, ProviderCooldownPort as _};
+
     for use_websocket in [false, true] {
         for status in [400, 429, 503] {
             let store = Arc::new(MemoryAccountStore::default());
@@ -9487,7 +9492,10 @@ async fn capacity_http_and_websocket_opening_rejections_use_bounded_business_ret
             } else {
                 http_generate_operation()
             };
-            let mut stream = provider_with_base_url(&store, server.uri())
+            let cooldowns = Arc::new(MemoryCooldownPort::new());
+            let (provider, pool) = provider_with_cooldowns(&store, server.uri(), cooldowns.clone());
+            let before = SystemTime::now();
+            let mut stream = provider
                 .execute(
                     planned_request("openai", operation),
                     context("req_capacity", CancellationToken::new()),
@@ -9534,6 +9542,12 @@ async fn capacity_http_and_websocket_opening_rejections_use_bounded_business_ret
             let account = store.account(account_id).expect("account");
             assert_eq!(account.quota().access(), QuotaAccessState::Unknown);
             assert_eq!(account.credential_state(), CredentialState::Ready);
+            let cooldown = cooldowns.read(account.id()).await.unwrap().unwrap();
+            assert_eq!(cooldown.kind(), ProviderCooldownKind::RetryAfter);
+            assert!(cooldown.until() >= before + Duration::from_secs(129600));
+            assert!(cooldown.until() <= SystemTime::now() + Duration::from_secs(129600));
+            drop(stream);
+            pool.shutdown().await;
         }
     }
 }
@@ -10019,6 +10033,8 @@ async fn bare_sse_error_without_status_preserves_request_and_capacity_classifica
 
 #[tokio::test]
 async fn stream_failures_preserve_error_fields_independent_of_retry_classification() {
+    use gateway_core::provider_ports::ProviderCooldownPort as _;
+
     for (use_websocket, (code, message, expected_kind, scored)) in
         [false, true].into_iter().flat_map(|websocket| {
             [
@@ -10095,8 +10111,10 @@ async fn stream_failures_preserve_error_fields_independent_of_retry_classificati
                     "type":"invalid_request_error","code":code,"message":message,"param":"tools"
                 }});
             }
-            if code == "turn_rate_limit_exceeded" {
+            if matches!(code, "turn_rate_limit_exceeded" | "server_is_overloaded" | "server_error") {
                 original["response"]["error"]["headers"] = json!({"retry-after": "7"});
+            } else if code == "slow_down" && semantic_output {
+                original["response"]["error"]["headers"] = json!({"retry-after": "0"});
             }
             let expected_status = original["status"]
                 .as_u64()
@@ -10180,8 +10198,11 @@ async fn stream_failures_preserve_error_fields_independent_of_retry_classificati
                 (capacity || code == "turn_rate_limit_exceeded") && !semantic_output
             );
             assert_eq!(error.upstream_status(), expected_status);
+            let id = ProviderAccountId::new("acct_provider_contract").unwrap();
+            let limit = cooldowns.read(&id).await.unwrap();
+            assert_eq!(limit.is_some(), code == "server_is_overloaded", "{code}");
             if code == "turn_rate_limit_exceeded" {
-                use gateway_core::provider_ports::{ProviderCooldownPort as _, ProviderCooldownScope};
+                use gateway_core::provider_ports::ProviderCooldownScope;
 
                 assert!(!error.retry_is_prohibited());
                 assert_eq!(error.retry_after(), Some(Duration::from_secs(7)));

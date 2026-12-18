@@ -338,12 +338,21 @@ pub(crate) async fn job_states(
             .map_or_else(
                 || json!({"status": "missing"}),
                 |job| {
-                    json!({
+                    let mut state = json!({
                         "status": job.status,
                         "step": job.step,
                         "message": job.message,
                         "finishedAt": job.finished_at,
-                    })
+                    });
+                    if let Some(outcome) = job.authorization_outcome() {
+                        crate::json::set(&mut state, "outcome", json!(outcome.status));
+                        if outcome.status == "account_banned"
+                            && let Some(email) = outcome.import_email
+                        {
+                            crate::json::set(&mut state, "importEmail", json!(email));
+                        }
+                    }
+                    state
                 },
             );
         states.insert(id.clone(), state);

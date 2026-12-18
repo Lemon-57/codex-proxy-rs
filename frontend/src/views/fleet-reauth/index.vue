@@ -110,8 +110,6 @@ const {
   submit,
   submitForce,
   submitImport,
-  supplier,
-  supplierOptions,
   visible,
 } = useReauthManager()
 
@@ -184,13 +182,11 @@ function handleConcurrencyChange(value: string) {
           v-model:plan="plan"
           v-model:account-filter="accountSelection"
           v-model:auth-selection="authSelection"
-          v-model:supplier="supplier"
           :account-status-options="accountStatusOptions"
           :auth-placeholder="authPlaceholder"
           :auth-status-options="authStatusOptions"
           :busy="busy"
           :plan-options="planOptions"
-          :supplier-options="supplierOptions"
           @import="openImport"
         >
           <template #actions>
@@ -288,12 +284,6 @@ function handleConcurrencyChange(value: string) {
               <ZTag :type="statusTone(row)" size="small">
                 {{ statusText(row) }}
               </ZTag>
-            </template>
-
-            <template #supplier="{ row }">
-              <span class="block truncate" :title="row.supplier || undefined">
-                {{ row.supplier || '—' }}
-              </span>
             </template>
 
             <template #manualExpiry="{ row }">

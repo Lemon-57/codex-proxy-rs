@@ -56,11 +56,33 @@ pub(crate) fn manager_retryable(result: &Value, read_only: bool) -> bool {
     status_code == 0 && read_only
 }
 
-fn mother_is_banned(mother: &Value) -> bool {
+pub(crate) fn mother_is_banned(mother: &Value) -> bool {
     matches!(s(mother, "status"), "banned")
         || s(mother, "banStatus") == "banned"
         || s(mother, "accountStatus") == "banned"
         || s(mother, "recoveryBlocked") == "account_banned"
+}
+
+pub(crate) fn review_required() -> Value {
+    json!({"ok":false,"status":409,"code":"ban_review","skipped":true,"checked":0,"message":"授权返回停用提示，账号身份待核实，已暂停自动操作"})
+}
+
+pub(crate) fn needs_ban_review(record: &Value) -> bool {
+    s(at(record, "authorizationResult"), "status") == "ban_review"
+}
+
+pub(crate) fn identity_blocked(st: &State, mother: &Value, record: &Value) -> bool {
+    let email = lower_at(record, "email");
+    needs_ban_review(record)
+        || mother_is_banned(record)
+        || gateway::summary_banned(at(record, "gateway"))
+        || ((mother_is_banned(mother) || needs_ban_review(mother))
+            && (email.is_empty() || email == lower_at(mother, "email")))
+        || (!email.is_empty()
+            && st.children.iter().any(|child| {
+                lower_at(child, "email") == email
+                    && (gateway::child_banned(child) || needs_ban_review(child))
+            }))
 }
 
 /// 返回按令牌到期时间降序排列的可用管理者上下文。
@@ -132,33 +154,10 @@ pub(crate) fn team_manager_contexts(
         })
         .collect();
     // 到期时间晚的在前；没有到期时间的排在后面并保持原顺序。
-    // 本地已封禁母号的候选（含 ownerAccounts 里复制的母号记录）排到最后，但不删除：本地封禁可能过时。
-    // 排序键必须是全序：比较函数不满足全序时标准库排序可能 panic
-    let mother_email = lower_at(mother, "email");
-    let mother_banned = mother_is_banned(mother);
-    let banned_child_emails = st
-        .children
-        .iter()
-        .filter(|child| sync::child_is_banned(child) || gateway::ban_verdict(child) == "banned")
-        .map(|child| lower_at(child, "email"))
-        .filter(|email| !email.is_empty())
-        .collect::<Vec<_>>();
+    usable.retain(|candidate| !identity_blocked(st, mother, candidate));
     usable.sort_by_key(|item| {
-        let candidate_email = lower_at(item, "email");
-        let banned_child_owner = !candidate_email.is_empty()
-            && banned_child_emails
-                .iter()
-                .any(|banned| banned == &candidate_email);
-        let demoted = banned_child_owner
-            || (mother_banned
-                && (s(item, "source") == "team_primary"
-                    || (!mother_email.is_empty() && candidate_email == mother_email)));
         let expiry = ms_at(at(item, "claims"), "expiresAt");
-        (
-            demoted,
-            expiry.is_none(),
-            Reverse(expiry.unwrap_or_default()),
-        )
+        (expiry.is_none(), Reverse(expiry.unwrap_or_default()))
     });
     let exclude = lower(exclude_email);
     usable
@@ -262,7 +261,10 @@ pub(crate) fn team_has_management_path(st: &State, mother_id: &str) -> bool {
     if team_manager_context(st, mother_id).is_some() {
         return true;
     }
-    if has_credential(mother) || arr(mother, "ownerAccounts").iter().any(has_credential) {
+    if std::iter::once(mother)
+        .chain(arr(mother, "ownerAccounts"))
+        .any(|record| has_credential(record) && !identity_blocked(st, mother, record))
+    {
         return true;
     }
     let team_id = text(mother, "team");
@@ -270,8 +272,46 @@ pub(crate) fn team_has_management_path(st: &State, mother_id: &str) -> bool {
         model::is_child_member_of_team(child, &team_id)
             && (child_is_workspace_owner(child, mother)
                 || child_matches_known_team_owner(child, mother))
+            && !identity_blocked(st, mother, child)
             && has_credential(child)
     })
+}
+
+/// 该 Team 是否还有未封禁的子号管理员（被设为所有者的子号）。
+pub(crate) fn team_has_unbanned_admin(st: &State, mother_id: &str) -> bool {
+    let Some(mother) = st.mother(mother_id) else {
+        return false;
+    };
+    let team = text(mother, "team");
+    st.children.iter().any(|child| {
+        let id = text(child, "id");
+        !id.is_empty()
+            && model::is_child_member_of_team(child, &team)
+            && !identity_blocked(st, mother, child)
+            && gateway::is_team_admin(st, mother_id, &id)
+    })
+}
+
+/// 母号已确认封禁且没有可接管的未封禁管理员，后续操作不应再尝试登录。
+pub(crate) fn team_management_blocked(st: &State, mother_id: &str) -> bool {
+    st.mother(mother_id).is_some_and(mother_is_banned) && !team_has_unbanned_admin(st, mother_id)
+}
+
+pub(crate) fn recorded_ban_failure(st: &State, mother_id: &str) -> Option<Value> {
+    if !team_management_blocked(st, mother_id) {
+        return None;
+    }
+    Some(json!({
+        "ok": false,
+        "status": 409,
+        "code": "account_banned",
+        "message": "OpenAI 账号已被停用或封禁",
+        "banned": true,
+        "terminal": true,
+        "skipped": true,
+        "source": "recorded_account_ban",
+        "motherId": mother_id,
+    }))
 }
 
 /// 对应原 `teamOwnerCandidateChildren`（732-745）。
@@ -298,7 +338,7 @@ pub(crate) fn team_owner_candidate_children(st: &State, mother_id: &str) -> Vec<
     st.children
         .iter()
         .filter(|child| {
-            if sync::child_is_banned(child) {
+            if identity_blocked(st, mother, child) {
                 return false;
             }
             if !model::is_child_member_of_team(child, &team_id) {
@@ -341,7 +381,18 @@ pub(crate) async fn recover_team_manager_token(
         Some(value) => truthy(value),
         None => true,
     };
-
+    if let Some(failure) = recorded_ban_failure(st, mother_id) {
+        return failure;
+    }
+    let mother_email = lower_at(&mother, "email");
+    let is_mother_identity =
+        |record: &Value| !mother_email.is_empty() && lower_at(record, "email") == mother_email;
+    if needs_ban_review(&mother) {
+        return review_required();
+    }
+    if primary_only && identity_blocked(st, &mother, &mother) {
+        return json!({"ok":false,"status":409,"code":"account_banned","skipped":true});
+    }
     if primary_only
         && !force
         && team_token_details(&js_string(at(&mother, "accessToken")), &workspace_id).is_none()
@@ -359,7 +410,7 @@ pub(crate) async fn recover_team_manager_token(
             .children
             .iter()
             .find(|child| {
-                !sync::child_is_banned(child)
+                !identity_blocked(st, &mother, child)
                     && lower_at(child, "email") == primary_email
                     && model::is_child_member_of_team(child, &team_id)
             })
@@ -367,7 +418,9 @@ pub(crate) async fn recover_team_manager_token(
         let child_token = linked_child.and_then(|child| workspace_token_for(&child, &workspace_id));
         let owner = arr(&mother, "ownerAccounts")
             .iter()
-            .find(|owner| lower_at(owner, "email") == primary_email)
+            .find(|owner| {
+                lower_at(owner, "email") == primary_email && !identity_blocked(st, &mother, owner)
+            })
             .filter(|owner| truthy(at(owner, "accessToken")))
             .cloned();
         let mut candidates: Vec<(&str, Value)> = Vec::new();
@@ -457,13 +510,14 @@ pub(crate) async fn recover_team_manager_token(
 
     let mut records = vec![RecordRef::Mother];
     if !primary_only {
-        for index in 0..arr(&mother, "ownerAccounts").len() {
-            records.push(RecordRef::Owner(index));
-        }
+        records.extend((0..arr(&mother, "ownerAccounts").len()).map(RecordRef::Owner));
     }
 
     for record_ref in &records {
-        let Some(record) = record_snapshot(st, mother_id, *record_ref) else {
+        let Some(record) = record_snapshot(st, mother_id, *record_ref).filter(|r| {
+            st.mother(mother_id)
+                .is_some_and(|m| !identity_blocked(st, m, r))
+        }) else {
             continue;
         };
         let refresh_token = js_string(at(&record, "refreshToken"));
@@ -474,6 +528,23 @@ pub(crate) async fn recover_team_manager_token(
         let refreshed =
             upstream::refresh_open_ai_access_token(ctx, &refresh_token, &client_id).await;
         if !ok(&refreshed) {
+            if is_mother_identity(&record) || matches!(*record_ref, RecordRef::Mother) {
+                sync::mark_mother_banned(st, mother_id, "team_refresh_token", &refreshed);
+            } else if let Some(child_id) = st
+                .children
+                .iter()
+                .find(|child| {
+                    !lower_at(&record, "email").is_empty()
+                        && lower_at(child, "email") == lower_at(&record, "email")
+                })
+                .map(|child| text(child, "id"))
+            {
+                sync::mark_child_banned(st, &child_id, mother_id, &refreshed);
+            }
+            if let Some(failure) = recorded_ban_failure(st, mother_id) {
+                ctx.checkpoint(st).await;
+                return failure;
+            }
             continue;
         }
         let claims = if truthy(at(&refreshed, "claims")) {
@@ -620,7 +691,10 @@ pub(crate) async fn recover_team_manager_token(
     }
 
     for record_ref in &records {
-        let Some(record) = record_snapshot(st, mother_id, *record_ref) else {
+        let Some(record) = record_snapshot(st, mother_id, *record_ref).filter(|r| {
+            st.mother(mother_id)
+                .is_some_and(|m| !identity_blocked(st, m, r))
+        }) else {
             continue;
         };
         let email = js_string(at(&record, "email"));
@@ -663,6 +737,23 @@ pub(crate) async fn recover_team_manager_token(
         let login_options = json!({ "workspaceId": workspace_id.trim() });
         let authenticated = auth::protocol_login(ctx, &temporary, &login_options).await;
         if !ok(&authenticated) {
+            if matches!(*record_ref, RecordRef::Mother) || is_mother_identity(&record) {
+                sync::mark_mother_banned(st, mother_id, "team_credential_login", &authenticated);
+            } else if let Some(child_id) = st
+                .children
+                .iter()
+                .find(|child| {
+                    !lower_at(&record, "email").is_empty()
+                        && lower_at(child, "email") == lower_at(&record, "email")
+                })
+                .map(|child| text(child, "id"))
+            {
+                sync::mark_child_banned(st, &child_id, mother_id, &authenticated);
+            }
+            if let Some(failure) = recorded_ban_failure(st, mother_id) {
+                ctx.checkpoint(st).await;
+                return failure;
+            }
             last_failure_email = email.clone();
             failures.push(failure_entry(&email, "credential_login", &authenticated));
             last_failure = Some(authenticated);
@@ -1311,7 +1402,7 @@ mod tests {
     }
 
     #[test]
-    fn banned_mother_context_is_sorted_last_without_being_removed() {
+    fn banned_mother_and_owner_copy_are_excluded() {
         let mother = json!({
             "id": "m1",
             "team": "team-a",
@@ -1326,19 +1417,8 @@ mod tests {
         });
         let st = State::for_test(json!({}), vec![mother], vec![]);
         let contexts = team_manager_contexts(&st, "m1", "");
-        assert_eq!(contexts.len(), 3);
+        assert_eq!(contexts.len(), 1);
         assert_eq!(s(&contexts[0], "managerEmail"), "admin@example.com");
-        let remaining = contexts[1..]
-            .iter()
-            .map(|context| s(context, "managerEmail").to_owned())
-            .collect::<Vec<_>>();
-        assert_eq!(
-            remaining,
-            vec![
-                "mother@example.com".to_owned(),
-                "mother@example.com".to_owned()
-            ]
-        );
     }
 
     #[test]
@@ -1359,7 +1439,7 @@ mod tests {
     }
 
     #[test]
-    fn banned_child_owner_account_is_demoted_but_kept() {
+    fn banned_child_owner_account_is_excluded() {
         let mother = json!({
             "id": "m1",
             "team": "team-a",
@@ -1379,10 +1459,9 @@ mod tests {
         })];
         let st = State::for_test(json!({}), vec![mother], children);
         let contexts = team_manager_contexts(&st, "m1", "");
-        assert_eq!(contexts.len(), 3);
+        assert_eq!(contexts.len(), 2);
         assert_eq!(s(&contexts[0], "managerSource"), "team_primary");
         assert_eq!(s(&contexts[1], "managerEmail"), "admin@example.com");
-        assert_eq!(s(&contexts[2], "managerEmail"), "banned-admin@example.com");
     }
 
     #[test]
@@ -1419,5 +1498,37 @@ mod tests {
             &json!({ "ok": true, "status": 0 }),
             true
         ));
+    }
+
+    #[test]
+    fn recorded_management_ban_blocks_until_unbanned_admin_exists() {
+        let mother = json!({
+            "id": "m1",
+            "team": "team-a",
+            "accountId": "ws-a",
+            "accessToken": "stored",
+            "banStatus": "banned",
+            "recoveryBlocked": "account_banned",
+        });
+        let mut st = State::for_test(json!({}), vec![mother], vec![]);
+        assert!(team_management_blocked(&st, "m1"));
+        let failure = recorded_ban_failure(&st, "m1").unwrap();
+        assert_eq!(failure["status"], 409);
+        assert_eq!(failure["code"], "account_banned");
+        assert_eq!(failure["banned"], true);
+        assert_eq!(failure["skipped"], true);
+        st.children.push(json!({
+            "id": "admin",
+            "email": "admin@example.com",
+            "status": "active",
+            "workspaceHistory": [{
+                "team": "team-a",
+                "status": "active",
+                "role": "account-owner",
+            }],
+        }));
+        assert!(team_has_unbanned_admin(&st, "m1"));
+        assert!(!team_management_blocked(&st, "m1"));
+        assert!(recorded_ban_failure(&st, "m1").is_none());
     }
 }

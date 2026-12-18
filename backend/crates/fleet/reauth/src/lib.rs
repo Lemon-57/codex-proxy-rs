@@ -203,13 +203,13 @@ impl ReauthService {
             && call.payload.is_empty()
             && call.request.query.is_empty()
         {
-            manager::rows(call.host.clone(), self.directory_cache.clone()).await
+            manager::rows(call.host.clone(), false).await
         } else if call.request.path == "api/accounts-errors"
             && call.request.method == "GET"
             && call.payload.is_empty()
             && call.request.query.is_empty()
         {
-            manager::error_rows(call.host.clone()).await
+            manager::rows(call.host.clone(), true).await
         } else if call.request.path == "api/team-accounts"
             && call.request.method == "GET"
             && call.payload.is_empty()
@@ -487,6 +487,21 @@ impl ReauthService {
                 Err(error)
             }
         }
+    }
+
+    /// 复用持久化队列供 Team 对账，包含尚未创建网关账号的导入失败
+    pub async fn authorization_outcomes(
+        &self,
+    ) -> Result<Vec<gateway_fleet_kit::AuthorizationOutcome>, Fault> {
+        let client = self
+            .client
+            .with_budget(Duration::from_millis(MANAGEMENT_TIMEOUT_MS));
+        let (queue, _) = host::load(&client).await?;
+        Ok(queue
+            .jobs
+            .iter()
+            .filter_map(Job::authorization_outcome)
+            .collect())
     }
 
     /// 按 `requestId` 读取任务状态；只读，不占用管理锁

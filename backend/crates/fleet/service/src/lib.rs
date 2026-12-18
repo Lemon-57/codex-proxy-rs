@@ -364,6 +364,12 @@ struct GatedReauth {
 
 #[async_trait]
 impl RsReauthorizer for GatedReauth {
+    async fn authorization_outcomes(
+        &self,
+    ) -> Result<Vec<gateway_fleet_kit::AuthorizationOutcome>, Fault> {
+        self.reauth.authorization_outcomes().await
+    }
+
     async fn reauthorize(&self, request: Value) -> Result<Value, Fault> {
         if !read_activation(self.host.as_ref()).await.reauth {
             return Ok(json!({"inactive": true, "results": []}));

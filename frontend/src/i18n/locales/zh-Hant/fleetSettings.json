@@ -47,10 +47,10 @@
     },
     "gateway": {
       "title": "閘道分組",
-      "description": "Free 池、Team 成員和母號都是閘道帳號。Free 池就是這個分組裡的 Free 帳號，補位只從這裡取；加入或移出 Team 時，閘道帳號會直接換憑證、換分組。",
+      "description": "從 GPT Free 補位，加入 Team 後進入 GPT Pro，正常移出後回到 ChatGPT Image。",
       "refreshGroups": "重新整理分組",
       "poolTitle": "Free 池",
-      "poolHelp": "Free 池就是這個分組裡的 Free 帳號，補位只從這裡取。",
+      "poolHelp": "新匯入的 Free 帳號預設加入 GPT Free。補位只從 GPT Free 選取，正常移出後轉入 ChatGPT Image。",
       "memberTitle": "Team 成員",
       "memberHelp": "Team 成員（含被設為擁有者的管理員）都在這個分組裡；加入 Team 時閘道帳號會直接換憑證、換分組。",
       "motherTitle": "母號",

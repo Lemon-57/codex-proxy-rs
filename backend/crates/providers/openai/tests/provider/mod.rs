@@ -4,6 +4,7 @@ mod contract;
 mod failure;
 mod live;
 pub(crate) mod support;
+mod video;
 mod workers;
 
 pub(crate) use contract::assert_local_connection_capacity_is_not_an_upstream_failure;

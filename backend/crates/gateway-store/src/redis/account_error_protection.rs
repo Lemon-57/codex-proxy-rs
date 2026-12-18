@@ -112,8 +112,15 @@ for i = 1, 3, 2 do
   local revision = redis.call('HGET', KEYS[i], 'revision')
   local until_ms = redis.call('HGET', KEYS[i], 'until_ms')
   local kind = redis.call('HGET', KEYS[i], 'kind') or 'rate_limit'
-  if revision and until_ms and (tonumber(until_ms) > now or kind == 'capacity_freeze_probe' or kind == 'error_protection_probe') then
-    if #selected == 0 or tonumber(revision) >= tonumber(selected[1]) then selected = {revision, until_ms, kind} end
+  if kind == 'rate_limit' and until_ms and redis.call('HGET', KEYS[i], 'retry_until_ms') == until_ms then
+    kind = 'retry_after'
+  end
+  local probe = kind == 'capacity_freeze_probe' or kind == 'error_protection_probe'
+  if revision and until_ms and (tonumber(until_ms) > now or probe) then
+    if #selected == 0 or tonumber(revision) > tonumber(selected[1])
+      or (revision == selected[1] and (probe or tonumber(until_ms) >= tonumber(selected[2]))) then
+      selected = {revision, until_ms, kind}
+    end
   else
     redis.call('DEL', KEYS[i]); redis.call('ZREM', KEYS[i+1], ARGV[1])
   end

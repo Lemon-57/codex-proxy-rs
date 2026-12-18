@@ -103,7 +103,7 @@ function normalizeGatewaySchedule(
 function normalizeGateway(input?: Partial<FleetSettingsGateway>): FleetSettingsGateway {
   const fallback = defaultGatewaySettings()
   return {
-    poolGroupId: groupIdValue(input?.poolGroupId),
+    poolGroupId: null,
     memberGroupId: groupIdValue(input?.memberGroupId),
     motherGroupId: groupIdValue(input?.motherGroupId),
     member: normalizeGatewaySchedule(input?.member ?? fallback.member),

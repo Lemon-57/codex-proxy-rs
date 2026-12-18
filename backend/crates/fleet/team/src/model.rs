@@ -826,6 +826,7 @@ fn non_null_field(source: &Value, key: &str) -> Value {
 }
 
 const PUBLIC_METADATA_FIELDS: &[&str] = &[
+    "seatSource",
     "id",
     "email",
     "name",
@@ -1062,6 +1063,8 @@ fn public_joined_teams(child: &Value) -> Vec<Value> {
                 "quota5h": non_null_field(entry, "quota5h"),
                 "quota7d": non_null_field(entry, "quota7d"),
                 "quotaUpdatedAt": truthy_or_null(entry, "quotaUpdatedAt"),
+                "quota5hResetAt": truthy_or_null(entry, "quota5hResetAt"),
+                "quota7dResetAt": truthy_or_null(entry, "quota7dResetAt"),
                 "quotaVerified": json::ok(json::at(entry,"lastProbe")),
                 "teamAuthTerminal": public_metadata(&crate::auth::active_team_auth_terminal(child,&team).unwrap_or(Value::Null)),
                 "rsReauth": public_metadata(json::at(entry, "rsReauth")),
@@ -1113,10 +1116,14 @@ pub(crate) fn public_gateway(summary: &Value) -> Value {
         "planType": truthy_or_null(summary, "planType"),
         "healthy":gateway::summary_healthy(summary) && !json::s(summary,"status").is_empty(),
         "groupMismatch":json::flag(summary,"groupMismatch"),
+        "workspaceMismatch":json::flag(summary,"workspaceMismatch"),
         "enabled": summary.get("enabled").and_then(Value::as_bool),
         "status": truthy_or_null(summary, "status"),
         "errorReason": truthy_or_null(summary, "errorReason"),
         "checkedAt": truthy_or_null(summary, "checkedAt"),
+        "quota5h": gateway::current_window(summary, "5h"),
+        "quota7d": gateway::current_window(summary, "7d"),
+        "quotaRefreshedAt": json::at(json::at(summary, "quota"), "refreshedAt").as_str(),
         "deletedAt": truthy_or_null(summary, "deletedAt"),
         "stale": summary.get("stale").and_then(Value::as_bool) == Some(true),
         "checkError": truthy_or_null(summary, "checkError"),
@@ -1150,6 +1157,7 @@ pub(crate) fn public_gateway_release(release: &Value) -> Value {
 }
 
 const PUBLIC_CHILD_FIELDS: &[&str] = &[
+    "authorizationResult",
     "id",
     "email",
     "name",
@@ -1356,6 +1364,11 @@ pub(crate) fn public_child(child: &Value, team_id: Option<&str>) -> Value {
     json::set(&mut public, "bannedAt", truthy_or_null(child, "bannedAt"));
     json::set(
         &mut public,
+        "banConfirmedAt",
+        truthy_or_null(child, "banConfirmedAt"),
+    );
+    json::set(
+        &mut public,
         "banReason",
         json!(rs::redact_message(&truthy_text(child, "banReason"))),
     );
@@ -1368,6 +1381,7 @@ pub(crate) fn public_child(child: &Value, team_id: Option<&str>) -> Value {
 }
 
 const PUBLIC_MOTHER_FIELDS: &[&str] = &[
+    "authorizationResult",
     "id",
     "email",
     "name",
@@ -1406,6 +1420,7 @@ const PUBLIC_MOTHER_FIELDS: &[&str] = &[
     "managementStatus",
     "banStatus",
     "bannedAt",
+    "banConfirmedAt",
     "banReason",
     "banEvidence",
     "banSignal",
@@ -2214,7 +2229,11 @@ pub(crate) fn public_team(st: &State, mother: &Value) -> Value {
         "seats": seats,
         "status": first_truthy_text(mother, &["status"], "unconfigured"),
         "lastCheck": truthy_or_null(mother, "lastCheck"),
-        "lastSync": if verified { truthy_or_null(roster,"at") } else { truthy_or_null(source,"lastSuccessfulMembersSyncAt") },
+        "lastSync": if verified && !json::s(roster,"at").is_empty() {
+            truthy_or_null(roster,"at")
+        } else if verified || source.is_object() {
+            truthy_or_null(mother,"lastSuccessfulMembersSyncAt")
+        } else { Value::Null },
         "rosterVerified": verified,
         "rotationProgress": rotation_progress,
         "currentAccounts": current_accounts,
@@ -2247,6 +2266,170 @@ pub(crate) fn public_history(st: &State) -> Vec<Value> {
             public
         })
         .collect()
+}
+
+// 从已脱敏的发布快照挑选列表字段，避免复制全部子号与历史记录
+pub(crate) fn team_overview(snapshot: &Value, detail_id: Option<&str>) -> Value {
+    let mut view = json!({"children":[],"teams":[],"mothers":[]});
+    copy_fields(
+        snapshot,
+        &mut view,
+        &["updatedAt", "version", "storageError"],
+    );
+    json::set(
+        &mut view,
+        "settings",
+        json!({"gateway":json::at(json::at(snapshot,"settings"),"gateway")}),
+    );
+    let mut selected = HashSet::new();
+    for team in json::arr(snapshot, "teams") {
+        let mut row = json!({});
+        copy_fields(
+            team,
+            &mut row,
+            &[
+                "id",
+                "teamId",
+                "name",
+                "displayName",
+                "rotationMode",
+                "rotationEnabled",
+                "inviteSeatType",
+                "dailyRotationLimit",
+                "dailyRotationUsage",
+                "primaryOwnerEmail",
+                "seats",
+                "status",
+                "lastCheck",
+                "lastSync",
+                "rosterVerified",
+            ],
+        );
+        let mut progress = json!({});
+        copy_fields(
+            json::at(team, "rotationProgress"),
+            &mut progress,
+            &["status", "message", "startedAt", "updatedAt", "endedAt"],
+        );
+        if !json::object_of(&mut progress).is_empty() {
+            json::set(&mut row, "rotationProgress", progress);
+        }
+        let members = json::arr(team, "currentAccounts");
+        let emails: Vec<_> = members
+            .iter()
+            .map(|member| json::lower_at(member, "email"))
+            .filter(|email| !email.is_empty())
+            .collect();
+        let mut owners: Vec<Value> = json::arr(team, "owners")
+            .iter()
+            .chain(members.iter().filter(|member| {
+                role_is_owner(member) || json::s(member, "accountType") == "team-owner"
+            }))
+            .map(|owner| json!({"email":json::at(owner,"email")}))
+            .collect();
+        let mut seen = HashSet::new();
+        owners.retain(|owner| seen.insert(json::lower_at(owner, "email")));
+        json::set(&mut row, "owners", Value::Array(owners));
+        json::set(
+            &mut row,
+            "owner",
+            json!({"email":json::at(json::at(team,"owner"),"email")}),
+        );
+        json::set(&mut row, "memberEmails", json!(emails));
+        if detail_id.is_some_and(|id| !id.is_empty() && id == json::s(team, "id")) {
+            selected.extend(emails);
+            json::set(&mut row, "currentAccounts", Value::Array(members.to_vec()));
+        } else {
+            // 只供网关合并实时封禁结论，响应前折叠为计数
+            let facts = members
+                .iter()
+                .map(|member| {
+                    let mut fact = json!({});
+                    copy_fields(
+                        member,
+                        &mut fact,
+                        &[
+                            "email",
+                            "status",
+                            "banStatus",
+                            "authorizationResult",
+                            "banConfirmedAt",
+                            "bannedAt",
+                        ],
+                    );
+                    fact
+                })
+                .collect();
+            json::set(&mut row, "_memberFacts", Value::Array(facts));
+        }
+        json::array_at(&mut view, "teams").push(row);
+    }
+    for mother in json::arr(snapshot, "mothers") {
+        let mut row = json!({});
+        copy_fields(
+            mother,
+            &mut row,
+            &[
+                "id",
+                "email",
+                "name",
+                "accountId",
+                "team",
+                "teamName",
+                "displayName",
+                "rotationMode",
+                "rotationEnabled",
+                "inviteSeatType",
+                "dailyRotationLimit",
+                "primaryOwnerEmail",
+                "status",
+                "accountStatus",
+                "managementStatus",
+                "authorizationResult",
+                "banStatus",
+                "banReason",
+                "banEvidence",
+                "bannedAt",
+                "banConfirmedAt",
+                "recoveryBlocked",
+                "lastCheck",
+                "lastWorkspaceSyncAt",
+                "lastSuccessfulMembersSyncAt",
+                "lastMembersProbe",
+                "lastSubscriptionProbe",
+                "lastTeamSetup",
+                "credentialsStatus",
+            ],
+        );
+        json::array_at(&mut view, "mothers").push(row);
+    }
+    if !selected.is_empty() {
+        for child in json::arr(snapshot, "children") {
+            if selected.contains(&json::lower_at(child, "email")) {
+                let mut row = json!({});
+                copy_fields(
+                    child,
+                    &mut row,
+                    &[
+                        "id",
+                        "email",
+                        "name",
+                        "joinedTeams",
+                        "gatewayRelease",
+                        "authorizationResult",
+                        "status",
+                        "banStatus",
+                        "banReason",
+                        "banEvidence",
+                        "bannedAt",
+                        "banConfirmedAt",
+                    ],
+                );
+                json::array_at(&mut view, "children").push(row);
+            }
+        }
+    }
+    view
 }
 
 pub(crate) fn public_state(st: &State) -> Value {

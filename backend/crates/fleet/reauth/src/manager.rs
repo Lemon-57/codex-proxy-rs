@@ -238,6 +238,27 @@ pub(crate) struct MailshopRetry {
     pub(crate) allowed: bool,
 }
 impl Job {
+    pub(crate) fn authorization_outcome(&self) -> Option<gateway_fleet_kit::AuthorizationOutcome> {
+        let status = match self.status.as_str() {
+            "failed" if diagnostics::login_failure_category(&self.message) == "account_banned" => {
+                "account_banned"
+            }
+            "success" => "success",
+            "failed" => "failed",
+            "review" => "review_required",
+            _ => return None,
+        };
+        Some(gateway_fleet_kit::AuthorizationOutcome {
+            account_id: self.account_id.clone(),
+            import_email: self
+                .import_info
+                .as_ref()
+                .map(|info| info.email.trim().to_lowercase()),
+            finished_at: self.finished_at?,
+            status,
+        })
+    }
+
     pub(crate) fn queued(batch: &str, account_id: String) -> Self {
         Self {
             request_id: format!("{batch}:{account_id}"),
@@ -825,6 +846,7 @@ pub(crate) async fn proxy(host: &HostClient, a: &Value) -> Result<String, Plugin
 }
 async fn paged_directory(
     host: &HostClient,
+    path: &str,
     status: Option<&str>,
     page_size: usize,
 ) -> Result<Vec<Value>, PluginFault> {
@@ -842,7 +864,7 @@ async fn paged_directory(
         if let Some(status) = status {
             params.push(("status", status));
         }
-        let data = admin(host, "GET", &query("/api/admin/accounts", &params), None).await?;
+        let data = admin(host, "GET", &query(path, &params), None).await?;
         let items = data["items"]
             .as_array()
             .ok_or_else(|| fault("账号列表格式无效"))?;
@@ -917,9 +939,17 @@ fn validate_directory_page(
 }
 
 pub(crate) async fn directory_uncached(host: &HostClient) -> Result<Vec<Value>, PluginFault> {
-    match paged_directory(host, None, LARGE_DIRECTORY_PAGE_SIZE).await {
+    read_directory(host, "/api/admin/accounts", None).await
+}
+
+async fn read_directory(
+    host: &HostClient,
+    path: &str,
+    status: Option<&str>,
+) -> Result<Vec<Value>, PluginFault> {
+    match paged_directory(host, path, status, LARGE_DIRECTORY_PAGE_SIZE).await {
         Err(error) if error.message == host::ADMIN_RESPONSE_TOO_LARGE => {
-            paged_directory(host, None, DIRECTORY_PAGE_SIZE).await
+            paged_directory(host, path, status, DIRECTORY_PAGE_SIZE).await
         }
         result => result,
     }
@@ -1010,16 +1040,13 @@ fn rows_from_accounts(
     }
     Ok(json!({"accounts":rows,"complete":complete}))
 }
-pub(crate) async fn rows(host: HostClient, cache: DirectoryCache) -> Result<Value, PluginFault> {
-    let (accounts, (queue, _)) = tokio::try_join!(cache.get(&host), host::load(&host))?;
-    rows_from_accounts(accounts.as_ref(), &queue, true)
-}
-pub(crate) async fn error_rows(host: HostClient) -> Result<Value, PluginFault> {
+pub(crate) async fn rows(host: HostClient, errors_only: bool) -> Result<Value, PluginFault> {
+    let status = errors_only.then_some("error");
     let (accounts, (queue, _)) = tokio::try_join!(
-        paged_directory(&host, Some("error"), LARGE_DIRECTORY_PAGE_SIZE),
+        read_directory(&host, "/api/admin/accounts/reauth-page", status),
         host::load(&host),
     )?;
-    rows_from_accounts(&accounts, &queue, false)
+    rows_from_accounts(&accounts, &queue, !errors_only)
 }
 fn protocol_error(code: &str) -> &'static str {
     match code {
@@ -2051,8 +2078,8 @@ pub(crate) async fn handle(
             return Err(fault("查询不能包含正文"));
         }
         return match call.request.path.as_str() {
-            "api/accounts" => rows(call.host.clone(), manager.directory_cache.clone()).await,
-            "api/accounts-errors" => error_rows(call.host.clone()).await,
+            "api/accounts" => rows(call.host.clone(), false).await,
+            "api/accounts-errors" => rows(call.host.clone(), true).await,
             "api/jobs" => {
                 let (queue, _) = host::load(&call.host).await?;
                 queue_payload(&call.host, &queue, None, manager.default_concurrency).await
@@ -2374,6 +2401,22 @@ pub(crate) async fn handle(
 )]
 mod tests {
     use super::*;
+
+    #[test]
+    fn authorization_outcome_requires_explicit_ban_diagnostic() {
+        let mut job = Job::queued("manual", "a".into());
+        assert!(job.authorization_outcome().is_none());
+        job.finish("failed", "HTTP 403");
+        assert_eq!(job.authorization_outcome().unwrap().status, "failed");
+        job.finish(
+            "failed",
+            "提交 2FA 动态码：账号已被封禁或停用，上游拒绝继续登录（HTTP 403）",
+        );
+        assert_eq!(
+            job.authorization_outcome().unwrap().status,
+            "account_banned"
+        );
+    }
 
     #[test]
     fn login_failure_survives_history_trimming_and_only_manual_success_clears_it() {

@@ -811,20 +811,14 @@ fn truthy_or_null(value: &Value) -> Value {
     }
 }
 
-/// 原 `resolveRsImageGroup`：旧母号转出后回到 Free 池，取网关分组设置里的 Free 池分组（默认 ChatGPT Image）。
-pub(crate) async fn resolve_rs_image_group(ctx: &Ctx, st: &mut State) -> Value {
-    match gateway::resolve_groups(ctx, st, false).await {
-        Ok(groups) => json!({
-            "ok": true,
-            "status": 200,
-            "groupId": groups.pool.id,
-            "groupName": groups.pool.name,
-        }),
+/// 旧母号转出后回收至图片分组，不能重新作为补位来源。
+pub(crate) async fn resolve_rs_image_group(ctx: &Ctx, _st: &mut State) -> Value {
+    match gateway::image_group(ctx).await {
+        Ok(image) => json!({"ok":true,"status":200,"groupId":image.id,"groupName":image.name}),
         Err(error) => error,
     }
 }
 
-/// 原 `pushTransferredOwnerToRs`：已退出 Team 的旧母号作为 Free 账号写入网关 Free 池分组。
 pub(crate) async fn push_transferred_owner_to_rs(
     ctx: &Ctx,
     st: &mut State,
@@ -951,7 +945,7 @@ async fn push_transferred_owner_inner(
         "ok": ok,
         "code": if ok { Value::Null } else { json!(text_or(&created, "code", "rs_push_failed")) },
         "message": if ok {
-            "已放入网关 Free 池分组".to_owned()
+            "已放入网关 ChatGPT Image分组".to_owned()
         } else {
             message_or(&created, "写入网关失败")
         },
@@ -962,7 +956,7 @@ async fn push_transferred_owner_inner(
     })
 }
 
-/// 原 `finalizeTeamTransfer`：改绑本地母号、移出目标子号并把旧母号写入网关 Free 池。
+/// 原 `finalizeTeamTransfer`：改绑本地母号、移出目标子号并把旧母号写入网关 ChatGPT Image。
 pub(crate) async fn finalize_team_transfer(
     ctx: &Ctx,
     st: &mut State,

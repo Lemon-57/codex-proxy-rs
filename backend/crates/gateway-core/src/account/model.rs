@@ -698,6 +698,8 @@ pub enum AccountCooldownKind {
     /// 上游 429 临时限流；默认类别，兼容升级前未标记的存量 key
     #[default]
     RateLimit,
+    /// 上游明确给出的整号最早恢复时间，在途成功不能提前解除
+    RetryAfter,
     /// 容量类错误高频触发后由熔断策略写入的自动冻结
     CapacityFreeze,
     /// 到期后仍阻止调度，必须由恢复探测成功或管理员恢复解除
@@ -713,6 +715,7 @@ impl AccountCooldownKind {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::RateLimit => "rate_limit",
+            Self::RetryAfter => "retry_after",
             Self::CapacityFreeze => "capacity_freeze",
             Self::CapacityFreezeProbe => "capacity_freeze_probe",
             Self::ErrorProtection => "error_protection",
@@ -740,6 +743,7 @@ impl AccountCooldownKind {
     pub fn parse(value: &str) -> Option<Self> {
         match value {
             "rate_limit" => Some(Self::RateLimit),
+            "retry_after" => Some(Self::RetryAfter),
             "capacity_freeze" => Some(Self::CapacityFreeze),
             "capacity_freeze_probe" => Some(Self::CapacityFreezeProbe),
             "error_protection" => Some(Self::ErrorProtection),

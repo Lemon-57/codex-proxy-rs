@@ -632,6 +632,78 @@ impl AccountStore for PgAdminAccountStore {
         self.usage_by_windows(windows).await
     }
 
+    async fn overload_expiries(&self) -> AdminStoreResult<BTreeMap<String, DateTime<Utc>>> {
+        // 尝试和终态可能指向同一请求；仅在同一账号内去重，保留重试后成功的过载记录。
+        let rows = self.query_budget.run(&self.pool, "account overloads", |mut connection| async move {
+            sqlx::query_as::<_, (String, DateTime<Utc>)>(
+                "with events as (
+                    select provider_account_ref as account, model_request_id as request, created_at as at_time
+                    from ops_events
+                    where created_at > now() - interval '24 hours' and created_at <= now()
+                      and provider_error_code = 'server_is_overloaded'
+                    union all
+                    select provider_account_ref, id, completed_at
+                    from model_request_observations
+                    where completed_at > now() - interval '24 hours' and completed_at <= now()
+                      and provider_error_code = 'server_is_overloaded'
+                ), ranked as (
+                    select account, max(at_time) as last_at,
+                           row_number() over (partition by account order by max(at_time) desc) as position
+                    from events where account <> '' and request <> ''
+                    group by account, request
+                )
+                select account, last_at + interval '24 hours' from ranked where position = 2"
+            )
+            .fetch_all(&mut *connection)
+            .await
+            .map_err(|error| postgres_unavailable("account overloads", error))
+        }).await.map_err(|error| admin_store_error(ENTITY, error))?;
+        Ok(rows.into_iter().collect())
+    }
+
+    async fn account_last_used(
+        &self,
+        windows: &[AccountUsageWindowQuery],
+    ) -> AdminStoreResult<BTreeMap<String, DateTime<Utc>>> {
+        if windows.is_empty() {
+            return Ok(BTreeMap::new());
+        }
+        let ids: Vec<_> = windows.iter().map(|w| w.account_id.clone()).collect();
+        validate_admin_account_ids(&ids).map_err(|error| admin_store_error(ENTITY, error))?;
+        let starts: Vec<_> = windows.iter().map(|w| w.range.start).collect();
+        let ends: Vec<_> = windows.iter().map(|w| w.range.end).collect();
+        let completed = crate::postgres::completed_usage_fact_predicate("mr");
+        // 使用账号、开始时间联合索引定位最新记录，不展开每个额度窗口的模型与费用聚合
+        let statement = format!(
+            "select w.id, latest.started_at
+            from unnest($1::text[], $2::timestamptz[], $3::timestamptz[]) w(id, since_at, until_at)
+            cross join lateral (
+                select mr.started_at from model_requests mr
+                where mr.provider_account_ref = w.id and mr.started_at >= w.since_at
+                  and mr.started_at < w.until_at and mr.recovered_at is null and {completed}
+                order by mr.started_at desc, mr.id desc limit 1
+            ) latest"
+        );
+        let rows = self
+            .query_budget
+            .run(
+                &self.pool,
+                "account latest usage",
+                |mut connection| async move {
+                    sqlx::query_as::<_, (String, DateTime<Utc>)>(sqlx::AssertSqlSafe(statement))
+                        .bind(ids)
+                        .bind(starts)
+                        .bind(ends)
+                        .fetch_all(&mut *connection)
+                        .await
+                        .map_err(|error| postgres_unavailable("account latest usage", error))
+                },
+            )
+            .await
+            .map_err(|error| admin_store_error(ENTITY, error))?;
+        Ok(rows.into_iter().collect())
+    }
+
     async fn quota_documents(
         &self,
         account: &gateway_core::account::ProviderAccountId,

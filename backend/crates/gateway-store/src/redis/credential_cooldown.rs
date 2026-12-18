@@ -26,15 +26,20 @@ local incoming_until = tonumber(ARGV[2])
 if current > incoming then return 0 end
 local current_until = tonumber(redis.call('HGET', KEYS[1], 'until_ms') or '0')
 local current_kind = redis.call('HGET', KEYS[1], 'kind') or 'rate_limit'
+-- 整号退避复用普通限流类型，独立保存成功反馈不可缩短的截止时间
+local retry_until = ARGV[4] == 'retry_after' and incoming_until or 0
+local kind = ARGV[4] == 'retry_after' and 'rate_limit' or ARGV[4]
 if current == incoming then
-  if current_kind ~= 'rate_limit' and ARGV[4] == 'rate_limit' then return 0 end
-  if current_kind == ARGV[4] and current_until >= incoming_until then return 0 end
+  local previous_retry = tonumber(redis.call('HGET', KEYS[1], 'retry_until_ms') or '0')
+  if current_kind ~= 'rate_limit' and kind == 'rate_limit' then return 0 end
+  if current_kind == kind and current_until >= incoming_until and previous_retry >= retry_until then return 0 end
   incoming_until = math.max(current_until, incoming_until)
+  retry_until = math.max(previous_retry, retry_until)
 end
 local clock = redis.call('TIME')
 local now_ms = (tonumber(clock[1]) * 1000) + math.floor(tonumber(clock[2]) / 1000)
 if incoming_until <= now_ms and ARGV[4] ~= 'capacity_freeze_probe' then return 0 end
-redis.call('HSET', KEYS[1], 'revision', ARGV[1], 'until_ms', incoming_until, 'kind', ARGV[4], 'generation', ARGV[5])
+redis.call('HSET', KEYS[1], 'revision', ARGV[1], 'until_ms', incoming_until, 'kind', kind, 'retry_until_ms', retry_until, 'generation', ARGV[5])
 if ARGV[4] == 'capacity_freeze_probe' then
   redis.call('PERSIST', KEYS[1])
 else
@@ -116,6 +121,14 @@ const SUCCESS_SCRIPT: &str = r#"
 local current = tonumber(redis.call('HGET', KEYS[1], 'revision') or '0')
 local kind = redis.call('HGET', KEYS[1], 'kind') or 'rate_limit'
 if current > tonumber(ARGV[1]) or kind ~= 'rate_limit' then return 0 end
+-- 普通限流可能覆盖更短的上游硬期限，成功反馈只能撤销普通限流
+local retry_until = tonumber(redis.call('HGET', KEYS[1], 'retry_until_ms') or '0')
+if retry_until > 0 and current == tonumber(ARGV[1]) then
+  redis.call('HSET', KEYS[1], 'until_ms', retry_until)
+  redis.call('PEXPIREAT', KEYS[1], retry_until + 60000)
+  redis.call('ZADD', KEYS[2], retry_until, ARGV[2])
+  return 1
+end
 redis.call('DEL', KEYS[1], KEYS[3], KEYS[4])
 redis.call('ZREM', KEYS[2], ARGV[2])
 return 1

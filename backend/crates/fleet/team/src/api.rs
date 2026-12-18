@@ -151,6 +151,38 @@ fn clamp_f64_to_i64(value: f64, minimum: f64, maximum: f64) -> i64 {
     clamped as i64
 }
 
+async fn backfill_ban_evidence(service: &Arc<TeamService>, body: Value) -> Result<Value, Fault> {
+    if json::at(&body, "confirm").as_bool() != Some(true) {
+        return Err(bad_request("需要确认后才能回填封禁证据"));
+    }
+    let mut request_ids = Vec::new();
+    for value in json::arr(&body, "requestIds") {
+        let Some(value) = value.as_str() else {
+            continue;
+        };
+        let request_id = value.trim().to_owned();
+        if request_id.is_empty() || request_ids.contains(&request_id) {
+            continue;
+        }
+        request_ids.push(request_id);
+        if request_ids.len() > 50 {
+            return Err(bad_request("一次最多回填 50 条封禁证据"));
+        }
+    }
+    if request_ids.is_empty() {
+        return Err(bad_request("请指定明确的重新授权任务"));
+    }
+    let states = service.ctx.reauth.reauth_jobs(request_ids.clone()).await?;
+    let result = service
+        .with_state(move |_ctx, st| {
+            Box::pin(async move {
+                crate::reauth_link::backfill_explicit_bans(st, &request_ids, &states)
+            })
+        })
+        .await?;
+    finish(result)
+}
+
 fn number_value(number: f64) -> Value {
     if !number.is_finite() {
         return Value::Null;
@@ -264,11 +296,20 @@ async fn get_state(service: &Arc<TeamService>, query: &str) -> Result<Value, Fau
         "false" | "0" | "no"
     );
     let snapshot = service.snapshot().await?;
-    if include_history {
-        return Ok(snapshot.as_ref().clone());
+    let overview = query_get(query, "view").as_deref() == Some("overview");
+    let mut view = if overview {
+        model::team_overview(&snapshot, query_get(query, "detailTeamId").as_deref())
+    } else {
+        snapshot.as_ref().clone()
+    };
+    if !include_history {
+        json::del(&mut view, "history");
     }
-    let mut view = snapshot.as_ref().clone();
-    json::del(&mut view, "history");
+    let polling = query_get(query, "polling").as_deref() == Some("true");
+    gateway::project_directory(&service.ctx, &mut view, polling).await;
+    if overview {
+        json::del(&mut view, "settings");
+    }
     Ok(view)
 }
 
@@ -1687,7 +1728,7 @@ pub(crate) async fn route(
             Ok(
                 service.spawn_job("refill", "踢出并补位 Team", move |ctx, st, _job| {
                     Box::pin(async move {
-                        let options = json!({ "forceFreeAuth": true });
+                        let options = json!({ "forceFreeAuth": true, "rotateOverloaded": true });
                         refill::refill_team(ctx, st, &mother_id, &options).await
                     })
                 }),
@@ -1701,7 +1742,7 @@ pub(crate) async fn route(
                 "踢出并补位全部 Team",
                 |ctx, st, job| {
                     Box::pin(async move {
-                        let options = json!({ "forceFreeAuth": true });
+                        let options = json!({ "forceFreeAuth": true, "rotateOverloaded": true });
                         refill::refill_all_teams(ctx, st, &options, job).await
                     })
                 },
@@ -1732,6 +1773,11 @@ pub(crate) async fn route(
                     })
                 }),
             )
+        }
+        ("POST", [first, second])
+            if first.as_str() == "maintenance" && second.as_str() == "backfill-ban-evidence" =>
+        {
+            backfill_ban_evidence(service, body).await
         }
         ("POST", [first, second])
             if first.as_str() == "teams" && second.as_str() == "batch-clear-members" =>

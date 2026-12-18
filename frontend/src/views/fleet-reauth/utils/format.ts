@@ -89,6 +89,8 @@ export function dateOnly(display?: string | null) {
 }
 
 export function statusText(account: FleetReauthAccount) {
+  if (account.status === 'syncing')
+    return t('fleetReauth.accountStatus.syncing')
   if (!account.enabled) {
     return account.status === 'error'
       ? t('fleetReauth.accountStatus.errorDisabled')

@@ -9,6 +9,7 @@ export type FleetTeamJobStatus = 'queued' | 'running' | 'done' | 'failed'
 export type FleetTeamSeatSource = 'mother' | 'admin' | 'cached'
 export type FleetTeamGatewayRole
   = | 'pool'
+    | 'image'
     | 'member'
     | 'mother'
     | 'other'
@@ -25,8 +26,13 @@ export interface FleetTeamGatewayGroup {
 
 /** 网关账号摘要：只含账号 ID、角色、分组与状态，不含凭据 */
 export interface FleetTeamGatewayAccount {
+  quota5h?: { remaining: number, resetAt: string } | null
+  quota7d?: { remaining: number, resetAt: string } | null
+  quotaRefreshedAt?: string | null
   healthy?: boolean
   groupMismatch?: boolean
+  workspaceMismatch?: boolean
+  workspaceName?: string | null
   accountId?: string | null
   role?: FleetTeamGatewayRole | null
   groups?: FleetTeamGatewayGroup[]
@@ -85,6 +91,8 @@ export interface FleetTeamMembership {
   quota7d?: number | null
   quotaUpdatedAt?: string | null
   quotaVerified?: boolean
+  quota5hResetAt?: string | null
+  quota7dResetAt?: string | null
   teamAuthTerminal?: FleetTeamAuthTerminal | null
   rsReauth?: FleetTeamRsReauth | null
 }
@@ -120,7 +128,24 @@ export interface FleetTeamLoginState {
   lastAttemptAt?: string | null
 }
 
+interface AuthorizationResult {
+  status: 'account_banned' | 'ban_review' | 'failed' | 'review_required' | 'success'
+  finishedAt: number
+}
+
+export interface FleetTeamBanEvidence {
+  teamId?: string | null
+  source?: string | null
+  status?: number | null
+  code?: string | null
+  message?: string | null
+  detectedAt?: string | null
+  jobRequestId?: string | null
+}
+
 export interface FleetTeamAccount {
+  recoveryVerified?: boolean
+  authorizationResult?: AuthorizationResult | null
   inviteId?: string | null
   id: string
   email?: string | null
@@ -139,7 +164,9 @@ export interface FleetTeamAccount {
   joinedTeams?: FleetTeamMembership[]
   banStatus?: string | null
   bannedAt?: string | null
+  banConfirmedAt?: string | null
   banReason?: string | null
+  banEvidence?: FleetTeamBanEvidence | null
   tokenScope?: string | null
   pendingInviteId?: string | null
   pendingWorkspaceId?: string | null
@@ -228,10 +255,18 @@ export interface FleetTeamTeam {
   lastSync?: string | null
   rosterVerified?: boolean
   rotationProgress?: FleetTeamRotationProgress | null
+  memberSummary?: { total: number, banned: number, groupMismatch: number }
+  memberEmails?: string[]
   currentAccounts?: FleetTeamAccount[]
 }
 
 export interface FleetTeamMother {
+  recoveryVerified?: boolean
+  authorizationResult?: AuthorizationResult | null
+  bannedAt?: string | null
+  banConfirmedAt?: string | null
+  banEvidence?: FleetTeamBanEvidence | null
+  recoveryBlocked?: string | null
   id: string
   email?: string | null
   name?: string | null
@@ -829,7 +864,7 @@ function encodedId(value: string) {
 }
 
 export function fleetTeamGetState(
-  params: { includeHistory?: boolean } = {},
+  params: { includeHistory?: boolean, polling?: boolean, view?: 'overview', detailTeamId?: string } = {},
   options: RequestOptions = {},
 ) {
   return request<FleetTeamState>({

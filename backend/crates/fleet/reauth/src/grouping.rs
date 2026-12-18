@@ -9,7 +9,7 @@ use crate::{
     host::{admin, fault},
     recovery, require_idle, settings,
 };
-use gateway_fleet_kit::POOL_GROUP_NAME;
+use gateway_fleet_kit::IMAGE_GROUP_NAME;
 use serde_json::{Value, json};
 
 pub(crate) const MOTHER_GROUP: &str = "ChatGPT Team";
@@ -39,7 +39,7 @@ impl crate::Manager {
             Some(json!({
                 "provider": "openai",
                 "sourceGroup": "GPT Pro",
-                "targetGroup": POOL_GROUP_NAME,
+                "targetGroup": IMAGE_GROUP_NAME,
                 "planType": "free",
             })),
         )
@@ -78,7 +78,7 @@ pub fn free_in_pro(settings: &Value) -> bool {
 pub(crate) fn in_pool_group(settings: &Value) -> bool {
     settings["groups"]
         .as_array()
-        .is_some_and(|groups| groups.iter().any(|g| g["name"] == POOL_GROUP_NAME))
+        .is_some_and(|groups| groups.iter().any(|g| g["name"] == IMAGE_GROUP_NAME))
 }
 
 pub(crate) fn free_upgrade(original: &Value, verified: &Value) -> bool {
@@ -99,7 +99,7 @@ fn target(settings: &Value) -> Option<&'static str> {
     if team(settings) {
         Some("GPT Pro")
     } else if free_in_pro(settings) {
-        Some(POOL_GROUP_NAME)
+        Some(IMAGE_GROUP_NAME)
     } else {
         None
     }
@@ -107,7 +107,7 @@ fn target(settings: &Value) -> Option<&'static str> {
 
 fn membership(existing: &[Value], name: &str, id: &str) -> Result<Vec<String>, PluginFault> {
     let mut ids = Vec::new();
-    if name == POOL_GROUP_NAME {
+    if name == IMAGE_GROUP_NAME {
         for group in existing.iter().filter(|g| g["name"] != "GPT Pro") {
             let value = group["id"]
                 .as_str()

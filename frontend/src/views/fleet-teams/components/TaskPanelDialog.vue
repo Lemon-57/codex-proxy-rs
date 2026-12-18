@@ -39,7 +39,8 @@ function isPartialJob(job: FleetTeamJob) {
 }
 
 function statusMeta(job: FleetTeamJob) {
-  if (isSkippedManagementJob(job)) {
+  const result = asRecord(job.result)
+  if (isSkippedManagementJob(job) || result?.skipped === true || result?.code === 'management_unavailable') {
     return {
       label: t('fleetTeams.jobs.skipped'),
       type: 'warning' as const,
@@ -101,6 +102,8 @@ function jobMessage(job: FleetTeamJob) {
       ? t('fleetTeams.jobs.skippedManagementTeamsReason', { count: skippedCount })
       : t('fleetTeams.jobs.skippedManagementReason')
   }
+  if ((job.kind === 'check' || job.kind === 'check-all') && job.result?.message)
+    return job.result.message
   if (job.progress?.message)
     return job.progress.message
   if (job.status === 'failed')

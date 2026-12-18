@@ -558,6 +558,28 @@ pub trait AccountStore:
         windows: &[AccountUsageWindowQuery],
     ) -> AdminStoreResult<Vec<AccountUsageWindowResult>>;
 
+    /// 近 24 小时至少两次独立过载请求的账号，以及第二新请求离开窗口的时间。
+    async fn overload_expiries(&self) -> AdminStoreResult<BTreeMap<String, DateTime<Utc>>> {
+        Err(AdminStoreError::new(
+            AdminStoreErrorKind::Unavailable,
+            "provider_account",
+            "Overload history unavailable",
+        ))
+    }
+
+    /// 每个账号仅取指定窗口内最近一次完整交付的用量时间
+    async fn account_last_used(
+        &self,
+        windows: &[AccountUsageWindowQuery],
+    ) -> AdminStoreResult<BTreeMap<String, DateTime<Utc>>> {
+        Ok(self
+            .load_account_usage_by_windows(windows)
+            .await?
+            .into_iter()
+            .filter_map(|row| row.usage.last_used_at.map(|at| (row.account_id, at)))
+            .collect())
+    }
+
     /// 按完成时间倒序读取一页保留的请求观测，不按本地计费结果筛选
     async fn quota_documents(
         &self,

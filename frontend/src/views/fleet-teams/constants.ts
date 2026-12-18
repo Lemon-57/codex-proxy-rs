@@ -4,10 +4,12 @@ import type { FleetTeamTeam } from '@/api'
 import { defineTableColumns } from '@codex-proxy/ui'
 import { computed } from 'vue'
 import { t } from '@/i18n'
+import { spaceLabels } from './utils/teams'
 
 export const fleetTeamPageSizes = [20, 50, 100]
 
 export const fleetTeamColumns = computed(() => defineTableColumns<FleetTeamTeam>([
+  { key: 'selection', kind: 'selection', hideable: false },
   {
     key: 'identity',
     label: t('fleetTeams.fields.team'),
@@ -138,26 +140,10 @@ export const fleetTeamStatusFilterOptions = computed<Array<{ label: string, valu
     label: t('fleetTeams.filters.allStatuses'),
     value: 'all',
   },
-  {
-    label: t('fleetTeams.status.online'),
-    value: 'online',
-  },
-  {
-    label: t('fleetTeams.status.unconfigured'),
-    value: 'unconfigured',
-  },
-  {
-    label: t('fleetTeams.status.loginRequired'),
-    value: 'login_required',
-  },
-  {
-    label: t('fleetTeams.status.banned'),
-    value: 'banned',
-  },
-  {
-    label: t('fleetTeams.status.offline'),
-    value: 'offline',
-  },
+  ...Object.entries(spaceLabels).map(([value, key]) => ({
+    label: t(key),
+    value: value as FleetTeamStatusKind,
+  })),
 ])
 
 export const fleetTeamRotationModeOptions = computed(() => [

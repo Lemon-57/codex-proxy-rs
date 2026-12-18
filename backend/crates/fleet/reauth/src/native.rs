@@ -13,7 +13,7 @@ use crate::{
     host::{admin, admin_replace_rt, fault},
     recovery, require_idle, settings,
 };
-use gateway_fleet_kit::POOL_GROUP_NAME;
+use gateway_fleet_kit::IMAGE_GROUP_NAME;
 use serde_json::{Value, json};
 
 fn same_proxy(left: &str, right: &Value) -> bool {
@@ -697,7 +697,7 @@ pub async fn complete(
             .as_array()
             .is_some_and(|groups| groups.iter().any(|g| g["name"] == "GPT Pro"))
     {
-        format!("{base_message}；已移入 {POOL_GROUP_NAME} 分组")
+        format!("{base_message}；已移入 {IMAGE_GROUP_NAME} 分组")
     } else {
         base_message.into()
     };

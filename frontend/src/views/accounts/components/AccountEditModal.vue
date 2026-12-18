@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import type { Account, AccountGroupRef } from '@/api'
 import type { AccountConnectionForm } from '@/providers/accounts'
-import { ZButton, ZDatePicker, ZDialog, ZForm, ZFormItem, ZInput } from '@codex-proxy/ui'
+import { ZButton, ZDatePicker, ZDialog, ZForm, ZFormItem } from '@codex-proxy/ui'
 import { computed, reactive, shallowRef, useTemplateRef } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { updateAccount } from '@/api'
@@ -34,7 +34,6 @@ const { loading: saving, run } = useAsyncAction()
 const draft = reactive({
   name: props.account.name,
   notes: props.account.notes ?? '',
-  supplier: props.account.supplier ?? '',
   manualExpiresAt: props.account.manualExpiresAt,
   platformIcon: props.account.platformIcon ?? undefined,
   enabled: props.account.enabled,
@@ -77,7 +76,6 @@ async function requestSave() {
       accountId: account.id,
       name: accountNameUpdate(draft.name, account.name),
       notes: draft.notes,
-      supplier: draft.supplier,
       manualExpiresAt: draft.manualExpiresAt || '',
       outboundProxyId: draft.proxyMode === 'preserve'
         ? undefined
@@ -164,9 +162,6 @@ async function requestSave() {
         </template>
       </AccountSettingsFields>
 
-      <ZFormItem label="供应商">
-        <ZInput v-model="draft.supplier" :maxlength="100" placeholder="手动填写供应商，留空可清除" :disabled="saving" />
-      </ZFormItem>
       <ZFormItem label="到期时间" description="手动记录，不自动停用账号">
         <ZDatePicker v-model="draft.manualExpiresAt" type="datetime" value-format="YYYY-MM-DDTHH:mm:ssZ" placeholder="选择到期时间" :disabled="saving" class="w-full" />
       </ZFormItem>

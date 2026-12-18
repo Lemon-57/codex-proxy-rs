@@ -84,12 +84,6 @@ export const accountColumns = computed(() => (defineTableColumns<Account>([
     sortable: true,
   },
   {
-    key: 'supplier',
-    label: '供应商',
-    kind: 'custom',
-    size: 'lg',
-  },
-  {
     key: 'manualStartsAtDisplay',
     label: '开始时间',
     kind: 'datetime',

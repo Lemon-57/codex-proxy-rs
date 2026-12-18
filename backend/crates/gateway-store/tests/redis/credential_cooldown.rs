@@ -144,6 +144,98 @@ async fn credential_cooldown_same_revision_only_extends_deadline() {
 }
 
 #[tokio::test]
+async fn retry_after_survives_in_flight_success_and_concurrent_rate_limits() {
+    use gateway_admin::ports::store::AccountRuntimeStore;
+    let Some((repo, connection, namespace)) = repository().await else {
+        return;
+    };
+    let id = ProviderAccountId::new("acct_retry_after").unwrap();
+    let rev = CredentialRevision::new(1).unwrap();
+    let first = CredentialCooldown {
+        kind: ProviderCooldownKind::RetryAfter,
+        ..cooldown(id.as_str(), 1, 334)
+    };
+    let later = CredentialCooldown {
+        cooldown_until: first.cooldown_until + Duration::seconds(31),
+        ..first.clone()
+    };
+    let (one, two) = tokio::join!(
+        repo.cache_credential_cooldown(&first),
+        repo.cache_credential_cooldown(&later)
+    );
+    one.unwrap();
+    two.unwrap();
+    repo.clear_after_success(&id, rev).await.unwrap();
+    assert_eq!(
+        repo.read_credential_cooldown(id.as_str())
+            .await
+            .unwrap()
+            .as_ref(),
+        Some(&later)
+    );
+    let mut policy = protection_policy(1);
+    policy.probe_enabled = false;
+    repo.publish_protection_policy(
+        &policy,
+        gateway_core::routing::ConfigRevision::new(1).unwrap(),
+    )
+    .await
+    .unwrap();
+    let guard = protection_guard(&repo, &id, 1, &policy, 1).await;
+    assert!(
+        repo.record_protection_failure(&guard, &policy, &matched())
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        repo.read(&id).await.unwrap().unwrap().kind(),
+        ProviderCooldownKind::RetryAfter
+    );
+    let mut connection = connection;
+    let keys = namespace_keys(&mut connection, &namespace).await;
+    let key = keys.iter().find(|key| key.ends_with(":cooldown")).unwrap();
+    let stored: String = redis::cmd("HGET")
+        .arg(key)
+        .arg("kind")
+        .query_async(&mut connection)
+        .await
+        .unwrap();
+    assert_eq!(stored, "rate_limit");
+    let runtime = runtime_store(&repo, connection, &namespace);
+    let freeze = runtime
+        .active_freezes()
+        .await
+        .unwrap()
+        .remove(id.as_str())
+        .unwrap();
+    assert!(
+        runtime
+            .finish_freeze(id.as_str(), &freeze, None)
+            .await
+            .unwrap()
+    );
+    let ordinary = cooldown(id.as_str(), 1, 600);
+    repo.cache_credential_cooldown(&ordinary).await.unwrap();
+    assert_eq!(
+        repo.read_credential_cooldown(id.as_str()).await.unwrap(),
+        Some(ordinary)
+    );
+    repo.clear_after_success(&id, rev).await.unwrap();
+    assert_eq!(
+        repo.read_credential_cooldown(id.as_str()).await.unwrap(),
+        Some(later)
+    );
+    repo.cache_credential_cooldown(&cooldown(id.as_str(), 2, 60))
+        .await
+        .unwrap();
+    assert!(!repo.cache_credential_cooldown(&first).await.unwrap());
+    repo.clear_after_success(&id, CredentialRevision::new(2).unwrap())
+        .await
+        .unwrap();
+    assert!(repo.read(&id).await.unwrap().is_none());
+}
+
+#[tokio::test]
 async fn credential_cooldown_read_removes_expired_grace_key() {
     let Some((repository, mut connection, namespace)) = repository().await else {
         return;

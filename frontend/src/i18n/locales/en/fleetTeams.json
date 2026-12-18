@@ -1,20 +1,21 @@
 {
   "fleetTeams": {
     "title": "Team workspaces",
-    "description": "Manage Team owners, seats, and member rotation. The Free pool is the gateway's ChatGPT Image group, mother accounts go in ChatGPT Team, and Team members go in GPT Pro (groups follow Operations settings).",
+    "description": "Refill from GPT Free. Members join GPT Pro and return to ChatGPT Image after ordinary removal.",
     "confirm": {
       "refillAllTitle": "Remove and refill all Teams",
-      "refillAllDescription": "This runs a maintenance pass across every usable Team: handles banned members, removes gateway accounts, and refills seats from the Free pool.",
+      "refillAllDescription": "Check for banned and overloaded members and refill from GPT Free.",
       "refillAllAction": "Remove and refill all",
-      "refillAllBody": "When a child member is banned and the mother or an admin is usable, it is removed, deleted from the gateway, and the seat is refilled from the Free pool. When an admin is banned and the mother is usable, the admin is removed, deleted from the gateway, the seat is refilled, and a new admin is assigned. When the mother is unavailable, the admin is left untouched. Exhausted members are not removed here; they rotate only when scheduled maintenance has exhausted-quota rotation enabled.",
+      "refillAllBody": "Regular members with server_is_overloaded on at least 2 distinct requests in the last 24 hours move to ChatGPT Image within the daily removal limit. Banned members are removed and deleted from the gateway. Banned admins are replaced only when the mother account is available.",
       "fillFromPool": "Fill open seats only pulls accounts from the Free pool.",
       "refillAllDetail": "The operation is irreversible and will be added to the background task queue.",
       "refillTeamTitle": "Remove and refill this Team",
-      "refillTeamDescription": "Checks for banned members, removes them from the gateway, and refills open seats from the Free pool.",
+      "refillTeamDescription": "Check for banned and overloaded members and refill from GPT Free.",
       "refillTeamAction": "Remove and refill",
-      "refillTeamBody": "Run the removal and refill workflow for {name}? When a child member is banned and the mother or an admin is usable, it is removed, deleted from the gateway, and the seat is refilled from the Free pool. When an admin is banned and the mother is usable, the admin is removed, deleted from the gateway, the seat is refilled, and a new admin is assigned. When the mother is unavailable, the admin is left untouched. Exhausted members are not removed here; they rotate only when scheduled maintenance has exhausted-quota rotation enabled.",
+      "refillTeamBody": "Run the removal and refill workflow for {name}?Regular members with server_is_overloaded on at least 2 distinct requests in the last 24 hours move to ChatGPT Image within the daily removal limit. Banned members are removed and deleted from the gateway. Banned admins are replaced only when the mother account is available.",
       "deleteTitle": "Delete Team record",
       "deleteDescription": "Only the local Team record will be deleted.",
+      "deleteMany": "Delete these {count} local Team records?",
       "deleteBody": "Delete {name} from this management console?",
       "deleteDetail": "The remote Team, Free accounts, and gateway accounts are not changed. Local account associations will be detached."
     },
@@ -26,6 +27,10 @@
       "title": "Team details · {name}",
       "description": "Review members, quotas, gateway accounts, and member operations.",
       "dailyRemaining": "{count} remaining today",
+      "lastFailed": "Last failed sync",
+      "lastAttempt": "Last sync attempt",
+      "snapshotHint": "Showing the last successful roster",
+      "syncReason": "View reason",
       "lastSync": "Last successful sync",
       "memberCount": "{count} members",
       "membersTitle": "Members",
@@ -40,6 +45,11 @@
       "promoteMembers": "Promote {count}",
       "removeSelected": "Remove {count}",
       "noMembers": "No member data",
+      "deleteSelected": "Delete selected",
+      "selectFiltered": "Select all filtered ({count})",
+      "clearSelection": "Clear selection",
+      "checkedTeams": "{count} Teams selected",
+      "selectTeam": "Select {name}",
       "selectAllMembers": "Select all operable members",
       "selectMember": "Select {email}",
       "fixedPrimary": "Fixed primary",
@@ -144,6 +154,9 @@
       "jobSubmitted": "Background task submitted",
       "teamCreated": "Team added",
       "teamUpdated": "Team settings saved",
+      "deletedCount": "Deleted {count} local Team records",
+      "deleteUnconfirmed": "Deletion unconfirmed",
+      "deleteFailed": "Deleted {removed}. Unconfirmed deletions {failed}. {reason}",
       "teamDeleted": "Local Team record deleted",
       "teamDiscovered": "Team discovered and saved"
     },
@@ -162,7 +175,7 @@
       "joinedAt": "Joined",
       "quota5h": "5h quota",
       "quota7d": "7d quota",
-      "gatewayAccount": "Gateway account"
+      "gatewayAccount": "Group"
     },
     "filters": {
       "searchLabel": "Search Team workspaces",
@@ -209,8 +222,8 @@
       "failedNotice": "{label} failed: {error}",
       "failedDetailNotice": "{label} failed: {error} · {detail}",
       "gatewayDeleted": "{count} removed from gateway",
-      "releasedReturned": "{count} returned to the Free pool",
-      "releasedDisabled": "{count} could not return to the Free pool and were disabled for reauthorization",
+      "releasedReturned": "{count} returned to ChatGPT Image",
+      "releasedDisabled": "{count} could not return to ChatGPT Image and were disabled for reauthorization",
       "releasedDeleted": "{count} banned account(s) deleted",
       "releasedAbsent": "{count} had no matching gateway account",
       "releaseFailed": "{count} gateway account(s) not processed",
@@ -233,9 +246,9 @@
       "skippedManagementNotice": "{label} · Skipped · Management access lost",
       "skippedManagementTeamsReason": "Skipped {count} Team(s) · Management access lost",
       "skippedManagementTeamsNotice": "{label} · Skipped {count} Team(s) · Management access lost",
-      "oldOwnerPooled": "Old mother account returned to the Free pool ({group})",
-      "oldOwnerPooledWithoutGroup": "Old mother account returned to the Free pool",
-      "oldOwnerPoolFailed": "Failed to return the old mother account to the Free pool: {reason}",
+      "oldOwnerPooled": "Old mother account returned to {group}",
+      "oldOwnerPooledWithoutGroup": "Old mother account returned to ChatGPT Image",
+      "oldOwnerPoolFailed": "Failed to return the old mother account to ChatGPT Image: {reason}",
       "cancel": "Cancel task",
       "cancelling": "Cancelling",
       "failureDetails": "Failure details",
@@ -271,6 +284,10 @@
       "remote": "Remote"
     },
     "memberStatus": {
+      "otherWorkspace": "Other workspace",
+      "image": "Image group",
+      "freePool": "Refill pool",
+      "snapshot": "Saved roster",
       "mismatch": "Group mismatch",
       "disabled": "Disabled",
       "unlinked": "Unlinked",
@@ -280,6 +297,12 @@
       "membership": "Membership",
       "banned": "Banned",
       "cooldown": "Cooldown",
+      "unverified": "Unverified",
+      "quotaReview": "Check quota",
+      "quotaReviewReason": "The gateway status and quota window do not confirm exhaustion. Quota rotation is paused for this window.",
+      "localQuota": "Local quota",
+      "observed": "RS updated {time}",
+      "reset": "Resets {time}",
       "exhausted": "Exhausted",
       "invitePending": "Invitation pending",
       "manualRequired": "Needs attention",
@@ -294,6 +317,7 @@
       "partial": "Partially completed",
       "failed": "Failed",
       "none": "No record",
+      "removalUnconfirmed": "Removal submitted. Member departure is unconfirmed.",
       "noSummary": "No progress summary"
     },
     "recover": {
@@ -347,6 +371,16 @@
       "unconfigured": "Not configured",
       "loginRequired": "Sign-in required",
       "banned": "Banned",
+      "authorizationReview": "Review authorization result",
+      "allBanned": "All members banned",
+      "syncFailed": "Sync failed",
+      "attention": "Needs review",
+      "snapshotBans": "Snapshot: {banned}/{total} banned",
+      "banCount": "{banned}/{total} banned",
+      "wrongGroups": "{count} accounts in unexpected groups",
+      "motherState": "Owner · {status}",
+      "managementReady": "Management available",
+      "adminReady": "Admin access available",
       "managementInvalid": "Management access lost",
       "subscriptionBlocked": "Subscription sync blocked",
       "managementBlocked": "Management sync blocked",
@@ -354,7 +388,22 @@
       "discoveryPending": "Waiting to identify",
       "motherInGateway": "Mother in ChatGPT Team group",
       "motherNotInGateway": "Mother not in gateway",
-      "noWorkspace": "No workspace ID"
+      "noWorkspace": "No workspace ID",
+      "banFirst": "First confirmed: {time}",
+      "banLast": "Last confirmed: {time}",
+      "banSource": "Source: {source}",
+      "banEvidence": "Evidence: {evidence}",
+      "banAutoStopped": "Automatic relogin and reauthorization are stopped",
+      "banSources": {
+        "reauth": "Reauthorization",
+        "reauth_import": "Reauthorization import",
+        "team_quota_probe": "Team quota probe",
+        "team_oauth_recovery": "Team OAuth automatic relogin",
+        "team_credential_login": "Team credential login",
+        "gateway_summary": "Gateway summary",
+        "manual_backfill": "Historical backfill",
+        "unknown": "Unknown source"
+      }
     },
     "time": {
       "notChecked": "Not checked",
@@ -373,7 +422,7 @@
     },
     "transfer": {
       "title": "Transfer Team",
-      "description": "Hand a Team workspace to a Free account that is not in any Team. The old mother account is removed and returned to the gateway's Free pool (ChatGPT Image group).",
+      "description": "Hand a Team workspace to a Free account that is not in any Team. The old mother account is removed and returned to the gateway's ChatGPT Image group.",
       "loading": "Loading transfer candidates...",
       "loadFailed": "Could not load transfer candidates",
       "emptyTitle": "No transfer candidates",
@@ -391,7 +440,7 @@
       "from": "From",
       "to": "To",
       "warningTitle": "Upstream changes are irreversible",
-      "warning": "The old mother account is removed and returned to the Free pool (ChatGPT Image group). If seats are full, another owner is used to release a seat first.",
+      "warning": "The old mother account is removed and returned to the ChatGPT Image group. If seats are full, another owner is used to release a seat first.",
       "teamCount": "{count} Teams",
       "accountCount": "{count} Free accounts",
       "submit": "Transfer Team",
@@ -399,7 +448,7 @@
       "confirmDescription": "This invokes OpenAI and the gateway and cannot be undone.",
       "confirmAction": "Confirm transfer",
       "confirmBody": "Transfer {team} to {account}?",
-      "confirmDetail": "The new account is invited, promoted to owner, and becomes the mother account. The old mother is removed and returned to the Free pool (ChatGPT Image group)."
+      "confirmDetail": "The new account is invited, promoted to owner, and becomes the mother account. The old mother is removed and returned to the ChatGPT Image group."
     }
   }
 }

@@ -18,7 +18,6 @@ const props = defineProps<{
   exportDisabledReason: string
   groups: AccountGroupRef[]
   groupsLoading: boolean
-  supplierOptions: Array<{ label: string, value: string }>
 }>()
 
 const emit = defineEmits<{
@@ -32,7 +31,6 @@ const emit = defineEmits<{
 const { t } = useI18n({ useScope: 'global' })
 
 const search = defineModel<string>('search', { required: true })
-const supplier = defineModel<string>('supplier', { required: true })
 const planType = defineModel<string>('planType', { required: true })
 const status = defineModel<string>('status', { required: true })
 const provider = defineModel<string>('provider', { required: true })
@@ -62,13 +60,13 @@ const groupOptions = computed(() => [
     :aria-label="t('accounts.filters.label')"
   >
     <div
-      class="grid w-full min-w-0 grid-cols-2 items-center gap-2 @xl/page:grid-cols-[minmax(0,1fr)_minmax(0,1fr)_10.25rem] wide-page:flex wide-page:min-w-56 wide-page:flex-[1_1_34rem] wide-page:flex-wrap wide-page:gap-3"
+      class="grid w-full min-w-0 grid-cols-2 items-center gap-2 wide-page:flex wide-page:min-w-56 wide-page:flex-[1_1_34rem] wide-page:flex-wrap wide-page:gap-3"
     >
       <ZInput
         v-model="search"
         :aria-label="t('accounts.filters.searchLabel')"
         :placeholder="t('accounts.filters.searchLabel')"
-        class="col-span-2 min-w-0 @xl/page:col-span-3 wide-page:min-w-56 wide-page:flex-[1_1_15rem]"
+        class="col-span-2 min-w-0 wide-page:min-w-56 wide-page:flex-[1_1_15rem]"
       >
         <template #prefix>
           <Search class="size-4.5 text-z-text-tertiary" />
@@ -95,15 +93,7 @@ const groupOptions = computed(() => [
         :options="subscriptionOptions"
         filterable
         aria-label="按订阅类型筛选"
-        class="col-span-2 w-full min-w-0 @xl/page:col-span-1 wide-page:w-40 wide-page:shrink-0"
-      />
-
-      <ZSelect
-        v-model="supplier"
-        :options="supplierOptions"
-        aria-label="按供应商筛选"
-        filterable
-        class="w-full min-w-0 @xl/page:col-span-2 wide-page:w-44 wide-page:flex-none"
+        class="w-full min-w-0 wide-page:w-40 wide-page:shrink-0"
       />
 
       <ProviderFilter

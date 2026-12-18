@@ -5,7 +5,6 @@ import type {
   FleetTeamChild,
   FleetTeamGatewayAccount,
   FleetTeamGatewayRelease,
-  FleetTeamGatewayRole,
   FleetTeamMemberTarget,
   FleetTeamMother,
   FleetTeamTeam,
@@ -42,7 +41,9 @@ import {
   fleetTeamSeatNumbers,
   fleetTeamWorkspaceId,
   resolveFleetTeamMembers,
+  statusLabels,
 } from '../utils/teams'
+import TeamStatusTags from './TeamStatusTags.vue'
 
 type ConfirmKind = 'normalize' | 'clear' | 'remove-one' | 'remove-many' | 'promote' | 'cancel-invite'
 
@@ -61,9 +62,12 @@ interface PendingConfirm {
 
 const props = defineProps<{
   team: FleetTeamTeam
+  refillReason?: string
+  now?: number
   mother: FleetTeamMother | null
   managementInvalid: boolean
   children: FleetTeamChild[]
+  loading?: boolean
   busy: boolean
 }>()
 
@@ -84,10 +88,21 @@ const selectedKeys = shallowRef<Set<string>>(new Set())
 const pendingConfirm = shallowRef<PendingConfirm | null>(null)
 const confirmOpen = shallowRef(false)
 
-const memberRows = computed(() => resolveFleetTeamMembers(props.team, props.children, props.mother).map(row => ({
+const memberRows = computed(() => resolveFleetTeamMembers(props.team, props.children, props.mother, props.now).map(row => ({
   ...row,
   availability: accountStatus(row),
 })))
+const snapshot = computed(() => props.mother?.lastMembersProbe?.ok === false || !props.team.rosterVerified)
+const latestAttempt = computed(() => props.mother?.lastWorkspaceSyncAt || props.team.lastSync)
+const syncErrors = computed(() => {
+  const messages = [props.mother?.lastMembersProbe, props.mother?.lastSubscriptionProbe]
+    .filter(probe => probe?.ok === false)
+    .map(probe => probe?.message?.trim())
+    .filter(Boolean)
+  return [
+    ...new Set(messages),
+  ].join(' · ')
+})
 const memberCount = computed(() => memberRows.value.filter(row => !row.pendingInvite).length)
 const teamName = computed(() => fleetTeamDisplayName(props.team, props.mother) || props.team.id)
 const workspaceId = computed(() => fleetTeamWorkspaceId(props.team, props.mother))
@@ -194,17 +209,82 @@ const manualReauthCodes = new Set([
   'full',
 ])
 
+function banSourceLabel(source?: string | null) {
+  switch (source) {
+    case 'reauth':
+      return t('fleetTeams.status.banSources.reauth')
+    case 'reauth_import':
+      return t('fleetTeams.status.banSources.reauth_import')
+    case 'team_quota_probe':
+      return t('fleetTeams.status.banSources.team_quota_probe')
+    case 'team_oauth_recovery':
+      return t('fleetTeams.status.banSources.team_oauth_recovery')
+    case 'team_credential_login':
+      return t('fleetTeams.status.banSources.team_credential_login')
+    case 'gateway_summary':
+      return t('fleetTeams.status.banSources.gateway_summary')
+    case 'manual_backfill':
+      return t('fleetTeams.status.banSources.manual_backfill')
+    default:
+      return source || t('fleetTeams.status.banSources.unknown')
+  }
+}
+
 function accountStatus(row: FleetTeamMemberView) {
   const gateway = row.gateway
   const reauth = row.rsReauth
   const warning = (label: string, reason?: string | null) => ({ label, reason, type: 'warning' as const })
   if (row.banned) {
+    const evidence = row.banEvidence
+    const evidenceText = [
+      evidence?.code,
+      evidence?.status
+        ? `HTTP ${evidence.status}`
+        : null,
+    ].filter(Boolean).join(' · ')
     return {
       label: t('fleetTeams.memberStatus.banned'),
       type: 'danger' as const,
+      reason: [
+        row.banReason,
+        row.bannedAt
+          ? t('fleetTeams.status.banFirst', {
+              time: formatFleetTeamDateTime(row.bannedAt, locale.value),
+            })
+          : null,
+        row.banConfirmedAt
+          ? t('fleetTeams.status.banLast', {
+              time: formatFleetTeamDateTime(row.banConfirmedAt, locale.value),
+            })
+          : null,
+        evidence?.source
+          ? t('fleetTeams.status.banSource', {
+              source: banSourceLabel(evidence.source),
+            })
+          : null,
+        evidenceText
+          ? t('fleetTeams.status.banEvidence', { evidence: evidenceText })
+          : null,
+      ].filter(Boolean).join(' · ') || null,
+    }
+  }
+  const kind = row.accountKind
+  if (kind === 'online') {
+    return {
+      label: t(statusLabels.online),
+      type: 'success' as const,
       reason: null,
     }
   }
+  if (kind && (kind !== 'unlinked' || row.isMother)) {
+    const reason = kind === 'quota_review'
+      ? t('fleetTeams.memberStatus.quotaReviewReason')
+      : gateway?.checkError || gateway?.errorReason
+    return warning(t(statusLabels[kind]), reason)
+  }
+  const authorization = row.localChild?.authorizationResult || row.account.authorizationResult
+  if (authorization?.status === 'review_required' || authorization?.status === 'ban_review')
+    return warning(t('fleetTeams.status.authorizationReview'))
   if (reauth?.status === 'submitted')
     return warning(t('fleetTeams.memberStatus.rsReauthPending'), reauth.message)
   if (row.authTerminal || (reauth?.status === 'skipped' && manualReauthCodes.has(reauth.code || '')))
@@ -219,95 +299,13 @@ function accountStatus(row: FleetTeamMemberView) {
   }
   if (reauth?.recheck?.ok === false)
     return warning(t('fleetTeams.memberStatus.rsReauthRecheckFailed'), reauth.recheck.message)
-  if (gateway?.groupMismatch)
-    return warning(t('fleetTeams.memberStatus.mismatch'), gateway.checkError)
-  if (!gateway || gateway.stale || gateway.role === 'unknown')
-    return warning(t('fleetTeams.memberStatus.unknown'), gateway?.checkError)
-  if (!gateway.accountId || ['missing', 'deleted'].includes(gateway.role || ''))
-    return warning(t('fleetTeams.memberStatus.unlinked'))
-  if (gateway.errorReason === 'account_unverified')
-    return warning(t('accounts.fields.identityUnconfirmed'))
-  if (gateway.errorReason === 'upstream_not_found')
-    return warning(t('accounts.fields.upstreamNotFound'))
-  if (gateway.status === 'error' || gateway.errorReason)
-    return warning(t('fleetTeams.gateway.credentialError'), gateway.errorReason)
-  if (gateway.enabled === false || gateway.status === 'disabled')
-    return warning(t('fleetTeams.memberStatus.disabled'))
-  if (gateway.status === 'quota_paused')
-    return warning(t('accounts.quotaSettings.badge'))
-  if (row.status === 'cooldown' || gateway.status === 'rate_limited')
-    return warning(t('fleetTeams.memberStatus.cooldown'))
-  if (gateway.status === 'quota_exhausted' || row.quota5h === 0 || row.quota7d === 0)
-    return warning(t('fleetTeams.memberStatus.exhausted'))
-  if (!gateway.healthy || gateway.status !== 'normal' || props.mother?.lastMembersProbe?.ok === false || !props.team.rosterVerified)
-    return warning(t('fleetTeams.memberStatus.unknown'))
-  return {
-    label: t('fleetTeams.memberStatus.normal'),
-    type: 'success' as const,
-    reason: null,
-  }
+  return warning(t('fleetTeams.memberStatus.unlinked'))
 }
 
-function gatewayRoleMeta(role: FleetTeamGatewayRole | null | undefined) {
-  switch (role) {
-    case 'pool':
-      return {
-        label: t('fleetTeams.gateway.roles.pool'),
-        type: 'info' as const,
-      }
-    case 'member':
-      return {
-        label: t('fleetTeams.gateway.roles.member'),
-        type: 'success' as const,
-      }
-    case 'mother':
-      return {
-        label: t('fleetTeams.gateway.roles.mother'),
-        type: 'primary' as const,
-      }
-    case 'deleted':
-      return {
-        label: t('fleetTeams.gateway.roles.deleted'),
-        type: 'danger' as const,
-      }
-    case 'missing':
-      return {
-        label: t('fleetTeams.gateway.roles.missing'),
-        type: 'warning' as const,
-      }
-    case 'released':
-      return {
-        label: t('fleetTeams.gateway.roles.released'),
-        type: 'warning' as const,
-      }
-    case 'left_pool':
-      return {
-        label: t('fleetTeams.gateway.roles.leftPool'),
-        type: 'default' as const,
-      }
-    case 'other':
-      return {
-        label: t('fleetTeams.gateway.roles.other'),
-        type: 'warning' as const,
-      }
-    case 'unknown':
-      return {
-        label: t('fleetTeams.gateway.roles.unknown'),
-        type: 'default' as const,
-      }
-    default:
-      return {
-        label: t('fleetTeams.gateway.roles.unknown'),
-        type: 'default' as const,
-      }
-  }
-}
-
-function gatewayGroupsText(gateway: FleetTeamGatewayAccount | null | undefined) {
-  return (gateway?.groups || [])
-    .map(group => String(group.name || '').trim())
-    .filter(Boolean)
-    .join(' / ')
+function gatewayGroupNames(gateway: FleetTeamGatewayAccount | null | undefined) {
+  return [
+    ...new Set((gateway?.groups || []).map(group => group.name?.trim()).filter(Boolean)),
+  ]
 }
 
 function gatewayReleaseMessage(release: FleetTeamGatewayRelease) {
@@ -325,6 +323,8 @@ function gatewayReleaseLabel(release: FleetTeamGatewayRelease) {
 
 function quotaText(value: number | null) {
   const percent = fleetTeamPercent(value)
+  if (percent !== null && percent > 0 && percent < 1)
+    return '<1%'
   return percent === null
     ? '—'
     : `${Math.round(percent)}%`
@@ -525,36 +525,40 @@ watch(() => props.team.id, () => {
           </span>
         </div>
         <div class="min-w-0">
-          <span class="text-z-xs font-emphasis text-z-text-tertiary">{{ t('fleetTeams.detail.lastSync') }}</span>
+          <span class="text-z-xs font-emphasis text-z-text-tertiary">{{ t(mother?.lastMembersProbe?.ok === false ? 'fleetTeams.detail.lastFailed' : 'fleetTeams.detail.lastAttempt') }}</span>
           <strong class="mt-1 block text-z-sm text-z-text">
-            {{ formatFleetTeamDateTime(team.lastSync, locale) || t('fleetTeams.time.notSynced') }}
+            {{ formatFleetTeamDateTime(latestAttempt, locale) || t('fleetTeams.time.notSynced') }}
           </strong>
           <span class="mt-0.5 block text-z-xs text-z-text-tertiary">
-            {{ t('fleetTeams.detail.memberCount', { count: memberCount }) }}
+            {{ loading ? '—' : t('fleetTeams.detail.memberCount', { count: memberCount }) }}
           </span>
         </div>
       </section>
 
-      <p v-if="mother?.lastMembersProbe?.ok === false" class="m-0 wrap-break-word text-z-sm text-z-warning">
-        {{ team.lastSync ? t('fleetTeams.detail.stale') : t('fleetTeams.detail.syncSourceLocal') }} · {{ mother.lastMembersProbe.message }}
-      </p>
-      <p v-else-if="!team.rosterVerified" class="m-0 text-z-sm text-z-warning">
-        {{ team.lastSync ? t('fleetTeams.detail.legacy') : t('fleetTeams.detail.syncSourceLocal') }}
-      </p>
-      <p v-if="mother?.lastSubscriptionProbe?.ok === false" class="m-0 wrap-break-word text-z-sm text-z-warning">
-        {{ t('fleetTeams.detail.seatError') }} · {{ mother.lastSubscriptionProbe.message }}
-      </p>
-      <ZTag v-if="managementInvalid" type="danger">
-        {{ t('fleetTeams.status.managementInvalid') }}
-      </ZTag>
+      <div class="flex flex-wrap items-center gap-3">
+        <TeamStatusTags :team="team" :now="now" :mother="mother" :management-invalid="managementInvalid" />
+        <span v-if="snapshot || mother?.lastSubscriptionProbe?.ok === false" class="text-z-sm text-z-warning">
+          {{ snapshot ? (team.lastSync ? t('fleetTeams.detail.snapshotHint') : t('fleetTeams.detail.syncSourceLocal')) : t('fleetTeams.detail.seatError') }}
+        </span>
+        <ZPopover v-if="syncErrors" trigger="hover-click" placement="top">
+          <template #reference>
+            <button type="button" class="cursor-help border-0 bg-transparent p-0 text-z-xs text-z-link">
+              {{ t('fleetTeams.detail.syncReason') }}
+            </button>
+          </template>
+          <div class="max-w-80 wrap-break-word text-z-sm">
+            {{ syncErrors }}
+          </div>
+        </ZPopover>
+      </div>
       <section
-        v-else-if="rotationProgress"
+        v-if="rotationProgress"
         class="flex flex-wrap items-center justify-between gap-3 rounded-z border border-z-border px-4 py-3"
       >
         <div class="min-w-0">
           <span class="text-z-xs font-emphasis text-z-text-tertiary">{{ t('fleetTeams.fields.lastRefill') }}</span>
           <p class="mt-1 mb-0 wrap-break-word text-z-sm text-z-text-secondary">
-            {{ rotationProgress.message || t('fleetTeams.progress.noSummary') }}
+            {{ refillReason || rotationProgress.message || t('fleetTeams.progress.noSummary') }}
           </p>
         </div>
         <ZTag :type="progressType">
@@ -568,7 +572,7 @@ watch(() => props.team.id, () => {
             {{ t('fleetTeams.detail.membersTitle') }}
           </h3>
           <p class="mt-1 mb-0 text-z-xs text-z-text-tertiary">
-            {{ t('fleetTeams.detail.syncSource', { time: formatFleetTeamDateTime(mother?.lastWorkspaceSyncAt, locale) || '—' }) }}
+            {{ t('fleetTeams.detail.lastSync') }} {{ formatFleetTeamDateTime(team.lastSync, locale) || t('fleetTeams.time.notSynced') }}
             · {{ t('fleetTeams.detail.checked', { time: formatFleetTeamDateTime(team.lastCheck, locale) || '—' }) }}
           </p>
         </div>
@@ -640,7 +644,7 @@ watch(() => props.team.id, () => {
           :data="memberRows"
           row-key="key"
           :selected-row-keys="selectedRowKeys"
-          :loading="false"
+          :loading="loading"
           :empty-text="t('fleetTeams.detail.noMembers')"
         >
           <template #header-selection>
@@ -669,6 +673,8 @@ watch(() => props.team.id, () => {
                 </ZTag>
               </div>
               <span class="truncate text-z-xs text-z-text-tertiary">
+                <template v-if="row.isMother">{{ t('fleetTeams.gateway.roles.mother') }} · </template>
+                <template v-if="row.quotaLocal">{{ t('fleetTeams.memberStatus.localQuota') }} · </template>
                 {{ row.isLocalChild ? t('fleetTeams.local.local') : t('fleetTeams.local.remote') }}<template v-if="row.name && row.name !== row.email"> · {{ row.name }}</template>
               </span>
             </div>
@@ -690,7 +696,14 @@ watch(() => props.team.id, () => {
           <template #quota5h="{ row }">
             <div class="grid gap-1">
               <span class="font-mono text-z-xs tabular-nums" :class="quotaClass(row.quota5h)">
-                {{ quotaText(row.quota5h) }}
+                <ZPopover v-if="!row.quotaLocal && row.quota5h !== null && row.gateway?.quota5h" trigger="hover-click" placement="top">
+                  <template #reference>
+                    <button type="button" class="cursor-help border-0 bg-transparent p-0">{{ quotaText(row.quota5h) }}</button>
+                  </template>
+                  <div>{{ t('fleetTeams.memberStatus.observed', { time: formatFleetTeamDateTime(row.gateway.quotaRefreshedAt, locale) }) }}</div>
+                  <div>{{ t('fleetTeams.memberStatus.reset', { time: formatFleetTeamDateTime(row.gateway.quota5h.resetAt, locale) }) }}</div>
+                </ZPopover>
+                <template v-else>{{ quotaText(row.quota5h) }}</template>
               </span>
               <span class="h-1 overflow-hidden rounded-full bg-z-fill-tertiary">
                 <span
@@ -704,7 +717,14 @@ watch(() => props.team.id, () => {
           <template #quota7d="{ row }">
             <div class="grid gap-1">
               <span class="font-mono text-z-xs tabular-nums" :class="quotaClass(row.quota7d)">
-                {{ quotaText(row.quota7d) }}
+                <ZPopover v-if="!row.quotaLocal && row.quota7d !== null && row.gateway?.quota7d" trigger="hover-click" placement="top">
+                  <template #reference>
+                    <button type="button" class="cursor-help border-0 bg-transparent p-0">{{ quotaText(row.quota7d) }}</button>
+                  </template>
+                  <div>{{ t('fleetTeams.memberStatus.observed', { time: formatFleetTeamDateTime(row.gateway.quotaRefreshedAt, locale) }) }}</div>
+                  <div>{{ t('fleetTeams.memberStatus.reset', { time: formatFleetTeamDateTime(row.gateway.quota7d.resetAt, locale) }) }}</div>
+                </ZPopover>
+                <template v-else>{{ quotaText(row.quota7d) }}</template>
               </span>
               <span class="h-1 overflow-hidden rounded-full bg-z-fill-tertiary">
                 <span
@@ -717,7 +737,7 @@ watch(() => props.team.id, () => {
           </template>
           <template #membership="{ row }">
             <ZTag :type="row.pendingInvite ? 'info' : 'default'">
-              {{ row.pendingInvite ? t('fleetTeams.memberStatus.invitePending') : t('fleetTeams.memberStatus.inTeam') }}
+              {{ row.pendingInvite ? t('fleetTeams.memberStatus.invitePending') : t(snapshot || row.gateway?.workspaceMismatch ? 'fleetTeams.memberStatus.snapshot' : 'fleetTeams.memberStatus.inTeam') }}
             </ZTag>
           </template>
           <template #status="{ row }">
@@ -736,36 +756,21 @@ watch(() => props.team.id, () => {
             <ZTag v-else :type="row.availability.type">
               {{ row.availability.label }}
             </ZTag>
+            <ZTag
+              v-if="row.gatewayRelease"
+              type="warning"
+              :title="gatewayReleaseMessage(row.gatewayRelease) || undefined"
+            >
+              {{ gatewayReleaseLabel(row.gatewayRelease) }}
+            </ZTag>
           </template>
           <template #gateway="{ row }">
-            <div class="grid min-w-0 gap-0.5">
-              <div class="flex min-w-0 flex-wrap items-center gap-1">
-                <ZTag :type="gatewayRoleMeta(row.gateway?.role).type">
-                  {{ gatewayRoleMeta(row.gateway?.role).label }}
-                </ZTag>
-                <ZTag
-                  v-if="row.gateway?.groupMismatch && row.availability.label !== t('fleetTeams.memberStatus.mismatch')"
-                  type="warning"
-                  :title="row.gateway?.checkError || undefined"
-                >
-                  {{ t('fleetTeams.memberStatus.mismatch') }}
-                </ZTag>
-                <span
-                  v-if="gatewayGroupsText(row.gateway)"
-                  class="w-full wrap-break-word text-z-xs text-z-text-secondary"
-                  :title="gatewayGroupsText(row.gateway)"
-                >
-                  {{ gatewayGroupsText(row.gateway) }}
-                </span>
-              </div>
-              <ZTag
-                v-if="row.gatewayRelease"
-                type="warning"
-                :title="gatewayReleaseMessage(row.gatewayRelease) || undefined"
-              >
-                {{ gatewayReleaseLabel(row.gatewayRelease) }}
+            <div v-if="gatewayGroupNames(row.gateway).length" class="flex min-w-0 flex-wrap gap-1">
+              <ZTag v-for="name in gatewayGroupNames(row.gateway)" :key="name" type="default">
+                {{ name }}
               </ZTag>
             </div>
+            <span v-else class="text-z-text-quaternary">—</span>
           </template>
           <template #actions="{ row }">
             <div class="flex items-center gap-0.5">

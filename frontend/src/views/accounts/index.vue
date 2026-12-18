@@ -83,9 +83,6 @@ const {
   loadAccounts,
   refreshAccountsSilently,
   searchQuery,
-  supplierQuery,
-  supplierOptions,
-  loadSupplierOptions,
   planTypeQuery,
   providerQuery,
   statusQuery,
@@ -98,13 +95,6 @@ const {
   handlePageSizeChange,
   handleSortChange,
 } = useAccountsQuery()
-
-async function reloadAccountsAndSuppliers() {
-  await Promise.all([
-    loadAccounts(),
-    loadSupplierOptions(),
-  ])
-}
 
 const {
   groups,
@@ -128,7 +118,7 @@ const {
 
 function reloadAccountsAndGroups() {
   return Promise.all([
-    reloadAccountsAndSuppliers(),
+    loadAccounts(),
     loadGroups(),
   ])
 }
@@ -199,14 +189,12 @@ const {
       <template #header>
         <AccountFilters
           v-model:search="searchQuery"
-          v-model:supplier="supplierQuery"
           v-model:plan-type="planTypeQuery"
           v-model:status="statusQuery"
           v-model:provider="providerQuery"
           v-model:group="groupQuery"
           :groups="groups"
           :groups-loading="groupsLoading"
-          :supplier-options="supplierOptions"
           :selected-count="selectedIds.size"
           :batch-deleting="batchDeleting"
           :exporting-accounts="exportingAccounts"
@@ -335,10 +323,6 @@ const {
               <div class="flex w-full justify-center">
                 <AccountGroupMarks :groups="row.groups" />
               </div>
-            </template>
-
-            <template #supplier="{ row }">
-              <span class="block truncate" :title="row.supplier || undefined">{{ row.supplier }}</span>
             </template>
 
             <template #lastUsedAt="{ row }">

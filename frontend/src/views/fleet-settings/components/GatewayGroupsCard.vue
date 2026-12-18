@@ -51,7 +51,7 @@ function groupOptions(role: FleetSettingsGatewayRole): SelectOption<string>[] {
         : t('fleetSettings.gateway.defaultOptionUnknown'),
       value: '',
     },
-    ...groups.map(group => ({
+    ...groups.filter(group => !['GPT Free', 'ChatGPT Image'].includes(group.name || '')).map(group => ({
       label: group.enabled === false
         ? t('fleetSettings.gateway.groupDisabled', { name: group.name || group.id })
         : group.name || group.id,
@@ -145,17 +145,6 @@ function resolvedGroup(role: FleetSettingsGatewayRole): FleetSettingsGatewayReso
             {{ t('fleetSettings.gateway.poolHelp') }}
           </p>
         </div>
-        <ZFormItem :show-message="false" :label="t('fleetSettings.gateway.groupLabel')">
-          <ZSelect
-            :model-value="groupValue('pool')"
-            :options="groupOptions('pool')"
-            filterable
-            :disabled="disabled"
-            :loading="groupsLoading"
-            :aria-label="t('fleetSettings.gateway.poolTitle')"
-            @update:model-value="setGroup('pool', $event)"
-          />
-        </ZFormItem>
         <p class="m-0 text-z-xs leading-relaxed text-z-text-tertiary">
           <span v-if="resolvedGroup('pool')?.name">
             {{ t('fleetSettings.gateway.resolved', { name: resolvedGroup('pool')?.name }) }}
