@@ -512,7 +512,7 @@ async fn refresh_token_reuse_should_be_classified_as_invalid_grant() {
 }
 
 #[tokio::test]
-async fn generic_invalid_grant_should_remain_transient_like_official_codex() {
+async fn generic_invalid_grant_should_remain_transient() {
     let body = r#"{"error":"invalid_grant","error_description":"not the official refresh error message field"}"#;
     let failure = refresh_failure(400, body).await;
     let diagnostic = format!("{failure:?} {failure}");
@@ -521,7 +521,7 @@ async fn generic_invalid_grant_should_remain_transient_like_official_codex() {
         message, upstream, ..
     } = failure
     else {
-        panic!("unknown official refresh code must remain transient");
+        panic!("generic invalid_grant must remain transient");
     };
     assert_eq!(message, None);
     let upstream = upstream.expect("complete upstream failure");
@@ -531,7 +531,7 @@ async fn generic_invalid_grant_should_remain_transient_like_official_codex() {
 }
 
 #[tokio::test]
-async fn unauthorized_should_preserve_upstream_details_and_remain_retryable() {
+async fn unauthorized_with_unknown_code_should_preserve_details_and_remain_retryable() {
     let body = r#"{
         "error": {
             "message": "Invalid refresh token.",
@@ -546,7 +546,7 @@ async fn unauthorized_should_preserve_upstream_details_and_remain_retryable() {
         message, upstream, ..
     } = failure
     else {
-        panic!("a generic 401 must remain retryable");
+        panic!("a 401 without a terminal refresh code must remain retryable");
     };
     assert_eq!(message.as_deref(), Some("Invalid refresh token."));
     let upstream = upstream.expect("complete upstream failure");
@@ -626,6 +626,7 @@ async fn deactivated_account_should_be_classified_as_banned() {
 #[tokio::test]
 async fn unstructured_account_and_token_errors_remain_transient_refresh_failures() {
     for (status, body) in [
+        (401, "Unauthorized"),
         (403, "account is banned"),
         (400, "account disabled"),
         (400, "quota exceeded"),

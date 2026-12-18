@@ -611,23 +611,18 @@ async fn quota_revocation_overrides_exhaustion_until_scheduled_refresh_replaces_
 }
 
 #[tokio::test]
-async fn scheduled_refresh_persists_the_original_upstream_error_message() {
+async fn scheduled_refresh_stops_on_revoked_refresh_token_and_preserves_the_message() {
     let store = Arc::new(MemoryAccountStore::default());
-    let policy = MutableRuntimePolicy::new(Duration::from_secs(5 * 60));
-    let upstream_message = "Refresh token has already been used.";
-    let service = CodexCredentialRefreshService::new(
-        store.repository(),
-        Arc::new(FailingRefresher {
-            failure: RefreshFailure::InvalidGrant {
-                message: Some(upstream_message.to_owned()),
-                upstream: None,
-            },
-        }),
-        Arc::new(RefreshLeases::default()),
-        Arc::new(RefreshCredentialState),
-        policy,
-        Arc::new(crate::RecordingDiagnostics::default()),
-    );
+    let server = MockServer::start().await;
+    let upstream_message = "Your session has ended. Please log in again.";
+    let service = unauthorized_refresh_service(
+        &store,
+        &server,
+        "refresh_token_invalidated",
+        upstream_message,
+        2,
+    )
+    .await;
     let account_id = "acct_invalid_refresh_token";
     seed_refreshable_account(
         &store,
@@ -647,12 +642,20 @@ async fn scheduled_refresh_persists_the_original_upstream_error_message() {
             account_id: invalidated_account_id,
         }] if invalidated_account_id == account_id
     ));
+    let account = store.account(account_id).expect("invalidated account");
+    assert_eq!(account.credential_state(), CredentialState::Expired);
     assert_eq!(
-        store
-            .account(account_id)
-            .expect("invalidated account")
-            .last_error_message(),
-        Some(upstream_message)
+        account.last_error_reason(),
+        Some(AccountErrorReason::CredentialExpired)
+    );
+    assert_eq!(account.last_error_message(), Some(upstream_message));
+    assert_eq!(account.next_refresh_at(), None);
+    assert!(
+        service
+            .refresh_due()
+            .await
+            .expect("next refresh cycle")
+            .is_empty()
     );
 }
 
@@ -825,28 +828,45 @@ fn refresh_service_with_token_endpoint(
     )
 }
 
-#[tokio::test]
-async fn scheduled_refresh_persists_retryable_message_inside_the_two_hour_window() {
-    let store = Arc::new(MemoryAccountStore::default());
-    let upstream_message = "Invalid refresh token.";
-    let server = MockServer::start().await;
+async fn unauthorized_refresh_service(
+    store: &Arc<MemoryAccountStore>,
+    server: &MockServer,
+    code: &str,
+    message: &str,
+    expected_requests: u64,
+) -> CodexCredentialRefreshService {
     Mock::given(method("POST"))
         .and(path("/oauth/token"))
         .respond_with(ResponseTemplate::new(401).set_body_json(serde_json::json!({
             "error": {
-                "message": upstream_message,
+                "message": message,
                 "type": "invalid_request_error",
-                "code": "invalid_refresh_token"
+                "code": code
             }
         })))
-        .expect(1)
-        .mount(&server)
+        .expect(expected_requests)
+        .mount(server)
         .await;
-    let service = refresh_service_with_token_endpoint(
+    refresh_service_with_token_endpoint(
+        store,
+        server,
+        Arc::new(crate::RecordingDiagnostics::default()),
+    )
+}
+
+#[tokio::test]
+async fn scheduled_refresh_persists_retryable_message_inside_the_two_hour_window() {
+    let store = Arc::new(MemoryAccountStore::default());
+    let server = MockServer::start().await;
+    let upstream_message = "Invalid refresh token.";
+    let service = unauthorized_refresh_service(
         &store,
         &server,
-        Arc::new(crate::RecordingDiagnostics::default()),
-    );
+        "invalid_refresh_token",
+        upstream_message,
+        1,
+    )
+    .await;
     let account_id = "acct_retryable_unauthorized";
     let expires_at = SystemTime::now()
         .checked_sub(Duration::from_secs(30 * 60))

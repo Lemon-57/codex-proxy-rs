@@ -1227,6 +1227,7 @@ async fn websocket_stream_should_keep_alive_without_requiring_pong_below_idle_ti
     let (created_tx, created_rx) = tokio::sync::oneshot::channel();
     let (ping_tx, ping_rx) = tokio::sync::oneshot::channel();
     let (finish_tx, finish_rx) = tokio::sync::oneshot::channel();
+    let (terminal_drained_tx, terminal_drained_rx) = tokio::sync::oneshot::channel();
     let server = tokio::spawn(async move {
         let (stream, _) = listener.accept().await.unwrap();
         let mut websocket = accept_codex_test_websocket(stream).await;
@@ -1253,6 +1254,9 @@ async fn websocket_stream_should_keep_alive_without_requiring_pong_below_idle_ti
             ))
             .await
             .unwrap();
+        terminal_drained_rx
+            .await
+            .expect("client should drain the terminal response before server close");
         websocket.close(None).await.unwrap();
     });
     let prepared = prepared_websocket_request(&format!("http://{addr}"));
@@ -1281,6 +1285,7 @@ async fn websocket_stream_should_keep_alive_without_requiring_pong_below_idle_ti
         .await
         .expect("websocket task should finish")
         .expect("structural events and model output share the same idle timeout");
+    terminal_drained_tx.send(()).unwrap();
     server.await.unwrap();
 
     assert!(response.body.contains("event: response.created"));
@@ -1791,6 +1796,7 @@ async fn codex_backend_client_stream_should_wait_for_terminal_after_active_webso
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let (finish_tx, finish_rx) = tokio::sync::oneshot::channel();
+    let (terminal_drained_tx, terminal_drained_rx) = tokio::sync::oneshot::channel();
     let server = tokio::spawn(async move {
         let (stream, _) = listener.accept().await.unwrap();
         let mut websocket = accept_codex_test_websocket(stream).await;
@@ -1813,6 +1819,9 @@ async fn codex_backend_client_stream_should_wait_for_terminal_after_active_webso
             ))
             .await
             .unwrap();
+        terminal_drained_rx
+            .await
+            .expect("client should drain the terminal response before server close");
         websocket.close(None).await.unwrap();
     });
     let mut request = codex_request("gpt-5.5", "be brief", Vec::new());
@@ -1849,6 +1858,7 @@ async fn codex_backend_client_stream_should_wait_for_terminal_after_active_webso
         .await
         .expect("stream should yield terminal frame after active gap")
         .expect("terminal frame should be valid");
+    terminal_drained_tx.send(()).unwrap();
     server.await.unwrap();
 
     assert!(

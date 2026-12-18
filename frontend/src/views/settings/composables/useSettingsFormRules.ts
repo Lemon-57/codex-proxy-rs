@@ -55,6 +55,11 @@ export function useSettingsFormRules(form: () => SettingsForm) {
     'keyQueueTimeoutSeconds': integer(settingsLimits.queueTimeoutSeconds, t('settings.form.invalidQueueSettings')),
     'accountQueueTimeoutSeconds': integer(settingsLimits.queueTimeoutSeconds, t('settings.form.invalidQueueSettings')),
     'maxRetryAfterSeconds': integer(settingsLimits.maxRetryAfterSeconds, t('settings.form.invalidRetryAfterLimit')),
+    'overloadRetryDelaysSeconds': {
+      validator: (_rule, delays: string[]) => delays.every(delay => /^\d+$/u.test(delay)),
+      message: t('settings.form.invalidOverloadRetryDelays'),
+      trigger: ['blur', 'change'],
+    },
     'responsesMaxDecompressedBodyMiB': integer(settingsLimits.responsesMaxDecompressedBodyMiB, t('settings.form.invalidBodyLimit')),
     'resetCreditLeadMinutes': integer({ min: 1, max: Number.MAX_SAFE_INTEGER }, t('settings.form.invalidResetLeadTime')),
     'resetCreditMaxWeeklyRemainingPercent': {

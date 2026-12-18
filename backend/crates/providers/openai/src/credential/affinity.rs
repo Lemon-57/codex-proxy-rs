@@ -15,6 +15,7 @@ use crate::transport::request::{derive_conversation_anchor, message_text_parts};
 // 绑定失败会阻止发送，预算容纳短暂调度抖动；可丢失的策略排除记录保持独立预算
 pub(crate) const SESSION_AFFINITY_TIMEOUT: Duration = Duration::from_millis(500);
 
+const PREFERENCE_HEADERS: [&str; 2] = ["x-session-id", "x-conversation-id"];
 const CLIENT_CACHE_PREFERENCE: &str = "client-cache-preference";
 const CONTENT_PREFERENCE: &str = "content-preference";
 const AFFINITY_KEY_HASH_LENGTH: usize = 12;
@@ -95,10 +96,11 @@ impl CodexSessionAffinity {
 
     #[must_use]
     pub(crate) fn is_cache_preference(&self) -> bool {
-        matches!(
-            self.anchor_source,
-            CLIENT_CACHE_PREFERENCE | CONTENT_PREFERENCE
-        )
+        PREFERENCE_HEADERS.contains(&self.anchor_source)
+            || matches!(
+                self.anchor_source,
+                CLIENT_CACHE_PREFERENCE | CONTENT_PREFERENCE
+            )
     }
 
     #[must_use]
@@ -184,6 +186,7 @@ pub(crate) fn derive_messages_session_affinity(
 pub(crate) fn derive_chat_session_affinity(
     payload: &ProtocolPayload,
     client_api_key_id: &ClientApiKeyId,
+    allow_preference: bool,
 ) -> Option<CodexSessionAffinity> {
     if payload.protocol() != gateway_protocol::chat_completions::CHAT_PROTOCOL {
         return None;
@@ -200,6 +203,13 @@ pub(crate) fn derive_chat_session_affinity(
     );
     root_session_affinity(session_id.as_deref(), client_api_key_id)
         .map(|affinity| affinity.with_follow_only(follow_only))
+        .or_else(|| {
+            if !allow_preference {
+                return None;
+            }
+            let headers = crate::transport::request::decode_passthrough_headers(payload.context());
+            derive_header_preference(&headers, client_api_key_id)
+        })
 }
 
 pub(crate) fn derive_chat_cyber_policy_session_key(
@@ -226,13 +236,30 @@ pub(crate) fn derive_chat_cyber_policy_session_key(
     ProviderSessionAffinityKey::try_new(hex::encode(hasher.finalize())).ok()
 }
 
-/// 仅供选号使用。缓存键与输入正文均不作为会话、轮次或传输身份。
+/// 按头名隔离选号提示，避免相同的值与其他来源或原生 Codex 会话共用绑定
+fn derive_header_preference(
+    headers: &reqwest::header::HeaderMap,
+    client_key: &ClientApiKeyId,
+) -> Option<CodexSessionAffinity> {
+    PREFERENCE_HEADERS.into_iter().find_map(|name| {
+        let id = headers
+            .get_all(name)
+            .iter()
+            .find_map(|value| non_empty(value.to_str().ok()))?;
+        session_affinity(name, id, None, client_key)
+    })
+}
+
+/// 选号提示不参与原生会话、轮次关联或传输身份的派生
 pub(crate) fn derive_cache_preference(
     request: &CodexResponsesRequest,
     client_key: &ClientApiKeyId,
 ) -> Option<CodexSessionAffinity> {
     if request.client_account_follow_only || request.previous_response_id().is_some() {
         return None;
+    }
+    if let Some(preference) = derive_header_preference(&request.passthrough_headers, client_key) {
+        return Some(preference);
     }
     if request.explicit_prompt_cache_key
         && let Some(key) = non_empty(request.prompt_cache_key())

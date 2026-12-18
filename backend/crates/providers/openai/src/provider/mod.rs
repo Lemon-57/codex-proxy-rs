@@ -604,16 +604,6 @@ impl Provider for CodexProvider {
         Ok(binding.is_none_or(|binding| scope.allows(binding.account_id())))
     }
 
-    fn compile_privacy_policy(
-        &self,
-        policy: &gateway_core::settings::privacy::CodexPrivacyPolicy,
-    ) -> Result<
-        Arc<dyn gateway_core::settings::privacy::CompiledPrivacyPolicy>,
-        gateway_core::settings::privacy::PrivacyError,
-    > {
-        crate::transport::privacy::compile(policy)
-    }
-
     fn resolve_request_profile(
         &self,
         configuration: &gateway_core::account::OpaqueProviderData,
@@ -860,7 +850,7 @@ impl Provider for CodexProvider {
         {
             return Err(continuation_replay_required_error("scope_unavailable"));
         }
-        // 跨协议转换必须在选号后执行；选号前只按各自协议读取明确会话身份
+        // 跨协议转换必须在选号后执行，选号前只读取入站协议的会话身份和选号提示
         let upstream = (generate.protocol_payload().protocol() == OPENAI_PROTOCOL)
             .then(|| encode_generate_payload(generate, upstream_model.as_str(), || false))
             .transpose()
@@ -884,15 +874,16 @@ impl Provider for CodexProvider {
         if let Some(prepared) = preselection.as_ref() {
             prepared.checked_native_continuation_scope(&context, direct_model)?;
         }
+        let allow_preference = context.account_selection_policy().account_affinity()
+            != AccountAffinity::Relaxed
+            && context.continuation_attempt() == ContinuationAttempt::None
+            && !guardian;
         let cache_preference = preselection
             .as_ref()
             .filter(|prepared| {
-                prepared.session_affinity.is_none()
+                allow_preference
+                    && prepared.session_affinity.is_none()
                     && prepared.previous_session.is_none()
-                    && context.account_selection_policy().account_affinity()
-                        != AccountAffinity::Relaxed
-                    && context.continuation_attempt() == ContinuationAttempt::None
-                    && !guardian
             })
             .and_then(|prepared| {
                 derive_cache_preference(&prepared.upstream, context.client_api_key_ref())
@@ -902,7 +893,11 @@ impl Provider for CodexProvider {
         let chat_affinity =
             (payload.protocol() == gateway_protocol::chat_completions::CHAT_PROTOCOL).then(|| {
                 (
-                    derive_chat_session_affinity(payload, context.client_api_key_ref()),
+                    derive_chat_session_affinity(
+                        payload,
+                        context.client_api_key_ref(),
+                        allow_preference,
+                    ),
                     derive_chat_cyber_policy_session_key(payload, context.client_api_key_ref()),
                     false,
                 )
@@ -937,7 +932,7 @@ impl Provider for CodexProvider {
             );
         if let ContinuationAttempt::RotateForClientReplay(trigger) = context.continuation_attempt()
             && (selection_session_affinity.is_none()
-                || (trigger == ClientReplayTrigger::UpstreamCapacity
+                || (trigger == ClientReplayTrigger::RetryAfterExceeded
                     && context.account_selection_policy().account_affinity()
                         == AccountAffinity::Relaxed))
         {
