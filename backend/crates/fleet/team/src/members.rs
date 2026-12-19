@@ -174,7 +174,9 @@ pub(crate) async fn remove_workspace_member(
     let target_path = format!("/backend-api/accounts/{account_id}/users/{member_id}");
     let target_route = "/backend-api/accounts/{account_id}/users/{user_id}";
     let mut last: Option<Value> = None;
-    for manager in managers::team_manager_contexts(st, mother_id, &exclude_email) {
+    let mut managers = managers::team_manager_contexts(st, mother_id, &exclude_email);
+    managers.sort_by_key(|manager| json::s(manager, "managerSource") != "team_primary");
+    for manager in managers {
         let access_token = json::text(&manager, "accessToken");
         let mut headers = serde_json::Map::new();
         let device_id = json::text(&manager, "deviceId");
@@ -210,11 +212,21 @@ pub(crate) async fn remove_workspace_member(
     let payload = json::at(&result, "payload").clone();
     let success = json::at(&payload, "success").as_bool() != Some(false);
     if json::ok(&result) && success {
-        let roster = sync::read_back(ctx, st, mother_id).await;
-        let observed = json::arr(&roster, "items")
-            .iter()
-            .find(|item| upstream::member_is_active(item) && json::s(item, "id") == member_id);
-        if !json::ok(&roster) || observed.is_some() {
+        let mut confirmed_absent = false;
+        for attempt in 0..3 {
+            let roster = sync::read_back(ctx, st, mother_id).await;
+            let observed = json::arr(&roster, "items")
+                .iter()
+                .find(|item| upstream::member_is_active(item) && json::s(item, "id") == member_id);
+            if json::ok(&roster) && observed.is_none() {
+                confirmed_absent = true;
+                break;
+            }
+            if attempt < 2 {
+                tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            }
+        }
+        if !confirmed_absent {
             return json::fail(409, "roster_unconfirmed", "操作已提交，成员变化尚未确认");
         }
     }
@@ -443,7 +455,7 @@ pub(crate) async fn kick_child_from_workspace(
             "payload": { "message": "workspace_credentials_required" },
         });
     }
-    let listed = query_members_with_managers(ctx, st, &mother_id, "").await;
+    let listed = sync::read_back(ctx, st, &mother_id).await;
     if !json::ok(&listed) {
         let status = status_or(json::status(&listed), 502);
         let message = nonempty_or(
@@ -457,9 +469,6 @@ pub(crate) async fn kick_child_from_workspace(
     }
     let members = json::arr(&listed, "items").to_vec();
     let members_value = Value::Array(members.clone());
-    st.update_mother(&mother_id, |mother| {
-        json::set(mother, "members", json!(members));
-    });
     model::reconcile_seat_claims_with_members(st, &mother_id, &members_value);
     let member = st.mother(&mother_id).and_then(|mother| {
         json::arr(mother, "members")
@@ -604,7 +613,7 @@ pub(crate) async fn remove_workspace_member_target(
             });
         }
     }
-    let listed = query_members_with_managers(ctx, st, mother_id, "").await;
+    let listed = sync::read_back(ctx, st, mother_id).await;
     if !json::ok(&listed) {
         let status = status_or(json::status(&listed), 502);
         let message = nonempty_or(
@@ -615,9 +624,6 @@ pub(crate) async fn remove_workspace_member_target(
     }
     let members = json::arr(&listed, "items").to_vec();
     let members_value = Value::Array(members.clone());
-    st.update_mother(mother_id, |mother| {
-        json::set(mother, "members", json!(members));
-    });
     model::reconcile_seat_claims_with_members(st, mother_id, &members_value);
     let wanted_email = {
         let raw = {
