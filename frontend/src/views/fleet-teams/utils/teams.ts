@@ -318,7 +318,7 @@ export function resolveFleetTeamMembers(
     const quota = (key: WindowKey) => {
       if (!showQuota)
         return null
-      if (gateway && linkedGateway(gateway))
+      if (gateway && (linkedGateway(gateway) || gateway.quota5h || gateway.quota7d))
         return gatewayRemaining(gateway, key, now)
       if (!membership?.quotaVerified)
         return null
