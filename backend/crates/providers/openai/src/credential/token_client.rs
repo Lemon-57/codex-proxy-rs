@@ -1,10 +1,10 @@
 //! OpenAI OAuth token exchange 与 Codex PAT 验证的 Reqwest 适配器
 
 use super::types::CodexOAuthMetadata;
-use crate::profile::CodexWireProfileState;
+use crate::profile::{CodexWireProfileState, identity::OAuthClientIdentity};
 
 use crate::transport::{
-    headers::build_codex_profile_headers,
+    headers::{build_client_headers, build_codex_profile_headers},
     tls::{build_reqwest_client_with_custom_ca, ensure_rustls_provider},
 };
 use async_trait::async_trait;
@@ -372,6 +372,15 @@ pub trait AuthorizationCodeExchanger: Send + Sync + 'static {
         }
         self.exchange_authorization_code(grant).await
     }
+
+    async fn exchange_for_flow(
+        &self,
+        grant: AuthorizationCodeGrant,
+        proxy: Option<&gateway_core::account::OutboundProxy>,
+        _identity: Option<&OAuthClientIdentity>,
+    ) -> Result<AuthorizationTokenSet, AuthorizationCodeExchangeError> {
+        self.exchange_with_proxy(grant, proxy).await
+    }
 }
 
 /// OpenAI token 续期客户端配置
@@ -654,23 +663,45 @@ impl AuthorizationCodeExchanger for OpenAiTokenClient {
         grant: AuthorizationCodeGrant,
         proxy: Option<&gateway_core::account::OutboundProxy>,
     ) -> Result<AuthorizationTokenSet, AuthorizationCodeExchangeError> {
-        self.with_proxy(proxy)
-            .map_err(|_| AuthorizationCodeExchangeError::Unavailable)?
-            .exchange_authorization_code(grant)
-            .await
+        self.exchange_for_flow(grant, proxy, None).await
     }
     async fn exchange_authorization_code(
         &self,
         grant: AuthorizationCodeGrant,
     ) -> Result<AuthorizationTokenSet, AuthorizationCodeExchangeError> {
-        let profile = self
-            .profile
-            .resolve_global_request_profile(self.runtime_policy.as_ref())
-            .await
+        self.exchange_for_flow(grant, None, None).await
+    }
+
+    async fn exchange_for_flow(
+        &self,
+        grant: AuthorizationCodeGrant,
+        proxy: Option<&gateway_core::account::OutboundProxy>,
+        identity: Option<&OAuthClientIdentity>,
+    ) -> Result<AuthorizationTokenSet, AuthorizationCodeExchangeError> {
+        let client = self
+            .with_proxy(proxy)
             .map_err(|_| AuthorizationCodeExchangeError::Unavailable)?;
-        let headers = build_codex_profile_headers(&profile)
-            .map_err(|_| AuthorizationCodeExchangeError::Unavailable)?;
-        let response = self
+        let headers = if let Some(identity) = identity {
+            let settings = self
+                .runtime_policy
+                .load_openai_request_settings()
+                .await
+                .map_err(|_| AuthorizationCodeExchangeError::Unavailable)?;
+            build_client_headers(
+                Some((&identity.originator, &identity.user_agent)),
+                settings.residency.as_deref(),
+                settings.account_routing_override.as_deref(),
+            )
+        } else {
+            let profile = self
+                .profile
+                .resolve_global_request_profile(self.runtime_policy.as_ref())
+                .await
+                .map_err(|_| AuthorizationCodeExchangeError::Unavailable)?;
+            build_codex_profile_headers(&profile)
+        }
+        .map_err(|_| AuthorizationCodeExchangeError::Unavailable)?;
+        let response = client
             .client
             .post(&self.config.token_endpoint)
             .headers(headers)

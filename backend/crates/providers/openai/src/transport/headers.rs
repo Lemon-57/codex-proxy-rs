@@ -58,23 +58,34 @@ pub fn build_codex_model_headers(
 
 /// 客户端身份头供模型接口和服务端认证请求共用，不携带账号凭据
 pub fn build_codex_profile_headers(profile: &CodexWireProfile) -> CodexClientResult<HeaderMap> {
+    let user_agent = (!profile.passthrough).then(|| profile.user_agent());
+    build_client_headers(
+        user_agent
+            .as_deref()
+            .map(|agent| (profile.originator.as_str(), agent)),
+        profile.residency.as_deref(),
+        profile.account_routing_override.as_deref(),
+    )
+}
+
+pub(crate) fn build_client_headers(
+    identity: Option<(&str, &str)>,
+    residency: Option<&str>,
+    account_routing_override: Option<&str>,
+) -> CodexClientResult<HeaderMap> {
     let mut headers = HeaderMap::new();
-    if !profile.passthrough {
+    if let Some((originator, user_agent)) = identity {
         headers.insert(
             HeaderName::from_static("originator"),
-            HeaderValue::from_str(&profile.originator)?,
+            HeaderValue::from_str(originator)?,
         );
-        headers.insert(USER_AGENT, HeaderValue::from_str(&profile.user_agent())?);
+        headers.insert(USER_AGENT, HeaderValue::from_str(user_agent)?);
     }
-    insert_optional_header(
-        &mut headers,
-        "x-openai-internal-codex-residency",
-        profile.residency.as_deref(),
-    )?;
+    insert_optional_header(&mut headers, "x-openai-internal-codex-residency", residency)?;
     insert_optional_header(
         &mut headers,
         "x-openai-account-routing-override",
-        profile.account_routing_override.as_deref(),
+        account_routing_override,
     )?;
     Ok(headers)
 }

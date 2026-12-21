@@ -31,7 +31,7 @@ use base64::Engine as _;
 use gateway_fleet_kit::{ErrorCode, Fault, HttpCall, HttpReply, HttpRoute};
 use serde_json::Value;
 
-use crate::{core::Ctx, json};
+use crate::{core::Ctx, json, rs};
 
 pub(crate) const CHATGPT_BASE_URL: &str = "https://chatgpt.com";
 pub(crate) const OPENAI_OAUTH_CLIENT_ID: &str = "app_EMoamEEZ73f0CkXaXp7hrann";
@@ -1036,55 +1036,45 @@ pub(crate) fn is_open_ai_auth_failure(result: &Value) -> bool {
     false
 }
 
-/// 令牌端点请求；`form` 是表单字段对象，按 `grant_type` 选择端点顺序与回退规则。
-/// 授权码响应缺少 AT 或 RT 时按原 `exchangeCode` 直接返回 `502 token_incomplete`。
-pub(crate) async fn oauth_token_request(ctx: &Ctx, form: &Value) -> Value {
-    let grant_type = js_string(first_truthy(form, &["grant_type"]));
-    let authorization_code = grant_type == "authorization_code";
-    let endpoints = oauth_token_endpoints(authorization_code);
-    let encoded = encode_form(form);
+fn oauth_token_headers(
+    profile: &rs::OAuthClientProfile,
+    authorization_code: bool,
+) -> Vec<(String, Vec<u8>)> {
     let mut headers = vec![
         ("accept".to_owned(), b"application/json".to_vec()),
+        (
+            "user-agent".to_owned(),
+            profile.user_agent.as_bytes().to_vec(),
+        ),
+        (
+            "originator".to_owned(),
+            profile.originator.as_bytes().to_vec(),
+        ),
         (
             "content-type".to_owned(),
             b"application/x-www-form-urlencoded".to_vec(),
         ),
     ];
     if authorization_code {
-        headers.extend([
-            (
-                "accept-language".to_owned(),
-                b"zh-CN,zh;q=0.9,en;q=0.8".to_vec(),
-            ),
-            (
-                "user-agent".to_owned(),
-                b"codex-cli/0.91.0".to_vec(),
-            ),
-            (
-                "sec-ch-ua".to_owned(),
-                b"\"Google Chrome\";v=\"151\", \"Chromium\";v=\"151\", \"Not.A/Brand\";v=\"24\""
-                    .to_vec(),
-            ),
-            (
-                "sec-ch-ua-full-version-list".to_owned(),
-                b"\"Google Chrome\";v=\"151.0.7922.175\", \"Chromium\";v=\"151.0.7922.175\", \"Not.A/Brand\";v=\"24.0.0.0\""
-                    .to_vec(),
-            ),
-            ("sec-ch-ua-mobile".to_owned(), b"?0".to_vec()),
-            (
-                "sec-ch-ua-platform".to_owned(),
-                b"\"Windows\"".to_vec(),
-            ),
-            (
-                "sec-ch-ua-platform-version".to_owned(),
-                b"\"15.0.0\"".to_vec(),
-            ),
-            (
-                "sec-ch-viewport-width".to_owned(),
-                b"\"1365\"".to_vec(),
-            ),
-        ]);
+        headers.push((
+            "accept-language".to_owned(),
+            b"zh-CN,zh;q=0.9,en;q=0.8".to_vec(),
+        ));
     }
+    headers
+}
+
+/// 令牌请求沿用各自的端点顺序和回退规则，换码和续期共用网关的客户端信息
+pub(crate) async fn oauth_token_request(
+    ctx: &Ctx,
+    form: &Value,
+    profile: &rs::OAuthClientProfile,
+) -> Value {
+    let grant_type = js_string(first_truthy(form, &["grant_type"]));
+    let authorization_code = grant_type == "authorization_code";
+    let endpoints = oauth_token_endpoints(authorization_code);
+    let encoded = encode_form(form);
+    let headers = oauth_token_headers(profile, authorization_code);
     let mut last = json!({
         "ok": false,
         "status": 502,
@@ -1164,6 +1154,9 @@ pub(crate) async fn refresh_open_ai_access_token(
     } else {
         client_id
     };
+    let Some(profile) = rs::oauth_client_profile(ctx).await else {
+        return json!({"ok": false, "status": 503, "code": "oauth_profile_unavailable", "message": "读取网关 OAuth 客户端配置失败"});
+    };
     let oauth = oauth_token_request(
         ctx,
         &json!({
@@ -1171,6 +1164,7 @@ pub(crate) async fn refresh_open_ai_access_token(
             "refresh_token": token,
             "client_id": client_id,
         }),
+        &profile,
     )
     .await;
     if !json::ok(&oauth) {
@@ -1978,6 +1972,28 @@ mod tests {
         let invalid = access_token_claims("not-a-jwt");
         assert_eq!(invalid["email"], "");
         assert!(invalid["expiresAt"].is_null());
+    }
+
+    #[test]
+    fn oauth_exchange_and_refresh_use_only_the_assigned_native_identity() {
+        let profile = crate::rs::OAuthClientProfile {
+            originator: "test-app".to_owned(),
+            user_agent: "test-app/1.0".to_owned(),
+            desktop_version: None,
+        };
+        for exchange in [false, true] {
+            let headers = super::oauth_token_headers(&profile, exchange);
+            assert_eq!(
+                header(&headers, "user-agent"),
+                Some(profile.user_agent.as_bytes())
+            );
+            assert_eq!(
+                header(&headers, "originator"),
+                Some(profile.originator.as_bytes())
+            );
+            assert_eq!(header(&headers, "accept-language").is_some(), exchange);
+            assert!(!headers.iter().any(|(name, _)| name.starts_with("sec-ch-")));
+        }
     }
 
     #[test]

@@ -28,6 +28,9 @@ redis.call('HSET', KEYS[1],
   'owner_fingerprint', ARGV[1],
   'expires_at_epoch_seconds', expires_at_epoch_seconds,
   'provider_payload', ARGV[2])
+if ARGV[4] ~= '' then
+  redis.call('HSET', KEYS[1], 'provider_extension', ARGV[4])
+end
 redis.call('PEXPIREAT', KEYS[1], expires_at_ms)
 return 1
 "#;
@@ -47,10 +50,10 @@ local function equal_bytes(left, right)
 end
 local owner = redis.call('HGET', KEYS[1], 'owner_fingerprint')
 if owner == false then
-  return {0, ''}
+  return {0, '', ''}
 end
 if not equal_bytes(owner, ARGV[1]) then
-  return {-1, ''}
+  return {-1, '', ''}
 end
 local clock = redis.call('TIME')
 local now_ms = (tonumber(clock[1]) * 1000) + math.floor(tonumber(clock[2]) / 1000)
@@ -58,7 +61,7 @@ local existing_claim = redis.call('HGET', KEYS[1], 'claim_fingerprint')
 if existing_claim ~= false then
   local claim_expires_at = redis.call('HGET', KEYS[1], 'claim_expires_at_epoch_millis')
   if claim_expires_at ~= false and tonumber(claim_expires_at) > now_ms then
-    return {-2, ''}
+    return {-2, '', ''}
   end
   redis.call('HDEL', KEYS[1], 'claim_fingerprint', 'claim_expires_at_epoch_millis')
 end
@@ -69,7 +72,7 @@ end
 redis.call('HSET', KEYS[1],
   'claim_fingerprint', ARGV[2],
   'claim_expires_at_epoch_millis', now_ms + tonumber(ARGV[3]))
-return {1, payload}
+return {1, payload, redis.call('HGET', KEYS[1], 'provider_extension') or ''}
 "#;
 
 const RELEASE_CLAIM_SCRIPT: &str = r#"
@@ -161,21 +164,25 @@ impl OAuthPendingFlowPort for RedisOAuthPendingFlowRepository {
         Box::pin(async move {
             let key = self.key(flow.provider_kind(), flow.flow());
             let owner = provider_scoped_fingerprint(flow.provider_kind(), flow.owner());
-            let payload = serde_json::to_vec(&serde_json::Value::Object(
-                flow.payload().expose_to_provider().clone(),
-            ))
-            .map_err(|_| provider_invalid("encode OAuth pending payload"))?;
-            if payload.len() > MAX_PAYLOAD_BYTES {
-                return Err(provider_invalid("validate OAuth pending payload"));
-            }
             let ttl_millis =
                 ttl_millis(flow.ttl()).map_err(|_| provider_invalid("encode OAuth pending TTL"))?;
+            let (payload_data, extension_data) = flow.into_storage_payloads();
+            let encode = |data: gateway_core::account::OpaqueProviderData| {
+                serde_json::to_vec(data.expose_to_provider())
+                    .map_err(|_| provider_invalid("encode OAuth pending payload"))
+            };
+            let payload = encode(payload_data)?;
+            let extension = extension_data.map(encode).transpose()?.unwrap_or_default();
+            if payload.len().saturating_add(extension.len()) > MAX_PAYLOAD_BYTES {
+                return Err(provider_invalid("validate OAuth pending payload"));
+            }
             let mut connection = self.connection.clone();
             let stored = Script::new(CREATE_SCRIPT)
                 .key(key)
                 .arg(owner)
                 .arg(payload)
                 .arg(ttl_millis)
+                .arg(extension)
                 .invoke_async::<i64>(&mut connection)
                 .await
                 .map_err(|source| {
@@ -204,7 +211,7 @@ impl OAuthPendingFlowPort for RedisOAuthPendingFlowRepository {
             let claim_ttl = ttl_millis(claim_ttl)
                 .map_err(|_| provider_invalid("encode OAuth pending claim TTL"))?;
             let mut connection = self.connection.clone();
-            let (status, payload): (i64, Vec<u8>) = Script::new(CLAIM_SCRIPT)
+            let (status, payload, extension): (i64, Vec<u8>, Vec<u8>) = Script::new(CLAIM_SCRIPT)
                 .key(key)
                 .arg(owner)
                 .arg(claim)
@@ -219,11 +226,18 @@ impl OAuthPendingFlowPort for RedisOAuthPendingFlowRepository {
                 -1 => Ok(OAuthPendingClaimOutcome::OwnerMismatch),
                 -2 => Ok(OAuthPendingClaimOutcome::InProgress),
                 1 => {
-                    let value: serde_json::Value = serde_json::from_slice(&payload)
-                        .map_err(|_| provider_invalid("decode OAuth pending payload"))?;
-                    let serde_json::Value::Object(fields) = value else {
-                        return Err(provider_invalid("decode OAuth pending payload"));
+                    let decode = |raw: &[u8]| {
+                        serde_json::from_slice::<serde_json::Map<String, serde_json::Value>>(raw)
+                            .map_err(|_| provider_invalid("decode OAuth pending payload"))
                     };
+                    let mut fields = decode(&payload)?;
+                    if !extension.is_empty() {
+                        let extra = decode(&extension)?;
+                        if extra.len() != 1 || extra.keys().any(|key| fields.contains_key(key)) {
+                            return Err(provider_invalid("invalid OAuth pending extension"));
+                        }
+                        fields.extend(extra);
+                    }
                     Ok(OAuthPendingClaimOutcome::Claimed(
                         gateway_core::account::OpaqueProviderData::new(fields),
                     ))

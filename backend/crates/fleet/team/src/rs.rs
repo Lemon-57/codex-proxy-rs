@@ -28,6 +28,20 @@ const ADMIN_TIMEOUT: Duration = Duration::from_secs(15);
 const HANDOFF_TTL_MS: i64 = 90 * 24 * 60 * 60 * 1000;
 const HANDOFF_MAX: usize = 2_000;
 
+/// 同一轮 Team 授权链接和换码共用的后台客户端配置
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct OAuthClientProfile {
+    pub originator: String,
+    pub user_agent: String,
+    pub desktop_version: Option<String>,
+}
+
+pub(crate) async fn oauth_client_profile(ctx: &Ctx) -> Option<OAuthClientProfile> {
+    let data = ctx.host.oauth_client_profile("openai").await.ok()?;
+    serde_json::from_value(data).ok()
+}
+
 fn admin_headers(json_body: bool) -> Vec<(String, Vec<u8>)> {
     let mut headers = vec![("accept".to_owned(), b"application/json".to_vec())];
     if json_body {

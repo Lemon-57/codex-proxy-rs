@@ -42,6 +42,7 @@ pub struct NewOAuthPendingFlow {
     owner: OAuthPendingBinding,
     ttl: Duration,
     payload: OpaqueProviderData,
+    optional_field: Option<&'static str>,
 }
 
 impl NewOAuthPendingFlow {
@@ -64,7 +65,26 @@ impl NewOAuthPendingFlow {
             owner,
             ttl,
             payload,
+            optional_field: None,
         })
+    }
+
+    #[must_use]
+    pub fn with_optional_field(mut self, field: &'static str) -> Self {
+        self.optional_field = Some(field);
+        self
+    }
+
+    #[must_use]
+    pub fn into_storage_payloads(self) -> (OpaqueProviderData, Option<OpaqueProviderData>) {
+        let mut payload = self.payload.into_inner();
+        let extension = self.optional_field.and_then(|field| {
+            let value = payload.remove(field)?;
+            Some(OpaqueProviderData::new(
+                [(field.to_owned(), value)].into_iter().collect(),
+            ))
+        });
+        (OpaqueProviderData::new(payload), extension)
     }
 
     #[must_use]

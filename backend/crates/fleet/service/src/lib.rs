@@ -208,6 +208,7 @@ where
 pub struct FleetPorts {
     pub store: Arc<dyn FleetStore>,
     pub accounts: Arc<dyn PluginAccountAccess>,
+    pub providers: gateway_admin::ports::provider::ProviderAdminRegistry,
     /// 网关自身的内部 HTTP 分派器；模块内只保存 `Weak`
     pub dispatcher: Arc<dyn gateway_core::engine::middleware::http::Dispatcher>,
     pub http: Arc<gateway_host::outbound::HttpClient>,
@@ -392,6 +393,7 @@ pub async fn initialize(ports: FleetPorts) -> Result<FleetBundle, AdminError> {
     let host: Arc<dyn FleetHost> = Arc::new(NativeHost::new(
         Arc::clone(&ports.store),
         Arc::clone(&ports.accounts),
+        ports.providers,
         Arc::downgrade(&ports.dispatcher),
         Arc::clone(&ports.http),
         ports.data_dir,

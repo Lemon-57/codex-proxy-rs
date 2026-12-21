@@ -21,6 +21,7 @@ use gateway_admin::{
     ports::{
         fleet::{FleetRecord, FleetStore},
         plugin_accounts::PluginAccountAccess,
+        provider::ProviderAdminRegistry,
     },
 };
 use gateway_core::{
@@ -63,6 +64,7 @@ const HTTP_CHUNK_BYTES: usize = 64 * 1024;
 pub(crate) struct NativeHost {
     store: Arc<dyn FleetStore>,
     accounts: Arc<dyn PluginAccountAccess>,
+    providers: ProviderAdminRegistry,
     dispatcher: Weak<dyn core::Dispatcher>,
     http: Arc<HttpClient>,
     network: NetworkPolicy,
@@ -73,6 +75,7 @@ impl NativeHost {
     pub(crate) fn new(
         store: Arc<dyn FleetStore>,
         accounts: Arc<dyn PluginAccountAccess>,
+        providers: ProviderAdminRegistry,
         dispatcher: Weak<dyn core::Dispatcher>,
         http: Arc<HttpClient>,
         data_dir: PathBuf,
@@ -80,6 +83,7 @@ impl NativeHost {
         Self {
             store,
             accounts,
+            providers,
             dispatcher,
             http,
             network: NetworkPolicy::unrestricted(),
@@ -301,6 +305,19 @@ impl NativeHost {
 
 #[async_trait]
 impl FleetHost for NativeHost {
+    async fn oauth_client_profile(&self, provider: &str) -> Result<Value, Fault> {
+        let kind = ProviderKind::new(provider).map_err(|_| invalid_fault("Provider 标识无效"))?;
+        let provider = self
+            .providers
+            .require(&kind)
+            .map_err(|_| invalid_fault("Provider 未注册"))?;
+        provider
+            .oauth_client_profile()
+            .await
+            .map(|profile| Value::Object(profile.into_inner()))
+            .map_err(|_| Fault::new(ErrorCode::Fault, "读取 OAuth 客户端配置失败"))
+    }
+
     async fn call(
         &self,
         method: &str,

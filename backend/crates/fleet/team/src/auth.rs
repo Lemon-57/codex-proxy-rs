@@ -2158,7 +2158,11 @@ fn build_pkce() -> (String, String) {
     (verifier, challenge)
 }
 
-fn build_authorization_url(state: &str, challenge: &str) -> Option<String> {
+fn build_authorization_url(
+    state: &str,
+    challenge: &str,
+    profile: &rs::OAuthClientProfile,
+) -> Option<String> {
     let mut url = Url::parse(&format!("{AUTH_BASE_URL}/oauth/authorize")).ok()?;
     url.query_pairs_mut()
         .append_pair("client_id", upstream::OPENAI_OAUTH_CLIENT_ID)
@@ -2170,7 +2174,12 @@ fn build_authorization_url(state: &str, challenge: &str) -> Option<String> {
         .append_pair("code_challenge_method", "S256")
         .append_pair("prompt", "login")
         .append_pair("id_token_add_organizations", "true")
-        .append_pair("codex_cli_simplified_flow", "true");
+        .append_pair("codex_cli_simplified_flow", "true")
+        .append_pair("originator", &profile.originator);
+    if let Some(version) = &profile.desktop_version {
+        url.query_pairs_mut()
+            .append_pair("codex_app_version", version);
+    }
     Some(url.to_string())
 }
 
@@ -2604,9 +2613,22 @@ pub(crate) async fn protocol_login(ctx: &Ctx, account: &Value, options: &Value) 
             auth_url: "",
         });
     }
+    let Some(profile) = rs::oauth_client_profile(ctx).await else {
+        return failure(FailureShape {
+            status: 503,
+            code: "oauth_profile_unavailable",
+            message: "读取网关 OAuth 客户端配置失败",
+            stage: "initializing",
+            browser: false,
+            needs_input: false,
+            workspaces: Vec::new(),
+            banned: false,
+            auth_url: "",
+        });
+    };
     let (verifier, challenge) = build_pkce();
     let state = Uuid::new_v4().to_string();
-    let Some(authorization_url) = build_authorization_url(&state, &challenge) else {
+    let Some(authorization_url) = build_authorization_url(&state, &challenge, &profile) else {
         return failure(FailureShape {
             status: 500,
             code: "login_failed",
@@ -2713,7 +2735,7 @@ pub(crate) async fn protocol_login(ctx: &Ctx, account: &Value, options: &Value) 
         "redirect_uri": REDIRECT_URI,
         "code_verifier": verifier,
     });
-    let tokens = upstream::oauth_token_request(ctx, &form).await;
+    let tokens = upstream::oauth_token_request(ctx, &form, &profile).await;
     let token_payload = json::at(&tokens, "payload");
     let access_token = field_text(token_payload, &["access_token", "accessToken"]);
     let refresh_token = field_text(token_payload, &["refresh_token", "refreshToken"]);
@@ -2878,6 +2900,28 @@ pub(crate) async fn protocol_login(ctx: &Ctx, account: &Value, options: &Value) 
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn team_oauth_uses_the_selected_origin_and_only_appends_an_available_desktop_version() {
+        for version in [None, Some("1.2.3")] {
+            let profile: rs::OAuthClientProfile = serde_json::from_value(json!({
+                "originator": "test app", "userAgent": "test app/1.0", "desktopVersion": version
+            }))
+            .unwrap();
+            let url = build_authorization_url("state", "challenge", &profile).unwrap();
+            let url = Url::parse(&url).unwrap();
+            let fields = url
+                .query_pairs()
+                .collect::<std::collections::BTreeMap<_, _>>();
+            assert_eq!(fields["originator"], "test app");
+            assert_eq!(
+                fields.get("codex_app_version").map(|value| value.as_ref()),
+                version
+            );
+            assert_eq!(fields["state"], "state");
+            assert!(!fields.contains_key("userAgent"));
+        }
+    }
 
     fn member(team: &str) -> Value {
         json!({

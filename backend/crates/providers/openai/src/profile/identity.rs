@@ -5,7 +5,7 @@ use gateway_core::account::OpaqueProviderData;
 use gateway_core::error::ErrorSource;
 use gateway_core::provider_ports::ProviderRuntimePolicyPort;
 use gateway_core::routing::ProviderKind;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
@@ -14,6 +14,27 @@ use super::{CodexWireProfile, CodexWireProfileState};
 
 pub(super) const USER_AGENT_PRODUCTS: [&str; 4] =
     ["Codex Desktop", "codex-tui", "codex_exec", "codex_cli_rs"];
+
+/// 仅冻结本次 OAuth 换码会使用的客户端标识，路由策略在实际出站时读取
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct OAuthClientIdentity {
+    pub(crate) originator: String,
+    pub(crate) user_agent: String,
+}
+
+impl OAuthClientIdentity {
+    pub(crate) fn from_profile(profile: &CodexWireProfile) -> Self {
+        Self {
+            originator: profile.originator.clone(),
+            user_agent: profile.user_agent(),
+        }
+    }
+
+    pub(crate) fn is_valid(&self) -> bool {
+        safe_header(&self.originator, 128) && safe_header(&self.user_agent, 4096)
+    }
+}
 
 impl CodexWireProfileState {
     /// 账号后台操作没有 Client Key，按当前全局选择冻结整套身份

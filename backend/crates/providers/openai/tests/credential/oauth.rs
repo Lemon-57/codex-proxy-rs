@@ -57,6 +57,7 @@ impl CodexOAuthPendingStore for PendingStore {
             nonce: pending.nonce().clone(),
             code_verifier: pending.code_verifier().clone(),
             installation_id: pending.installation_id().to_owned(),
+            client_identity: pending.client_identity().cloned(),
             reauthorization_account_id: pending.reauthorization().map(ToString::to_string),
             mutation: pending.mutation().clone(),
         });
@@ -563,6 +564,94 @@ async fn authorization_uses_global_cli_metadata_and_rejects_invalid_configuratio
             .await,
         Err(CodexOAuthAdminError::Profile(_))
     ));
+}
+
+#[tokio::test]
+async fn authorization_keeps_its_start_identity_until_exchange_and_the_next_flow_reloads_it() {
+    use provider_openai::credential::token_client::{TokenClientConfig, openai_token_client};
+    use wiremock::{Mock, MockServer, ResponseTemplate, matchers};
+
+    let server = MockServer::start().await;
+    Mock::given(matchers::method("POST"))
+        .and(matchers::path("/oauth/token"))
+        .respond_with(ResponseTemplate::new(400))
+        .expect(2)
+        .mount(&server)
+        .await;
+    let configuration = |name: &str| {
+        gateway_core::account::OpaqueProviderData::new(
+            serde_json::json!({
+                "mode": "custom", "userAgent": format!("{name}/1.0"),
+                "originator": name, "codexVersion": "1.0.0"
+            })
+            .as_object()
+            .unwrap()
+            .clone(),
+        )
+    };
+    let policy = Arc::new(crate::support::RequestProfileRuntimePolicy(Mutex::new(
+        configuration("first"),
+    )));
+    let state = profile();
+    let client = openai_token_client(
+        TokenClientConfig {
+            client_id: "test-client".to_owned(),
+            token_endpoint: format!("{}/oauth/token", server.uri()),
+        },
+        state.clone(),
+        policy.clone(),
+    )
+    .unwrap();
+    let service = CodexOAuthAdminService::new(
+        Arc::new(PendingStore::default()),
+        Arc::new(client),
+        Arc::new(MemoryAccountStore::default()),
+        CodexCredentialAdmin,
+        state,
+        policy.clone(),
+    );
+    for (current, next) in [("first", "second"), ("second", "third")] {
+        let started = service
+            .start_authorization(StartCodexOAuthAuthorization {
+                mutation: mutation(),
+            })
+            .await
+            .unwrap();
+        let outer = Url::parse(&started.authorization_url).unwrap();
+        let inner = outer
+            .query_pairs()
+            .find(|(key, _)| key == "authorize_url")
+            .unwrap()
+            .1;
+        let parameters = Url::parse(&inner)
+            .unwrap()
+            .query_pairs()
+            .into_owned()
+            .collect::<BTreeMap<_, _>>();
+        assert_eq!(parameters["originator"], current);
+        *policy.0.lock().unwrap() = configuration(next);
+        let result = service
+            .complete_authorization(CompleteCodexOAuthAuthorization {
+                expected_identity_revision: None,
+                owner_ref: "test-owner".to_owned(),
+                flow_id: started.flow_id,
+                callback_url: SecretString::from(format!(
+                    "http://127.0.0.1:1455/auth/callback?code=fixture&state={}",
+                    parameters["state"]
+                )),
+            })
+            .await;
+        assert!(matches!(
+            result,
+            Err(CodexOAuthAdminError::Exchange(
+                AuthorizationCodeExchangeError::Rejected
+            ))
+        ));
+        let requests = server.received_requests().await.unwrap();
+        let headers = &requests.last().unwrap().headers;
+        assert_eq!(headers["originator"], current);
+        assert_eq!(headers["user-agent"], format!("{current}/1.0"));
+    }
 }
 
 fn profile() -> CodexWireProfileState {

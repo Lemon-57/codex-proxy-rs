@@ -289,6 +289,13 @@ pub trait ProviderAdmin: Send + Sync {
         Err(ProviderAdminError::new(ProviderAdminErrorKind::Unsupported))
     }
 
+    /// 进程内授权流程使用的后台客户端信息，由 Provider 解析全局设置和版本
+    async fn oauth_client_profile(
+        &self,
+    ) -> Result<gateway_core::account::OpaqueProviderData, ProviderAdminError> {
+        Err(ProviderAdminError::new(ProviderAdminErrorKind::Unsupported))
+    }
+
     /// 没有持久选择时使用的 Provider 默认画像；只返回已准备的本地事实
     fn default_client_profile(&self) -> Option<gateway_core::account::OpaqueProviderData> {
         None

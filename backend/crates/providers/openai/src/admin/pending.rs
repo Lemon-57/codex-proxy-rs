@@ -4,6 +4,7 @@ use crate::credential::{
     CodexOAuthPendingClaimOutcome, CodexOAuthPendingStore, CodexOAuthPendingStoreError,
     CodexPendingAuthorization, StoredCodexPendingAuthorization,
 };
+use crate::profile::identity::OAuthClientIdentity;
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use gateway_admin::model::provider_credentials::PendingAuthorizationMutation;
@@ -55,7 +56,8 @@ impl CodexOAuthPendingStore for OpenAiOAuthPendingStore {
             ttl,
             OpaqueProviderData::new(encode_pending(pending)),
         )
-        .map_err(map_pending_store_error)?;
+        .map_err(map_pending_store_error)?
+        .with_optional_field("client_identity");
         match self
             .port
             .put_if_absent(flow)
@@ -163,6 +165,8 @@ struct PendingDocument {
     nonce: String,
     code_verifier: String,
     installation_id: String,
+    // 旧版本创建的十分钟授权流程没有此项，仍可按原逻辑完成
+    client_identity: Option<OAuthClientIdentity>,
     reauthorization_account_id: Option<String>,
     mutation: Map<String, Value>,
 }
@@ -202,6 +206,9 @@ fn encode_pending(pending: &CodexPendingAuthorization) -> Map<String, Value> {
         "installation_id".to_owned(),
         Value::String(pending.installation_id().to_owned()),
     );
+    if let Some(identity) = pending.client_identity() {
+        document.insert("client_identity".to_owned(), serde_json::json!(identity));
+    }
     document.insert(
         "reauthorization_account_id".to_owned(),
         pending
@@ -239,6 +246,7 @@ fn decode_pending(
         nonce: SecretString::from(document.nonce),
         code_verifier: SecretString::from(document.code_verifier),
         installation_id: document.installation_id,
+        client_identity: document.client_identity,
         reauthorization_account_id: document.reauthorization_account_id,
         mutation: decode_mutation(document.mutation)?,
     })

@@ -266,6 +266,17 @@ impl ProviderAdmin for OpenAiAdminProvider {
             .map_err(map_client_profile_error)
     }
 
+    async fn oauth_client_profile(&self) -> Result<OpaqueProviderData, ProviderAdminError> {
+        let profile = self.oauth.client_profile().await.map_err(map_oauth_error)?;
+        // 仅投影公开客户端字段，账号、Key 和路由设置各自保留在其所属流程中
+        crate::profile::selection::object(&serde_json::json!({
+            "originator": profile.originator,
+            "userAgent": profile.user_agent(),
+            "desktopVersion": (!profile.desktop_version.is_empty()).then_some(&profile.desktop_version),
+        }))
+        .map_err(map_client_profile_error)
+    }
+
     fn preview_client_profile(
         &self,
         configuration: &gateway_core::account::OpaqueProviderData,

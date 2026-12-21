@@ -36,7 +36,7 @@ use super::token_client::{
 use super::types::{
     CodexOAuthMetadata, decode_jwt_payload, parse_access_token_expiration, parse_chatgpt_jwt_claims,
 };
-use crate::profile::{CodexWireProfile, CodexWireProfileState};
+use crate::profile::{CodexWireProfile, CodexWireProfileState, identity::OAuthClientIdentity};
 
 const AUTHORIZATION_ENDPOINT: &str = "https://auth.openai.com/oauth/authorize";
 const DESKTOP_AUTH_ENDPOINT: &str = "https://chatgpt.com/codex/desktop-auth";
@@ -145,6 +145,7 @@ pub struct CodexPendingAuthorization {
     nonce: SecretString,
     code_verifier: SecretString,
     installation_id: String,
+    client_identity: Option<OAuthClientIdentity>,
     reauthorization: Option<ProviderAccountId>,
     mutation: PendingAuthorizationMutation,
 }
@@ -159,6 +160,7 @@ pub struct StoredCodexPendingAuthorization {
     pub nonce: SecretString,
     pub code_verifier: SecretString,
     pub installation_id: String,
+    pub client_identity: Option<OAuthClientIdentity>,
     pub reauthorization_account_id: Option<String>,
     pub mutation: PendingAuthorizationMutation,
 }
@@ -182,6 +184,7 @@ impl CodexPendingAuthorization {
             nonce: input.nonce,
             code_verifier: input.code_verifier,
             installation_id: input.installation_id,
+            client_identity: input.client_identity,
             reauthorization,
             mutation: input.mutation,
         };
@@ -194,6 +197,10 @@ impl CodexPendingAuthorization {
             || !valid_secret(pending.nonce.expose_secret())
             || !valid_secret(pending.code_verifier.expose_secret())
             || !valid_installation_id(&pending.installation_id)
+            || pending
+                .client_identity
+                .as_ref()
+                .is_some_and(|identity| !identity.is_valid())
             || !pending_mutation_matches(&pending)
         {
             return Err(CodexOAuthPendingStoreError::InvalidValue);
@@ -244,6 +251,11 @@ impl CodexPendingAuthorization {
     #[must_use]
     pub fn installation_id(&self) -> &str {
         &self.installation_id
+    }
+
+    #[must_use]
+    pub const fn client_identity(&self) -> Option<&OAuthClientIdentity> {
+        self.client_identity.as_ref()
     }
 
     #[must_use]
@@ -348,6 +360,8 @@ pub enum CodexOAuthAdminError {
 
 #[async_trait]
 pub trait CodexOAuthAdmin: Send + Sync {
+    async fn client_profile(&self) -> Result<CodexWireProfile, CodexOAuthAdminError>;
+
     async fn start_authorization(
         &self,
         command: StartCodexOAuthAuthorization,
@@ -437,6 +451,13 @@ impl CodexOAuthAdminService {
 
 #[async_trait]
 impl CodexOAuthAdmin for CodexOAuthAdminService {
+    async fn client_profile(&self) -> Result<CodexWireProfile, CodexOAuthAdminError> {
+        self.profile
+            .resolve_global_request_profile(self.runtime_policy.as_ref())
+            .await
+            .map_err(CodexOAuthAdminError::Profile)
+    }
+
     async fn start_authorization(
         &self,
         command: StartCodexOAuthAuthorization,
@@ -629,6 +650,7 @@ impl CodexOAuthAdminService {
             .ok_or(CodexOAuthAdminError::InvalidInput)?;
         let owner_ref = oauth_owner_ref(mutation.owner_binding().owner());
         let started_request_ref = mutation.owner_binding().started_request_id().to_owned();
+        let profile = self.client_profile().await?;
         let pending = CodexPendingAuthorization::from_stored(StoredCodexPendingAuthorization {
             flow_id: random_secret()?,
             owner_ref,
@@ -639,15 +661,11 @@ impl CodexOAuthAdminService {
             nonce: SecretString::from(random_secret()?),
             code_verifier: SecretString::from(random_secret()?),
             installation_id,
+            client_identity: Some(OAuthClientIdentity::from_profile(&profile)),
             reauthorization_account_id: reauthorization.as_ref().map(ToString::to_string),
             mutation,
         })
         .map_err(map_pending_error)?;
-        let profile = self
-            .profile
-            .resolve_global_request_profile(self.runtime_policy.as_ref())
-            .await
-            .map_err(CodexOAuthAdminError::Profile)?;
         let authorization_url = authorization_url(&pending, &self.oauth_client_id, &profile)?;
         self.pending
             .create(&pending)
@@ -721,12 +739,13 @@ impl CodexOAuthAdminService {
     ) -> Result<AuthorizationTokenSet, CodexOAuthAdminError> {
         let tokens = self
             .exchanger
-            .exchange_with_proxy(
+            .exchange_for_flow(
                 AuthorizationCodeGrant {
                     code,
                     code_verifier: pending.code_verifier.clone(),
                 },
                 proxy,
+                pending.client_identity(),
             )
             .await
             .map_err(CodexOAuthAdminError::Exchange)?;

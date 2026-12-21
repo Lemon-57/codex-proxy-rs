@@ -862,9 +862,23 @@ async fn openai_admin_provider_persists_the_full_pending_envelope_and_binds_owne
         ))
         .await
         .expect("start authorization");
+    let background = bundle
+        .admin
+        .oauth_client_profile()
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(background.len(), 3);
+    assert!(background["desktopVersion"].is_string());
     {
         let values = pending.values.lock().expect("OAuth pending");
         let (_, payload, _, _) = values.values().next().expect("stored pending");
+        let identity = payload.expose_to_provider()["client_identity"]
+            .as_object()
+            .unwrap();
+        assert_eq!(identity.len(), 2);
+        assert_eq!(identity["originator"], background["originator"]);
+        assert_eq!(identity["user_agent"], background["userAgent"]);
         let mutation = payload
             .expose_to_provider()
             .get("mutation")
@@ -964,8 +978,14 @@ async fn oauth_connection_failures_preserve_safe_diagnostics_and_release_the_cla
             .await
             .unwrap();
         let state = {
-            let values = pending.values.lock().unwrap();
-            let (_, payload, _, _) = values.values().next().unwrap();
+            let mut values = pending.values.lock().unwrap();
+            let (_, payload, _, _) = values.values_mut().next().unwrap();
+            // 一条旧版未完成授权和一条新版授权都要经绑定的代理换码并正确释放占用
+            if !timed_out {
+                let mut legacy = payload.clone().into_inner();
+                assert!(legacy.remove("client_identity").is_some());
+                *payload = OpaqueProviderData::new(legacy);
+            }
             payload.expose_to_provider()["state"]
                 .as_str()
                 .unwrap()

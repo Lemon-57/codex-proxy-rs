@@ -171,6 +171,14 @@ pub enum HttpRoute {
 /// 网关进程内向运维模块提供的全部能力
 #[async_trait]
 pub trait FleetHost: Send + Sync {
+    /// 让 Provider 解析当前授权使用的公开客户端信息
+    async fn oauth_client_profile(&self, _provider: &str) -> Result<Value, Fault> {
+        Err(Fault::new(
+            ErrorCode::Unsupported,
+            "宿主不支持读取 OAuth 客户端配置",
+        ))
+    }
+
     /// 与插件宿主回调同名同义，仅支持：
     /// `host.state.get`、`host.state.put`、`host.auth.get`、`host.auth.get_runtime`、
     /// `host.auth.save`、`host.log`。返回 `(result, payload)`

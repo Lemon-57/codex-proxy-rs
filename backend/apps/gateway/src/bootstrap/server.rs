@@ -24,6 +24,7 @@ pub async fn run() -> Result<(), BootstrapError> {
     ));
     let plugin_runtime = prepare_plugins(&store, plugin_config, plugin_http.clone());
     let fleet_http = plugin_http.clone();
+    let fleet_providers = providers.admin.clone();
     let core = gateway_core::prepare(
         store.core_ports(),
         providers.core,
@@ -157,6 +158,7 @@ pub async fn run() -> Result<(), BootstrapError> {
         .map(|fleet_store| gateway_fleet::FleetPorts {
             store: fleet_store,
             accounts: management.accounts.clone(),
+            providers: fleet_providers,
             dispatcher: http_dispatcher.clone(),
             http: fleet_http,
             data_dir: host.runtime_data_dir().join("fleet"),
