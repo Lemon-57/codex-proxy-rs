@@ -11,8 +11,7 @@ use gateway_admin::{
 };
 
 use super::super::accounts::{
-    FakeAccountStore, FakeProviderAdmin, account_record, context, document, events, recorded,
-    revision,
+    FakeAccountStore, FakeProviderAdmin, context, document, events, recorded, revision,
 };
 use super::service;
 
@@ -170,39 +169,6 @@ async fn openai_import_provider_error_should_not_touch_store_transaction() {
         .expect_err("invalid Provider document");
 
     assert_eq!(recorded(&events), ["provider.prepare_import"]);
-}
-
-#[tokio::test]
-async fn openai_reauthorization_rejects_a_reserved_primary_before_the_provider() {
-    let events = events();
-    let provider = FakeProviderAdmin::new("openai", events.clone());
-    let mut account = account_record("openai");
-    account.outbound_proxy = Some(
-        gateway_core::account::OutboundProxy::parse("http://slot-user:slot-pass@127.0.0.1:30005/")
-            .unwrap(),
-    );
-    let store = FakeAccountStore::with_account(account, events.clone());
-    let services = service(provider, store).await;
-    let error = services
-        .credentials()
-        .for_provider(&gateway_core::routing::ProviderKind::new("openai").unwrap())
-        .unwrap()
-        .start_authorization(StartAuthorization {
-            outbound_proxy: None,
-            context: context("oauth-reauthorize-reserved"),
-            name: "reauthorize".to_owned(),
-            reauthorization: Some(ProviderAccountId::new("acct_test").expect("account ID")),
-        })
-        .await
-        .expect_err("reserved primary");
-
-    assert_eq!(error.kind(), gateway_admin::model::AdminErrorKind::Conflict);
-    assert_eq!(error.message(), "egress_endpoint_reserved");
-    assert!(
-        !recorded(&events)
-            .iter()
-            .any(|event| event.starts_with("provider."))
-    );
 }
 
 #[tokio::test]

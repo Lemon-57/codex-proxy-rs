@@ -15,8 +15,7 @@ pub use backend::{
     CodexBackendStreamingResponse, CodexBackendTransport, CodexClientError, CodexClientResult,
     CodexClientVisibleUpstreamResponse, CodexRateLimitUpdates, CodexRequestContext,
     CodexResponseMetadataUpdates, CodexTransportDecision, CodexTransportMetrics,
-    EgressContinuationLocator, EgressContinuationState, EgressSendMarker, account_egress_key,
-    build_account_http_client, build_reqwest_client, dial_proxy,
+    build_account_http_client, build_reqwest_client,
 };
 pub(crate) use backend::{EndpointBody, EndpointResponse};
 pub(super) use backend::{

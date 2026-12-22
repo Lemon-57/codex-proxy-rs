@@ -7,7 +7,6 @@ mod auth_key;
 mod backup;
 mod client_keys;
 mod credentials;
-mod egress;
 mod freeze_recovery;
 mod import_tasks;
 mod observability;
@@ -119,7 +118,7 @@ pub(super) struct AdminHarness {
 
 impl AdminHarness {
     pub(super) fn new() -> Self {
-        let unavailable = Arc::new(UnavailableStore::default());
+        let unavailable = Arc::new(UnavailableStore);
         Self {
             default_password: "strong-test-password".to_owned(),
             session_ttl_minutes: 60,
@@ -285,7 +284,7 @@ impl AdminHarness {
                     self.accounts,
                     self.account_runtime,
                     self.account_groups,
-                    Arc::new(UnavailableStore::default()),
+                    Arc::new(UnavailableStore),
                     self.proxies,
                 ),
                 self.auth,
@@ -429,10 +428,7 @@ impl AuthStore for BootstrapAuthStore {
     }
 }
 
-#[derive(Default)]
-struct UnavailableStore {
-    egress: Option<Arc<egress::RecordingStore>>,
-}
+struct UnavailableStore;
 
 struct UnavailableClientKeyVerifier;
 
@@ -502,34 +498,6 @@ impl AccountGroupStore for UnavailableAccountGroupStore {
 
 #[async_trait]
 impl AccountStore for UnavailableStore {
-    async fn commit_egress(
-        &self,
-        command: gateway_admin::ports::store::EgressCommit,
-        _: &MutationContext,
-    ) -> AdminStoreResult<gateway_admin::ports::store::EgressReceipt> {
-        self.egress.as_ref().map_or_else(
-            || {
-                Err(AdminStoreError::egress(
-                    "account egress",
-                    gateway_admin::ports::store::EgressRejection::StoreUnavailable,
-                ))
-            },
-            |store| Ok(store.commit(command)),
-        )
-    }
-
-    async fn update_egress_settings(
-        &self,
-        _: gateway_admin::ports::store::UpdateEgressSettings,
-        _: &MutationContext,
-    ) -> AdminStoreResult<(gateway_admin::ports::store::EgressSettings, Revision)> {
-        Ok(self
-            .egress
-            .as_ref()
-            .expect("recording egress store")
-            .settings())
-    }
-
     async fn load_account_record(
         &self,
         _: &ProviderAccountId,

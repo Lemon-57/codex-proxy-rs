@@ -11,9 +11,7 @@ use chrono::{TimeZone as _, Utc};
 use provider_openai::credential::token_client::{
     OpenAiTokenClient, PersonalAccessTokenError, TokenClientConfig, openai_token_client,
 };
-use provider_openai::credential::{
-    CodexCredentialAdminError, CodexCredentialAdminService, CodexCredentialCodec,
-};
+use provider_openai::credential::{CodexCredentialAdminService, CodexCredentialCodec};
 use secrecy::ExposeSecret as _;
 use wiremock::{
     Mock, MockServer, ResponseTemplate,
@@ -22,63 +20,6 @@ use wiremock::{
 
 use super::{SuccessfulImportRefresher, UnusedRefresher, test_jwt};
 use crate::support::{TestLeaseCoordinator, runtime_policy};
-
-#[tokio::test]
-async fn reserved_egress_proxies_are_rejected_before_any_token_exchange() {
-    let service = CodexCredentialAdminService::new(
-        Arc::new(UnusedRefresher),
-        Arc::new(TestLeaseCoordinator::default()),
-        runtime_policy(),
-        Arc::new(crate::RecordingDiagnostics::default()),
-    );
-    let reserved = |host: &str, port: u16| format!("http://slot-user:slot-pass@{host}:{port}/");
-    let refresh = serde_json::json!({"refresh_token": "must-not-refresh"});
-    let pat = serde_json::json!({"access_token": "at-must-not-call-whoami"});
-    let mut documents = Vec::new();
-    for (host, port) in [("127.0.0.1", 30000), ("0.0.0.0", 32767), ("[::1]", 31000)] {
-        for credentials in [&refresh, &pat] {
-            documents.push((
-                serde_json::json!({"accounts": [{"outboundProxyUrl": reserved(host, port), "credentials": credentials}]}),
-                None,
-            ));
-        }
-    }
-    documents.push((
-        serde_json::json!({
-            "accounts": [{"proxy_key": "slot", "credentials": refresh}],
-            "proxies": [{"proxy_key": "slot", "protocol": "http", "host": "127.0.0.1", "port": 30001, "username": "slot-user", "password": "slot-pass", "status": "active"}]
-        }),
-        None,
-    ));
-    let default_reserved =
-        gateway_core::account::OutboundProxy::parse(&reserved("localhost", 30002)).unwrap();
-    documents.push((
-        serde_json::json!({"accounts": [{"credentials": refresh}]}),
-        Some(&default_reserved),
-    ));
-    for (document, default_proxy) in documents {
-        let error = service
-            .prepare_import_document_with_proxy(document, default_proxy)
-            .await
-            .unwrap_err();
-        assert_eq!(error, CodexCredentialAdminError::EgressEndpointReserved);
-    }
-
-    // 保留段两侧的回环端口仍按普通代理导入
-    for port in [29999, 32768] {
-        let account = serde_json::json!({
-            "outboundProxyUrl": reserved("127.0.0.1", port),
-            "credentials": {"access_token": test_jwt(serde_json::json!({
-                "https://api.openai.com/auth": {"chatgpt_user_id": format!("boundary-{port}")}
-            }))}
-        });
-        let prepared = service
-            .prepare_import_document_with_proxy(serde_json::json!({"accounts": [account]}), None)
-            .await
-            .unwrap();
-        assert_eq!(prepared.accounts().len(), 1);
-    }
-}
 
 #[tokio::test]
 async fn access_token_only_import_keeps_token_without_refresh() {

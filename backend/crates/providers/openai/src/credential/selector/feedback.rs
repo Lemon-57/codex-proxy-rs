@@ -340,7 +340,6 @@ impl CodexCredentialSelector {
             };
             if latest.revision() == account.revision()
                 || latest.outbound_proxy() != sent.outbound_proxy()
-                || latest.egress_blocked() != sent.egress_blocked()
             {
                 return Ok(());
             }
@@ -383,7 +382,6 @@ impl CodexCredentialSelector {
         if current.provider() != &self.provider_kind
             || !current.enabled()
             || current.outbound_proxy() != account.outbound_proxy()
-            || current.egress_blocked() != account.egress_blocked()
         {
             return;
         }

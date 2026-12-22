@@ -22,7 +22,6 @@ pub mod system;
 pub mod usage_data;
 
 mod credential_mutation;
-mod egress;
 mod error;
 mod publication;
 

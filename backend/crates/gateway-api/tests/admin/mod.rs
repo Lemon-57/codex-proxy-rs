@@ -88,7 +88,6 @@ use gateway_core::{
 
 mod account_groups;
 mod accounts;
-mod accounts_egress;
 mod auth;
 mod client_keys;
 mod compression;
@@ -1258,42 +1257,6 @@ impl ClientKeyVerifier for UnusedClientKeyVerifier {
 
 #[async_trait]
 impl AccountStore for UnusedStore {
-    async fn egress_accounts(
-        &self,
-        query: gateway_admin::ports::store::EgressAccountsQuery,
-    ) -> AdminStoreResult<gateway_admin::ports::store::EgressAccountsPage> {
-        accounts_egress::fake_accounts(query)
-    }
-
-    async fn commit_egress(
-        &self,
-        command: gateway_admin::ports::store::EgressCommit,
-        _: &MutationContext,
-    ) -> AdminStoreResult<gateway_admin::ports::store::EgressReceipt> {
-        accounts_egress::fake_commit(command)
-    }
-
-    async fn egress_receipt(
-        &self,
-        key: &str,
-    ) -> AdminStoreResult<Option<gateway_admin::ports::store::EgressReceipt>> {
-        Ok((key == "wire-commit").then(|| accounts_egress::fake_receipt(key)))
-    }
-
-    async fn egress_settings(
-        &self,
-    ) -> AdminStoreResult<gateway_admin::ports::store::EgressSettings> {
-        Ok(accounts_egress::fake_settings())
-    }
-
-    async fn update_egress_settings(
-        &self,
-        command: gateway_admin::ports::store::UpdateEgressSettings,
-        _: &MutationContext,
-    ) -> AdminStoreResult<(gateway_admin::ports::store::EgressSettings, Revision)> {
-        accounts_egress::fake_update_settings(command)
-    }
-
     async fn load_account_record(
         &self,
         _: &gateway_core::account::ProviderAccountId,
@@ -1499,21 +1462,9 @@ impl AccountStore for UnusedStore {
 
     async fn update_account(
         &self,
-        command: UpdateAccount,
+        _: UpdateAccount,
         _: &MutationContext,
     ) -> AdminStoreResult<AccountUpdateResult> {
-        use gateway_admin::{
-            model::proxies::AccountProxySelection,
-            ports::store::{EgressRejection, reserved_egress_port},
-        };
-        if let Some(AccountProxySelection::Url(proxy)) = &command.outbound_proxy
-            && reserved_egress_port(proxy).is_some()
-        {
-            return Err(AdminStoreError::egress(
-                "provider account",
-                EgressRejection::EndpointReserved,
-            ));
-        }
         Err(unavailable("account enabled"))
     }
 

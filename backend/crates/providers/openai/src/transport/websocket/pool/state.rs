@@ -149,14 +149,11 @@ impl CodexWebSocketPoolKey {
     }
 
     pub(super) fn same_logical_connection(&self, other: &Self) -> bool {
-        self.egress_key == other.egress_key && self.same_logical_connection_across_egress(other)
-    }
-
-    fn same_logical_connection_across_egress(&self, other: &Self) -> bool {
         self.base_url == other.base_url
             && self.account_id == other.account_id
             && self.installation_id == other.installation_id
             && self.conversation_id == other.conversation_id
+            && self.egress_key == other.egress_key
             && self.routing_affinity_id == other.routing_affinity_id
             && self.fedramp_routing == other.fedramp_routing
             && self.response_exclusions == other.response_exclusions
@@ -182,34 +179,6 @@ struct WebSocketContinuationTombstone {
 }
 
 impl WebSocketPoolState {
-    pub(super) fn continuation_owner(
-        &self,
-        key: &CodexWebSocketPoolKey,
-        response_id: &str,
-        now: Instant,
-    ) -> Option<(String, crate::transport::client::EgressContinuationState)> {
-        use crate::transport::client::EgressContinuationState;
-
-        if self.shutting_down {
-            return None;
-        }
-        if let Some((candidate, _)) = self.slots.iter().find(|(candidate, slot)| {
-            candidate.same_logical_connection_across_egress(key)
-                && slot.latest_response_id() == Some(response_id)
-        }) {
-            return Some((candidate.egress_key.clone(), EgressContinuationState::Live));
-        }
-        self.continuation_tombstone(response_id, now, |candidate| {
-            candidate.same_logical_connection_across_egress(key)
-        })
-        .map(|tombstone| {
-            (
-                tombstone.key.egress_key.clone(),
-                EgressContinuationState::Lost,
-            )
-        })
-    }
-
     pub(super) fn remember_continuation_loss(
         &mut self,
         key: &CodexWebSocketPoolKey,
@@ -243,23 +212,13 @@ impl WebSocketPoolState {
         now: Instant,
     ) -> Option<WebSocketConnectionObservation> {
         self.prune_continuation_tombstones(now);
-        self.continuation_tombstone(response_id, now, |candidate| {
-            candidate.same_logical_connection(key)
-        })
-        .map(|tombstone| tombstone.observation.clone())
-    }
-
-    fn continuation_tombstone(
-        &self,
-        response_id: &str,
-        now: Instant,
-        matches_key: impl Fn(&CodexWebSocketPoolKey) -> bool,
-    ) -> Option<&WebSocketContinuationTombstone> {
-        self.continuation_tombstones.iter().rev().find(|tombstone| {
-            tombstone.expires_at > now
-                && tombstone.response_id == response_id
-                && matches_key(&tombstone.key)
-        })
+        self.continuation_tombstones
+            .iter()
+            .rev()
+            .find(|tombstone| {
+                tombstone.key.same_logical_connection(key) && tombstone.response_id == response_id
+            })
+            .map(|tombstone| tombstone.observation.clone())
     }
 
     fn prune_continuation_tombstones(&mut self, now: Instant) {

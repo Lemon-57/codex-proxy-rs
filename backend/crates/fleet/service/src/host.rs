@@ -293,11 +293,7 @@ impl NativeHost {
                 {
                     return Err(Fault::new(ErrorCode::Conflict, "账号凭据版本已变化"));
                 }
-                let proxy = account.effective_outbound_proxy();
-                if account.egress_declared && proxy.is_none_or(OutboundProxy::is_blocked) {
-                    return Err(Fault::new(ErrorCode::Conflict, "账号主出口不可用"));
-                }
-                Ok(proxy.cloned())
+                Ok(account.effective_outbound_proxy().cloned())
             }
         }
     }

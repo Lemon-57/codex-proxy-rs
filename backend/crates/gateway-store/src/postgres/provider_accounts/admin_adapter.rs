@@ -1,10 +1,6 @@
 //! `gateway-admin` 账号端口的 PostgreSQL adapter
 
 use gateway_admin::model::audit::MutationAuditOperation;
-use gateway_admin::ports::store::{
-    EgressAccountsPage, EgressAccountsQuery, EgressCommit, EgressReceipt, EgressSettings,
-    UpdateEgressSettings,
-};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -247,37 +243,6 @@ impl PgAdminAccountStore {
 
 #[async_trait]
 impl AccountStore for PgAdminAccountStore {
-    async fn egress_accounts(
-        &self,
-        query: EgressAccountsQuery,
-    ) -> AdminStoreResult<EgressAccountsPage> {
-        egress::list(&self.pool, query).await
-    }
-
-    async fn commit_egress(
-        &self,
-        command: EgressCommit,
-        context: &MutationContext,
-    ) -> AdminStoreResult<EgressReceipt> {
-        egress::commit(&self.pool, command, context).await
-    }
-
-    async fn egress_receipt(&self, key: &str) -> AdminStoreResult<Option<EgressReceipt>> {
-        egress::receipt(&self.pool, key).await
-    }
-
-    async fn egress_settings(&self) -> AdminStoreResult<EgressSettings> {
-        egress::settings(&self.pool).await
-    }
-
-    async fn update_egress_settings(
-        &self,
-        command: UpdateEgressSettings,
-        context: &MutationContext,
-    ) -> AdminStoreResult<(EgressSettings, AdminRevision)> {
-        egress::update_settings(&self.pool, command, context).await
-    }
-
     async fn antigravity_health_recheck_candidates(
         &self,
     ) -> AdminStoreResult<Vec<gateway_admin::model::accounts::AntigravityHealthRecheckCandidate>>

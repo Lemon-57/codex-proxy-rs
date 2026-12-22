@@ -634,7 +634,6 @@ pub(crate) async fn execute_prepared_response_create_request_stream(
     generate: bool,
     prepared: PreparedWebSocket,
     response_control: Option<(&ResponseControl, InFlightInterruptPolicy)>,
-    egress_send_marker: Option<&crate::transport::client::EgressSendMarker>,
     trace: gateway_core::diagnostics::TraceContext,
 ) -> Result<CodexWebSocketStreamingExchange, CodexWebSocketExchangeError> {
     let PreparedWebSocket {
@@ -660,10 +659,6 @@ pub(crate) async fn execute_prepared_response_create_request_stream(
         "headers": gateway_core::diagnostics::diagnostic_headers(metadata.diagnostics.trace_headers.iter().map(|(name, value)| (name.as_str(), value.as_str()))),
     }));
     trace.capture("upstream.request.body", request.payload_text().as_bytes());
-    // pump 接单后可独立写帧，调用方取消等待也不能抹去发送事实
-    if let Some(marker) = egress_send_marker {
-        marker.mark();
-    }
     let permits_fresh_connection = request.continuation().permits_fresh_connection();
     match websocket.upload(request.payload_text).await {
         Ok(super::control::UploadOutcome::Flushed) => {

@@ -25,7 +25,6 @@ use thiserror::Error;
 
 use super::admin::{RtProfilePolicy, verify_replacement_claims};
 use super::codec::{CodexRuntimeAuthentication, CodexRuntimeCredential};
-use super::egress::dial_proxy;
 use super::recovery_log::{CodexOAuthRecoveryOperation, record_oauth_recovery};
 use super::repository::{CodexCredentialRepository, CredentialRepositoryError};
 use super::token_client::{RefreshFailure, RefreshUpstreamFailure, TokenPair, TokenRefresher};
@@ -57,14 +56,13 @@ pub(super) async fn refresh_stored_token(
             && current.revision() == account.revision()
             && current.credential_state() == account.credential_state()
             && current.outbound_proxy() == account.outbound_proxy()
-            && current.egress_blocked() == account.egress_blocked()
     }) {
         return Err(CredentialRepositoryError::RevisionConflict(None));
     }
     let mut confirming = false;
     loop {
         let result = refresher
-            .refresh_with_proxy(refresh_token, dial_proxy(account))
+            .refresh_with_proxy(refresh_token, account.outbound_proxy())
             .await;
         let Err(failure) = &result else {
             return Ok(result);
@@ -76,7 +74,6 @@ pub(super) async fn refresh_stored_token(
                 && current.revision() == account.revision()
                 && current.credential_state() == account.credential_state()
                 && current.outbound_proxy() == account.outbound_proxy()
-                && current.egress_blocked() == account.egress_blocked()
         }) {
             return Err(CredentialRepositoryError::RevisionConflict(None));
         }

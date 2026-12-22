@@ -338,11 +338,6 @@ impl AdminError {
         self.retry_after_seconds = Some(seconds.max(1));
         self
     }
-
-    pub(super) fn with_diagnostic(mut self, error: gateway_admin::model::AdminError) -> Self {
-        self.diagnostic = Some(error);
-        self
-    }
 }
 
 /// 把管理用例的稳定错误分类映射到既有 HTTP 错误 contract
@@ -373,7 +368,8 @@ pub(crate) fn map_admin_service_error(error: gateway_admin::model::AdminError) -
     {
         response.body.message = error.message().to_owned();
     }
-    response.with_diagnostic(error)
+    response.diagnostic = Some(error);
+    response
 }
 
 impl IntoResponse for AdminError {

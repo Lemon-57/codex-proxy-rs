@@ -8,14 +8,12 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
-use gateway_core::account::OutboundProxy;
 use gateway_core::engine::provider::{ProviderSelectionObservation, ProviderStream};
 use gateway_core::error::{ProviderError, ProviderErrorKind};
 use gateway_core::event::{
     GatewayEvent, ProtocolWireEvent, ProviderEvent, ProviderResponseHeader,
     ProviderResponseObservation, ResponseMeta,
 };
-use gateway_core::lifecycle::CancellationToken;
 use gateway_core::live::{
     LiveCallOutcome, LiveGateway, LiveGatewayError, LiveGatewayErrorKind, LiveHangupRequest,
     LiveRelay, LiveSidebandRequest, LiveSidebandStyle, call_id_from_location, is_valid_call_id,
@@ -36,7 +34,6 @@ use crate::credential::{
     SelectCodexProviderEndpointCredential,
 };
 use crate::profile::CodexWireProfile;
-use crate::transport::client::account_egress_key;
 use crate::transport::headers::websocket_header_pairs;
 use crate::transport::websocket::{connect_live_sideband, into_live_relay};
 use crate::transport::{CODEX_REALTIME_CALLS_PATH, CodexRequestContext};
@@ -53,8 +50,6 @@ const CLAIM_LEASE: Duration = Duration::from_secs(30);
 
 #[derive(Serialize, Deserialize)]
 struct LiveState {
-    egress_key: String,
-    egress_declared: bool,
     model: String,
     profile: CodexWireProfile,
     installation_id: Option<String>,
@@ -363,15 +358,7 @@ impl CodexProvider {
                     &self.client_for_request(&context, lease.account())?,
                     lease.account(),
                 )
-                .map_err(|error| {
-                    map_client_error(
-                        error,
-                        UpstreamSendState::NotSent,
-                        EgressUse::Fixed(dial_proxy(lease.account())),
-                        None,
-                    )
-                    .error
-                })?
+                .map_err(|error| map_client_error(error, UpstreamSendState::NotSent, None).error)?
                 .with_middleware_headers(middleware_headers)
                 .with_outbound_middleware(outbound_middleware),
             resources: self.resources.clone(),
@@ -483,7 +470,7 @@ fn cold_live_call_stream(request: ColdLiveCall) -> EventStream {
                 error,
             );
         }
-        let response = match attempt.map_err(|error| map_handshake_attempt_error(error, &active_account, EgressUse::Fixed(dial_proxy(&active_account)), request.context.request_id())) {
+        let response = match attempt.map_err(|error| map_handshake_attempt_error(error, &active_account)) {
             Ok(response) => response,
             Err(mut failure) => {
                 if let Some(observation) = failure.observation.take() {
@@ -516,8 +503,6 @@ fn cold_live_call_stream(request: ColdLiveCall) -> EventStream {
             let mut profile = profile;
             let installation_id = profile.installation_seed.take().map(|_| installation_id);
             let data = LiveState {
-                egress_key: client.egress_key().to_owned(),
-                egress_declared: active_account.egress().declared,
                 model: request.upstream_model.as_str().to_owned(),
                 profile,
                 installation_id,
@@ -595,15 +580,6 @@ impl CodexLiveGateway {
             return Err(LiveGatewayError::new(
                 LiveGatewayErrorKind::Unsupported,
                 "Voice calls require an OpenAI OAuth account.",
-            ));
-        }
-        let proxy = dial_proxy(&account);
-        if (call.record.data.egress_declared || account.egress().declared)
-            && (proxy.is_some_and(OutboundProxy::is_blocked)
-                || account_egress_key(&account, proxy) != call.record.data.egress_key)
-        {
-            return Err(credential_unavailable(
-                "The account connection for this voice call is unavailable.",
             ));
         }
         if !call.matches(&account) {
@@ -757,7 +733,7 @@ impl LiveGateway for CodexLiveGateway {
             let opened = tokio::select! {
                 biased;
                 _ = claim.lost.cancelled() => return Err(unavailable()),
-                result = connect_live_sideband(endpoint, headers, dial_proxy(&account).cloned()) => result,
+                result = connect_live_sideband(endpoint, headers, account.outbound_proxy().cloned()) => result,
             };
             match opened {
                 Ok(sideband) => {

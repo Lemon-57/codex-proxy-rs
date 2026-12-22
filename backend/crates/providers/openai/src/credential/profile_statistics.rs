@@ -305,10 +305,12 @@ impl CodexCredentialProfileService {
                 .image_url
                 .ok_or(CodexProfileAvatarError::Missing)?,
         };
-        let proxy = super::egress::dial_proxy(&account);
-        let http = if proxy.is_some() {
-            crate::transport::client::build_account_http_client(account.id().as_str(), proxy)
-                .map_err(|_| CodexProfileAvatarError::TransportUnavailable)?
+        let http = if account.outbound_proxy().is_some() {
+            crate::transport::client::build_account_http_client(
+                account.id().as_str(),
+                account.outbound_proxy(),
+            )
+            .map_err(|_| CodexProfileAvatarError::TransportUnavailable)?
         } else {
             self.http.clone()
         };

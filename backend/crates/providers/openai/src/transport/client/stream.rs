@@ -4,8 +4,6 @@ use gateway_core::diagnostics::{StreamCapture, TraceContext, diagnostic_json};
 use gateway_core::engine::response_control::InFlightInterruptPolicy;
 
 use std::{
-    borrow::Cow,
-    future::Future,
     io::Write,
     sync::{
         Arc, OnceLock,
@@ -57,13 +55,13 @@ use super::backend::{
     CodexBackendClient, CodexBackendSseStream, CodexBackendStreamingResponse,
     CodexBackendTransport, CodexClientError, CodexClientResult, CodexClientVisibleUpstreamResponse,
     CodexRateLimitUpdates, CodexRequestContext, CodexTransportDecision, CodexTransportMetrics,
-    EgressContinuationLocator, OpenAiUpstreamProtocol, PreparedResponseRoute,
-    PreparedResponseTransport, PreparedWebSocketRoute, UPSTREAM_STREAM_IDLE_TIMEOUT,
-    WebSocketPoolLogContext, X_CODEX_WS_STREAM_REQUEST_START_MS_CLIENT_METADATA_KEY,
-    elapsed_duration_millis, http_version_name, local_http_fallback_decision,
-    log_websocket_pool_decision, merge_preparation_metrics, now_unix_timestamp_millis,
-    project_websocket_request, read_error_response_body, retry_after_seconds,
-    websocket_exchange_error_to_client_error, websocket_origin_key, websocket_success_decision,
+    OpenAiUpstreamProtocol, PreparedResponseRoute, PreparedResponseTransport,
+    PreparedWebSocketRoute, UPSTREAM_STREAM_IDLE_TIMEOUT, WebSocketPoolLogContext,
+    X_CODEX_WS_STREAM_REQUEST_START_MS_CLIENT_METADATA_KEY, elapsed_duration_millis,
+    http_version_name, local_http_fallback_decision, log_websocket_pool_decision,
+    merge_preparation_metrics, now_unix_timestamp_millis, project_websocket_request,
+    read_error_response_body, retry_after_seconds, websocket_exchange_error_to_client_error,
+    websocket_origin_key, websocket_success_decision,
 };
 use super::projection::{BodyProjection, WebSocketProjection};
 
@@ -197,13 +195,7 @@ impl CodexBackendClient {
         );
         let client = self.http_opening_client()?;
         let headers_started_at = Instant::now();
-        let response = self
-            .send_fixed_http_body(async {
-                super::encoding::execute(&client, outbound)
-                    .await
-                    .map_err(CodexClientError::Http)
-            })
-            .await?;
+        let response = super::encoding::execute(&client, outbound).await?;
         let upstream_headers_ms = elapsed_duration_millis(headers_started_at.elapsed());
         let http_version = http_version_name(response.version()).to_string();
         let status = response.status();
@@ -310,42 +302,21 @@ impl CodexBackendClient {
         context: CodexRequestContext<'_>,
         pool_account_id: Option<&str>,
     ) -> CodexClientResult<CodexBackendStreamingResponse> {
-        self.create_response_stream_resolving_egress(request, context, pool_account_id, |_| {
-            Ok(Cow::Borrowed(self))
-        })
-        .await
-    }
-
-    /// 精确续接的出口选择读取同一次 opening 准备生成的逻辑键
-    pub(crate) async fn create_response_stream_resolving_egress<'a>(
-        &'a self,
-        request: &mut CodexResponsesRequest,
-        context: CodexRequestContext<'_>,
-        pool_account_id: Option<&str>,
-        resolve_egress: impl FnOnce(
-            Option<&dyn EgressContinuationLocator>,
-        ) -> CodexClientResult<Cow<'a, Self>>
-        + Send,
-    ) -> CodexClientResult<CodexBackendStreamingResponse> {
-        let (client, prepared) = self
-            .prepare_response_transport(request, context, pool_account_id, resolve_egress)
+        let prepared = self
+            .prepare_response_transport_with_pool_account(request, context, pool_account_id)
             .await?;
-        client
-            .create_response_stream_with_prepared(request, context, prepared)
+        self.create_response_stream_with_prepared(request, context, prepared)
             .await
     }
 
     /// 在发送 payload 前完成 transport 选择和可取消的 WebSocket opening
-    async fn prepare_response_transport<'a>(
-        &'a self,
+    #[doc(hidden)]
+    pub(crate) async fn prepare_response_transport_with_pool_account(
+        &self,
         request: &mut CodexResponsesRequest,
         context: CodexRequestContext<'_>,
         pool_account_id: Option<&str>,
-        resolve_egress: impl FnOnce(
-            Option<&dyn EgressContinuationLocator>,
-        ) -> CodexClientResult<Cow<'a, Self>>
-        + Send,
-    ) -> CodexClientResult<(Cow<'a, Self>, PreparedResponseTransport)> {
+    ) -> CodexClientResult<PreparedResponseTransport> {
         let requirement = transport_requirement(request);
         context.trace.cloned().unwrap_or_default().record(
             "transport.preparing",
@@ -354,17 +325,14 @@ impl CodexBackendClient {
             }),
         );
         if requirement == TransportRequirement::HttpRequired {
-            return Ok((
-                resolve_egress(None)?,
-                PreparedResponseTransport {
-                    requirement,
-                    route: PreparedResponseRoute::Http,
-                    metrics: CodexTransportMetrics {
-                        decision: Some(CodexTransportDecision::HttpRequired),
-                        ..CodexTransportMetrics::default()
-                    },
+            return Ok(PreparedResponseTransport {
+                requirement,
+                route: PreparedResponseRoute::Http,
+                metrics: CodexTransportMetrics {
+                    decision: Some(CodexTransportDecision::HttpRequired),
+                    ..CodexTransportMetrics::default()
                 },
-            ));
+            });
         }
 
         let initial_start_ms = now_unix_timestamp_millis().to_string();
@@ -444,6 +412,8 @@ impl CodexBackendClient {
             websocket_header_pairs(&headers),
             websocket_request,
         );
+        opening.connection.outbound_proxy = self.outbound_proxy.clone();
+        opening.connection.connection_budget = self.connection_budget.clone();
         let (plugin_payload, outbound_profile) = self
             .prepare_websocket_request(&mut opening.connection, websocket_request)
             .await?;
@@ -483,44 +453,25 @@ impl CodexBackendClient {
             &connection_profile,
             opening.connection.headers(),
         );
-        let selected_client = {
-            let locator = self
-                .websocket_pool
-                .as_deref()
-                .zip(pool_key.as_ref())
-                .map(|(pool, key)| pool.scoped_egress_locator(key));
-            resolve_egress(
-                locator
-                    .as_ref()
-                    .map(|locator| locator as &dyn EgressContinuationLocator),
-            )?
-        };
-        let client = selected_client.as_ref();
-        opening.connection.outbound_proxy = client.outbound_proxy.clone();
-        opening.connection.connection_budget = client.connection_budget.clone();
-        let pool_key = pool_key.map(|key| {
-            key.with_egress_key(&client.egress_key)
-                .with_outbound_proxy(client.outbound_proxy.as_ref())
-        });
         let pool_log_context = pool_key.as_ref().map(WebSocketPoolLogContext::from_key);
         let downstream_cancellation = context.response_control.and_then(
             gateway_core::engine::response_control::ResponseControl::connection_cancellation,
         );
         if pool_key.is_none()
             && let (Some(pool), Some(connection_id)) = (
-                &client.websocket_pool,
+                &self.websocket_pool,
                 request.downstream_websocket_connection_id.as_deref(),
             )
         {
             pool.release_downstream_connections(connection_id).await;
         }
-        let pool = client
+        let pool = self
             .websocket_pool
             .as_deref()
             .map(|pool| (pool, pool_key, downstream_cancellation));
         let fast_path_budget = match requirement {
             TransportRequirement::PersistedContinuation | TransportRequirement::NewChain => {
-                Some(client.websocket_pool.as_deref().map_or(
+                Some(self.websocket_pool.as_deref().map_or(
                     Duration::from_millis(DEFAULT_FAST_PATH_BUDGET_MS),
                     CodexWebSocketPool::fast_path_budget,
                 ))
@@ -532,7 +483,7 @@ impl CodexBackendClient {
             TransportRequirement::HttpRequired => None,
         };
         let prepare_started_at = Instant::now();
-        let opening_origin_key = client.outbound_middleware.as_ref().map(|_| {
+        let opening_origin_key = self.outbound_middleware.as_ref().map(|_| {
             format!(
                 "{}\0{}",
                 websocket_origin_key(
@@ -542,19 +493,19 @@ impl CodexBackendClient {
                         .replacen("wss://", "https://", 1)
                         .replacen("ws://", "http://", 1)
                 ),
-                client.egress_key
+                self.egress_key
             )
         });
         let mut prepared = prepare_response_create_request_with_pool(
             &opening,
             pool,
-            &client.websocket_origin_breaker,
+            &self.websocket_origin_breaker,
             opening_origin_key
                 .as_deref()
-                .unwrap_or(&client.websocket_origin_key),
+                .unwrap_or(&self.websocket_origin_key),
             fast_path_budget,
             requirement.requires_websocket(),
-            client.websocket_pool.as_deref().map_or(
+            self.websocket_pool.as_deref().map_or(
                 Some(DEFAULT_STREAM_IDLE_TIMEOUT),
                 CodexWebSocketPool::stream_idle_timeout,
             ),
@@ -608,19 +559,16 @@ impl CodexBackendClient {
                         "waitMs": wait_ms, "preconnectContinues": pool_log_context.is_some(),
                     }),
                 );
-                return Ok((
-                    selected_client,
-                    PreparedResponseTransport {
-                        requirement,
-                        route: PreparedResponseRoute::Http,
-                        metrics: CodexTransportMetrics {
-                            decision: Some(decision),
-                            ws_connect_ms: None,
-                            transport_decision_wait_ms: Some(wait_ms),
-                            ..CodexTransportMetrics::default()
-                        },
+                return Ok(PreparedResponseTransport {
+                    requirement,
+                    route: PreparedResponseRoute::Http,
+                    metrics: CodexTransportMetrics {
+                        decision: Some(decision),
+                        ws_connect_ms: None,
+                        transport_decision_wait_ms: Some(wait_ms),
+                        ..CodexTransportMetrics::default()
                     },
-                ));
+                });
             }
             Err(error)
                 if requirement.allows_pre_send_http_fallback()
@@ -635,19 +583,16 @@ impl CodexBackendClient {
                         "detail": diagnostic_json(&serde_json::json!({"message": error.to_string()})),
                     }),
                 );
-                return Ok((
-                    selected_client,
-                    PreparedResponseTransport {
-                        requirement,
-                        route: PreparedResponseRoute::Http,
-                        metrics: CodexTransportMetrics {
-                            decision: Some(decision),
-                            ws_connect_ms: None,
-                            transport_decision_wait_ms: Some(wait_ms),
-                            ..CodexTransportMetrics::default()
-                        },
+                return Ok(PreparedResponseTransport {
+                    requirement,
+                    route: PreparedResponseRoute::Http,
+                    metrics: CodexTransportMetrics {
+                        decision: Some(decision),
+                        ws_connect_ms: None,
+                        transport_decision_wait_ms: Some(wait_ms),
+                        ..CodexTransportMetrics::default()
                     },
-                ));
+                });
             }
             Err(error) => return Err(websocket_exchange_error_to_client_error(error)),
         };
@@ -701,14 +646,11 @@ impl CodexBackendClient {
                     "payloadBytes": websocket_create.payload_text().len(),
                 }),
             );
-            return Ok((
-                selected_client,
-                PreparedResponseTransport {
-                    requirement,
-                    route: PreparedResponseRoute::Http,
-                    metrics,
-                },
-            ));
+            return Ok(PreparedResponseTransport {
+                requirement,
+                route: PreparedResponseRoute::Http,
+                metrics,
+            });
         }
         let decision = websocket_success_decision(requirement, &prepared);
         context.trace.cloned().unwrap_or_default().record(
@@ -736,17 +678,14 @@ impl CodexBackendClient {
             pool_log_context.as_ref(),
             prepared.pool_decision(),
         );
-        Ok((
-            selected_client,
-            PreparedResponseTransport {
-                requirement,
-                route: PreparedResponseRoute::WebSocket(Box::new(PreparedWebSocketRoute {
-                    request: websocket_create,
-                    prepared,
-                })),
-                metrics,
-            },
-        ))
+        Ok(PreparedResponseTransport {
+            requirement,
+            route: PreparedResponseRoute::WebSocket(Box::new(PreparedWebSocketRoute {
+                request: websocket_create,
+                prepared,
+            })),
+            metrics,
+        })
     }
 
     async fn http_stream_with_metrics(
@@ -762,7 +701,8 @@ impl CodexBackendClient {
         Ok(response)
     }
 
-    async fn create_response_stream_with_prepared(
+    #[doc(hidden)]
+    pub(crate) async fn create_response_stream_with_prepared(
         &self,
         request: &mut CodexResponsesRequest,
         context: CodexRequestContext<'_>,
@@ -807,7 +747,6 @@ impl CodexBackendClient {
                     request.generate(),
                     prepared,
                     control,
-                    self.egress_send_marker(),
                     context
                         .trace
                         .cloned()
@@ -900,6 +839,8 @@ impl CodexBackendClient {
             .as_deref()
             .or(request.previous_response_id())?;
         let mut key = CodexWebSocketPoolKey::new(&self.base_url, account_id, conversation_id)
+            .with_egress_key(&self.egress_key)
+            .with_outbound_proxy(self.outbound_proxy.as_ref())
             .with_connection_profile(connection_profile)
             .with_response_exclusions(opening_headers)
             .with_fedramp_routing(self.fedramp_routing)
@@ -909,25 +850,6 @@ impl CodexBackendClient {
             key = key.with_downstream_connection_id(connection_id);
         }
         Some(key)
-    }
-
-    /// 池级定位器只查询下游续接状态，精确 owner 查询需要本轮完整逻辑键
-    pub(crate) fn downstream_state_locator(&self) -> Option<&dyn EgressContinuationLocator> {
-        self.websocket_pool
-            .as_deref()
-            .map(|pool| pool as &dyn EgressContinuationLocator)
-    }
-
-    /// 保留可克隆的固定字节正文，使 HTTP client 能恢复 HTTP/2 的协议级拒收
-    /// 交付时保守置位只用于出口钉住，最后一次拨号失败不能证明此前未写入
-    pub(crate) async fn send_fixed_http_body<T>(
-        &self,
-        request: impl Future<Output = CodexClientResult<T>>,
-    ) -> CodexClientResult<T> {
-        if let Some(marker) = self.egress_send_marker() {
-            marker.mark();
-        }
-        request.await
     }
 }
 

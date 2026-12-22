@@ -12,16 +12,6 @@ pub struct ProxyEndpoint {
 }
 
 impl ProxyEndpoint {
-    #[must_use]
-    pub fn host(&self) -> &str {
-        &self.host
-    }
-
-    #[must_use]
-    pub const fn port(&self) -> u16 {
-        self.port
-    }
-
     pub(crate) fn new(host: &str, port: u16) -> Self {
         Self {
             host: host.to_ascii_lowercase(),

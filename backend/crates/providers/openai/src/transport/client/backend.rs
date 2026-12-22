@@ -4,17 +4,13 @@ use std::{
     collections::HashMap,
     fmt,
     pin::Pin,
-    sync::{
-        Arc, LazyLock, Mutex, OnceLock,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::{Arc, Mutex, OnceLock},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use crate::profile::CodexWireProfileState;
 use bytes::Bytes;
 use futures::{Stream, StreamExt};
-use gateway_core::account::{OutboundProxy, ProviderAccount};
 use gateway_core::engine::middleware::MiddlewareHeader;
 use gateway_protocol::openai::{
     WS_REQUEST_HEADER_RESPONSES_LITE_CLIENT_METADATA_KEY, events::retry_after_seconds_from_body,
@@ -63,19 +59,16 @@ pub fn build_reqwest_client() -> Result<Client, CustomCaError> {
 
 pub fn build_account_http_client(
     account_id: &str,
-    proxy: Option<&OutboundProxy>,
+    proxy: Option<&gateway_core::account::OutboundProxy>,
 ) -> Result<Client, CustomCaError> {
     build_account_http_client_with_timeout(account_id, proxy, UPSTREAM_CONNECT_TIMEOUT)
 }
 
 pub(in crate::transport) fn build_account_http_client_with_timeout(
     account_id: &str,
-    proxy: Option<&OutboundProxy>,
+    proxy: Option<&gateway_core::account::OutboundProxy>,
     timeout: Duration,
 ) -> Result<Client, CustomCaError> {
-    if proxy.is_some_and(OutboundProxy::is_blocked) {
-        return Err(CustomCaError::EgressPrimaryBlocked);
-    }
     super::super::tls::ensure_rustls_provider();
     let cache_key = (
         custom_ca_env_cache_key(),
@@ -113,7 +106,7 @@ pub(in crate::transport) fn build_account_http_client_with_timeout(
     Ok(clients.entry(cache_key).or_insert(client).clone())
 }
 
-fn egress_key(account_id: &str, proxy: Option<&OutboundProxy>) -> String {
+fn egress_key(account_id: &str, proxy: Option<&gateway_core::account::OutboundProxy>) -> String {
     use sha2::{Digest, Sha256};
     let mut hash = Sha256::new();
     hash.update(account_id.as_bytes());
@@ -124,75 +117,6 @@ fn egress_key(account_id: &str, proxy: Option<&OutboundProxy>) -> String {
             .as_bytes(),
     );
     hex::encode(hash.finalize())
-}
-
-/// 连接池与精确续接查询共用的账号出口身份
-#[must_use]
-pub fn account_egress_key(account: &ProviderAccount, proxy: Option<&OutboundProxy>) -> String {
-    let mut key = egress_key(account.id().as_str(), proxy);
-    if account.authentication_kind() == crate::CODEX_AUTHENTICATION_KIND_API_KEY {
-        key.push_str(&format!(":revision:{}", account.revision().get()));
-    } else {
-        key.push_str(&crate::request_identity::oauth_identity_key(account));
-    }
-    key
-}
-
-/// 拨号专用的主出口投影，保留模型和持久化读取的主出口原值
-#[must_use]
-pub fn dial_proxy(account: &ProviderAccount) -> Option<&OutboundProxy> {
-    static BLOCKED: LazyLock<OutboundProxy> = LazyLock::new(OutboundProxy::blocked);
-    if account.egress_blocked() {
-        Some(&BLOCKED)
-    } else {
-        account.outbound_proxy()
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum EgressContinuationState {
-    Live,
-    Lost,
-}
-
-/// 精确续接使用绑定到当前逻辑连接身份的查询，匹配时只忽略出口维度
-pub trait EgressContinuationLocator: Send + Sync {
-    fn continuation_owner(
-        &self,
-        account_id: &str,
-        response_id: &str,
-    ) -> Option<(String, EgressContinuationState)>;
-
-    fn downstream_has_continuation_state(&self, account_id: &str, downstream_id: &str) -> bool;
-}
-
-/// 一份出口分配在 attempt 内累计的发送事实
-/// 传输层只能置位，读取和归属判断留给出口规划，避免误把已发送请求改钉到其他出口
-#[derive(Clone, Default)]
-pub struct EgressSendMarker(Arc<AtomicBool>);
-
-impl EgressSendMarker {
-    /// 请求字节可能已离开本进程时置位，之后不会清零
-    pub fn mark(&self) {
-        self.0.store(true, Ordering::Release);
-    }
-
-    pub(crate) fn is_marked(&self) -> bool {
-        self.0.load(Ordering::Acquire)
-    }
-
-    pub(crate) fn is_same(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.0, &other.0)
-    }
-}
-
-impl fmt::Debug for EgressSendMarker {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_tuple("EgressSendMarker")
-            .field(&self.is_marked())
-            .finish()
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -819,9 +743,8 @@ pub struct CodexBackendClient {
     pub(in crate::transport) websocket_pool: Option<Arc<CodexWebSocketPool>>,
     pub(in crate::transport) websocket_origin_breaker: WebSocketOriginBreaker,
     pub(in crate::transport) websocket_origin_key: String,
-    pub(in crate::transport) outbound_proxy: Option<OutboundProxy>,
+    pub(in crate::transport) outbound_proxy: Option<gateway_core::account::OutboundProxy>,
     pub(in crate::transport) egress_key: String,
-    egress_send_marker: Option<EgressSendMarker>,
     pub(in crate::transport) middleware_headers: Vec<MiddlewareHeader>,
     pub(in crate::transport) outbound_middleware:
         Option<gateway_core::engine::middleware::outbound::Pipeline>,
@@ -856,7 +779,6 @@ impl CodexBackendClient {
             websocket_origin_key: websocket_origin_key(&base_url),
             outbound_proxy: None,
             egress_key: String::new(),
-            egress_send_marker: None,
             middleware_headers: Vec::new(),
             outbound_middleware: None,
             base_url,
@@ -1011,45 +933,34 @@ impl CodexBackendClient {
         client
     }
 
-    pub fn for_account(&self, account: &ProviderAccount) -> Result<Self, CodexClientError> {
-        self.for_account_proxy(account, dial_proxy(account), None)
-    }
-
-    pub(crate) fn for_account_proxy(
+    pub fn for_account(
         &self,
-        account: &ProviderAccount,
-        proxy: Option<&OutboundProxy>,
-        egress_send_marker: Option<EgressSendMarker>,
+        account: &gateway_core::account::ProviderAccount,
     ) -> Result<Self, CodexClientError> {
-        if account.egress_blocked() || (proxy.is_none() && account.egress().declared) {
-            return Err(CustomCaError::EgressPrimaryBlocked.into());
-        }
         let mut client = self.clone();
         client.fedramp_routing = false;
-        client.outbound_proxy = proxy.cloned();
-        client.egress_key = account_egress_key(account, proxy);
-        client.egress_send_marker = egress_send_marker;
+        client.outbound_proxy = account.outbound_proxy().cloned();
+        client.egress_key = egress_key(account.id().as_str(), account.outbound_proxy());
+        if account.authentication_kind() == crate::CODEX_AUTHENTICATION_KIND_API_KEY {
+            client
+                .egress_key
+                .push_str(&format!(":revision:{}", account.revision().get()));
+        } else {
+            client
+                .egress_key
+                .push_str(&crate::request_identity::oauth_identity_key(account));
+        }
         client.websocket_origin_key = format!(
             "{}:{}",
             websocket_origin_key(&self.base_url),
             client.egress_key
         );
-        client.client = if proxy.is_some() {
-            build_account_http_client(account.id().as_str(), proxy)?
+        client.client = if account.outbound_proxy().is_some() {
+            build_account_http_client(account.id().as_str(), account.outbound_proxy())?
         } else {
             self.default_client.clone()
         };
         Ok(client)
-    }
-
-    pub(crate) fn egress_key(&self) -> &str {
-        &self.egress_key
-    }
-
-    /// 在同一 attempt 内共享累计发送事实，包括 WebSocket 回落到 HTTP
-    #[must_use]
-    pub const fn egress_send_marker(&self) -> Option<&EgressSendMarker> {
-        self.egress_send_marker.as_ref()
     }
 }
 

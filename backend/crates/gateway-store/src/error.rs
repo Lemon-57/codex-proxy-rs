@@ -1,6 +1,6 @@
 //! Store 的基础设施错误分类、来源保留与领域端口映射
 
-use gateway_admin::ports::store::{AdminStoreError, AdminStoreErrorKind, EgressRejection};
+use gateway_admin::ports::store::{AdminStoreError, AdminStoreErrorKind};
 
 /// 发生错误的基础设施边界
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -15,7 +15,6 @@ pub enum ConflictKind {
     StaleRevision,
     DuplicateName,
     InvalidTransition,
-    EgressEndpointReserved,
 }
 
 /// Store adapter 的稳定错误边界
@@ -111,16 +110,6 @@ impl StoreError {
 
 pub type StoreResult<T> = Result<T, StoreError>;
 pub(crate) fn admin_store_error(resource: &'static str, error: StoreError) -> AdminStoreError {
-    if matches!(
-        error,
-        StoreError::Conflict {
-            kind: ConflictKind::EgressEndpointReserved,
-            ..
-        }
-    ) {
-        return AdminStoreError::egress(resource, EgressRejection::EndpointReserved)
-            .with_source(error);
-    }
     AdminStoreError::new(error.admin_kind(), resource, "store operation failed").with_source(error)
 }
 

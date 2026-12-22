@@ -14,9 +14,6 @@ pub(super) fn map_store_error(error: AdminStoreError, resource: &'static str) ->
         AdminStoreErrorKind::Conflict => (AdminErrorKind::Conflict, "当前资源状态不允许此操作"),
         AdminStoreErrorKind::Unavailable => (AdminErrorKind::Unavailable, "存储服务暂不可用"),
     };
-    let message = error
-        .egress_rejection()
-        .map_or(message, |rejection| rejection.code());
     AdminError::new(kind, message).with_source(OperationFailure {
         operation: resource,
         source: error.into(),

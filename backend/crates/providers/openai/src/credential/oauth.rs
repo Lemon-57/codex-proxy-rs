@@ -559,7 +559,7 @@ impl CodexOAuthAdminService {
         let proxy = current
             .as_ref()
             .map_or(pending.mutation.outbound_proxy(), |current| {
-                super::egress::dial_proxy(&current.account)
+                current.account.outbound_proxy()
             });
         let (code, callback_state) = callback_parts(callback_url)?;
         if !constant_time_equal(

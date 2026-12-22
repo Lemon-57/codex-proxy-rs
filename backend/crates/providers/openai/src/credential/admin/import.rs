@@ -32,16 +32,6 @@ impl CodexCredentialAdminService {
         default_proxy: Option<&gateway_core::account::OutboundProxy>,
     ) -> Result<PreparedCodexAccountImport, CodexCredentialAdminError> {
         let candidates = parse_import_document(&payload, default_proxy)?;
-        // 换取令牌和 whoami 都会经导入代理出站，落在附加出口保留段时须在拨号前拒绝
-        if candidates.iter().any(|candidate| {
-            candidate
-                .outbound_proxy
-                .as_ref()
-                .and_then(gateway_admin::ports::store::reserved_egress_port)
-                .is_some()
-        }) {
-            return Err(CodexCredentialAdminError::EgressEndpointReserved);
-        }
         let mut accounts = Vec::with_capacity(candidates.len());
         for candidate in candidates {
             let mut prepared = match candidate.authentication {

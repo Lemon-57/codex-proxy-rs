@@ -2,7 +2,6 @@
 
 use std::fmt;
 use std::num::{NonZeroU16, NonZeroU32, NonZeroU64};
-use std::sync::{Arc, LazyLock};
 use std::time::{Duration, SystemTime};
 
 use serde_json::{Map, Value};
@@ -933,7 +932,6 @@ pub struct ProviderAccount {
     next_refresh_at: Option<SystemTime>,
     has_refresh_token: bool,
     outbound_proxy: Option<super::OutboundProxy>,
-    egress: Option<super::EgressGroup>,
     request_location: Option<super::RequestLocation>,
 }
 
@@ -976,7 +974,6 @@ impl ProviderAccount {
             next_refresh_at: None,
             has_refresh_token: false,
             outbound_proxy: None,
-            egress: None,
             request_location: None,
         }
     }
@@ -1072,30 +1069,6 @@ impl ProviderAccount {
     #[must_use]
     pub const fn outbound_proxy(&self) -> Option<&super::OutboundProxy> {
         self.outbound_proxy.as_ref()
-    }
-
-    #[must_use]
-    pub fn with_egress(mut self, mut egress: super::EgressGroup) -> Self {
-        egress.declared |= !egress.members.is_empty();
-        if !egress
-            .members
-            .is_sorted_by_key(super::EgressMember::position)
-        {
-            Arc::make_mut(&mut egress.members).sort_by_key(super::EgressMember::position);
-        }
-        self.egress = egress.declared.then_some(egress);
-        self
-    }
-
-    #[must_use]
-    pub fn egress(&self) -> &super::EgressGroup {
-        static EMPTY: LazyLock<super::EgressGroup> = LazyLock::new(super::EgressGroup::default);
-        self.egress.as_ref().unwrap_or_else(|| &EMPTY)
-    }
-
-    #[must_use]
-    pub const fn egress_blocked(&self) -> bool {
-        matches!(&self.egress, Some(egress) if egress.declared) && self.outbound_proxy().is_none()
     }
 
     #[must_use]

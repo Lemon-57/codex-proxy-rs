@@ -20,8 +20,6 @@ use tokio::sync::Notify;
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 use uuid::Uuid;
 
-use crate::transport::client::{EgressContinuationLocator, EgressContinuationState};
-
 use self::state::{
     WebSocketPoolConnecting, WebSocketPoolSlot, WebSocketPoolState, close_pooled_connection,
     close_pooled_connections, idle_connection_loss,
@@ -56,49 +54,6 @@ pub struct CodexWebSocketPool {
     maintenance_started: Arc<AtomicBool>,
     proxy_capacities: Arc<Mutex<HashMap<String, Weak<ProxyCapacity>>>>,
     capacity_changed: Arc<Notify>,
-}
-
-impl EgressContinuationLocator for CodexWebSocketPool {
-    fn continuation_owner(
-        &self,
-        _account_id: &str,
-        _response_id: &str,
-    ) -> Option<(String, EgressContinuationState)> {
-        // 缺少本轮逻辑键时只能查询下游是否持有连接状态
-        None
-    }
-
-    fn downstream_has_continuation_state(&self, account_id: &str, downstream_id: &str) -> bool {
-        self.lock_state()
-            .downstream_has_continuation_state(account_id, downstream_id)
-    }
-}
-
-struct ScopedEgressContinuationLocator<'a> {
-    pool: &'a CodexWebSocketPool,
-    key: &'a CodexWebSocketPoolKey,
-}
-
-impl EgressContinuationLocator for ScopedEgressContinuationLocator<'_> {
-    fn continuation_owner(
-        &self,
-        account_id: &str,
-        response_id: &str,
-    ) -> Option<(String, EgressContinuationState)> {
-        if self.key.account_id() != account_id {
-            return None;
-        }
-        self.pool.lock_state().continuation_owner(
-            self.key,
-            response_id,
-            tokio::time::Instant::now(),
-        )
-    }
-
-    fn downstream_has_continuation_state(&self, account_id: &str, downstream_id: &str) -> bool {
-        self.pool
-            .downstream_has_continuation_state(account_id, downstream_id)
-    }
 }
 
 impl Default for CodexWebSocketPool {
@@ -145,14 +100,6 @@ impl From<gateway_core::settings::OpenAiWebSocketPoolSettings> for CodexWebSocke
 }
 
 impl CodexWebSocketPool {
-    /// 绑定本轮逻辑键，定位续接出口时保留 `acquire` 的其余身份边界
-    pub fn scoped_egress_locator<'a>(
-        &'a self,
-        key: &'a CodexWebSocketPoolKey,
-    ) -> impl EgressContinuationLocator + 'a {
-        ScopedEgressContinuationLocator { pool: self, key }
-    }
-
     /// 使用指定连接总寿命构造连接池，不启动定时清理
     pub fn new(max_age: Duration) -> Self {
         Self::with_config(CodexWebSocketPoolConfig {

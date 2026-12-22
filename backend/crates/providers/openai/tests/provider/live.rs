@@ -6,8 +6,7 @@ use std::sync::Arc;
 use bytes::Bytes;
 use futures::{StreamExt, future::BoxFuture};
 use gateway_core::account::{
-    AccountModelAccess, AccountModelAccessMode, EgressMember, FastMode, ProviderAccountId,
-    ProviderAccountStore,
+    AccountModelAccess, AccountModelAccessMode, FastMode, ProviderAccountId, ProviderAccountStore,
 };
 use gateway_core::engine::middleware::{
     MiddlewareContext, MiddlewareError, MiddlewareHeader, MiddlewareNext, MiddlewarePlan,
@@ -15,9 +14,7 @@ use gateway_core::engine::middleware::{
 };
 use gateway_core::engine::provider::{Provider, ProviderRequest};
 use gateway_core::lifecycle::CancellationToken;
-use gateway_core::live::{
-    LiveGatewayErrorKind, LiveHangupRequest, LiveSidebandRequest, LiveSidebandStyle,
-};
+use gateway_core::live::{LiveGatewayErrorKind, LiveSidebandRequest, LiveSidebandStyle};
 use gateway_core::operation::{Operation, ProviderHttpMethod, ProviderHttpRequest, RawHttpPayload};
 use gateway_core::policy::ClientApiKeyId;
 use gateway_core::routing::{
@@ -25,14 +22,12 @@ use gateway_core::routing::{
     RuntimeAccount, RuntimeAccountDirectory, RuntimeSnapshot, UpstreamModelId,
 };
 use serde_json::json;
-use tokio::{io::AsyncWriteExt, net::TcpListener, time::timeout};
 use wiremock::{
     Mock, MockServer, ResponseTemplate,
     matchers::{method, path},
 };
 
 use super::contract::{context, context_with_middleware, create_account, provider_with_base_url};
-use super::support::{WAIT, assert_no_dial, proxy_at, set_egress_members};
 use crate::support::{MemoryAccountStore, MemorySessionAffinity};
 
 const MODEL: &str = "gpt-live-1-codex";
@@ -393,192 +388,6 @@ async fn live_proxy_failures_return_actionable_errors_and_release_the_call_claim
     assert!(!error.message().contains("api.openai.com"));
     assert!(error.body().is_none());
     proxy_task.await.unwrap();
-}
-
-#[tokio::test]
-async fn live_bootstrap_skips_a_grouped_account_without_a_primary_before_dialing() {
-    let store = Arc::new(MemoryAccountStore::default());
-    create_account(&store, ACCOUNT).await;
-    let origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let primary = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let member = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    store.set_egress(ACCOUNT, Some(proxy_at(primary.local_addr().unwrap())), None);
-    set_egress_members(
-        &store,
-        ACCOUNT,
-        [EgressMember::new(1, proxy_at(member.local_addr().unwrap()))],
-    )
-    .await;
-    // 主出口被移除后有组账号进入阻断，选号阶段即排除该号，Live 引导不会改走直连或成员
-    store.set_egress(ACCOUNT, None, None);
-    let provider = crate::admin::initialized_test_provider(
-        store.clone(),
-        format!("http://{}", origin.local_addr().unwrap()),
-    )
-    .await;
-    let result = provider
-        .execute(
-            live_request(),
-            context("req_live_blocked_primary", CancellationToken::new()),
-        )
-        .await;
-    let error = match result {
-        Err(error) => error,
-        Ok(mut stream) => timeout(WAIT, async {
-            loop {
-                match stream.next().await {
-                    Some(Err(error)) => break error,
-                    Some(Ok(_)) => {}
-                    None => panic!("a blocked primary must fail the Live bootstrap"),
-                }
-            }
-        })
-        .await
-        .unwrap(),
-    };
-    assert_eq!(
-        error.kind(),
-        gateway_core::error::ProviderErrorKind::NoEligibleAccount
-    );
-    assert_eq!(
-        error.send_state(),
-        gateway_core::upstream::UpstreamSendState::NotSent
-    );
-    assert!(error.unreachable_proxy().is_none());
-    assert_no_dial(&primary).await;
-    assert_no_dial(&member).await;
-    assert_no_dial(&origin).await;
-}
-
-#[tokio::test]
-async fn live_rechecks_the_primary_egress_before_sideband_and_hangup() {
-    #[derive(Clone, Copy)]
-    enum Change {
-        Replaced,
-        Blocked,
-        Joined,
-    }
-
-    for change in [Change::Replaced, Change::Blocked, Change::Joined] {
-        let store = Arc::new(MemoryAccountStore::default());
-        create_account(&store, ACCOUNT).await;
-        let origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let primary = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let replacement = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let member = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let member_proxy = proxy_at(member.local_addr().unwrap());
-        store.set_egress(ACCOUNT, Some(proxy_at(primary.local_addr().unwrap())), None);
-        if !matches!(change, Change::Joined) {
-            set_egress_members(
-                &store,
-                ACCOUNT,
-                [EgressMember::new(1, member_proxy.clone())],
-            )
-            .await;
-        }
-        let origin_address = origin.local_addr().unwrap();
-        let provider = crate::admin::initialized_test_provider(
-            store.clone(),
-            format!("http://{origin_address}"),
-        )
-        .await;
-        let mut bootstrap = provider
-            .clone()
-            .execute(
-                live_request(),
-                context("req_live_primary_recheck", CancellationToken::new()),
-            )
-            .await
-            .unwrap();
-        timeout(WAIT, async {
-            tokio::join!(async {
-                while let Some(event) = bootstrap.next().await {
-                    event.expect("create call on the primary proxy");
-                }
-            }, async {
-                let (mut socket, _) = primary.accept().await.unwrap();
-                let request = crate::transport::read_http_request_with_body(&mut socket).await;
-                assert!(request.starts_with(format!("POST http://{origin_address}/codex/realtime/calls?").as_bytes()));
-                socket.write_all(
-                    format!("HTTP/1.1 201 Created\r\nLocation: /v1/live/{CALL}\r\nContent-Length: 5\r\nConnection: close\r\n\r\nv=0\r\n").as_bytes(),
-                ).await.unwrap();
-            });
-        }).await.unwrap();
-        drop(bootstrap);
-
-        match change {
-            Change::Replaced => store.set_egress(
-                ACCOUNT,
-                Some(proxy_at(replacement.local_addr().unwrap())),
-                None,
-            ),
-            Change::Blocked => store.set_egress(ACCOUNT, None, None),
-            Change::Joined => {
-                set_egress_members(&store, ACCOUNT, [EgressMember::new(1, member_proxy)]).await;
-            }
-        }
-        let gateway = provider.live_gateway().unwrap();
-        let key = ClientApiKeyId::new("key_openai_contract").unwrap();
-        let allowed = scope(AccountModelAccess::default());
-        let follow_up = async {
-            let sideband = gateway
-                .open_sideband(LiveSidebandRequest {
-                    session_affinity_ttl: std::time::Duration::from_hours(24),
-                    call_id: CALL,
-                    client_api_key_id: &key,
-                    account_scope: &allowed,
-                    style: LiveSidebandStyle::Live,
-                    protocol_headers: Vec::new(),
-                    subprotocols: Vec::new(),
-                })
-                .await
-                .unwrap_err();
-            let hangup = gateway
-                .hangup(LiveHangupRequest {
-                    call_id: CALL,
-                    client_api_key_id: &key,
-                    content_type: None,
-                    body: Bytes::new(),
-                    protocol_headers: Vec::new(),
-                })
-                .await
-                .unwrap_err();
-            [sideband, hangup]
-        };
-        if matches!(change, Change::Joined) {
-            // 模拟代理拒绝 CONNECT，验证加入组后两条路径仍可拨原主出口
-            let accept_connects = async {
-                for _ in 0..2 {
-                    let (mut socket, _) = primary.accept().await.unwrap();
-                    assert!(
-                        read_live_head(&mut socket)
-                            .await
-                            .starts_with("CONNECT api.openai.com:443 ")
-                    );
-                    socket.write_all(b"HTTP/1.1 407 Proxy Authentication Required\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await.unwrap();
-                }
-            };
-            let (errors, ()) = timeout(WAIT, async { tokio::join!(follow_up, accept_connects) })
-                .await
-                .unwrap();
-            assert!(
-                errors
-                    .iter()
-                    .all(|error| error.kind() == LiveGatewayErrorKind::UpstreamUnavailable)
-            );
-        } else {
-            let errors = timeout(WAIT, follow_up).await.unwrap();
-            assert!(
-                errors
-                    .iter()
-                    .all(|error| error.kind() == LiveGatewayErrorKind::CredentialUnavailable)
-            );
-            assert_no_dial(&primary).await;
-        }
-        assert_no_dial(&replacement).await;
-        assert_no_dial(&member).await;
-        assert_no_dial(&origin).await;
-    }
 }
 
 #[tokio::test]

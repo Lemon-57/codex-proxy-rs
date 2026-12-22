@@ -1,7 +1,6 @@
 //! Codex 明文 credential JSON 的 schema 校验与日志脱敏边界
 
 use super::api_key::ApiKeyAuthentication;
-use super::egress::EgressAssignment;
 use crate::transport::{CodexBackendClient, CodexClientResult};
 use gateway_admin::model::credential_file::CREDENTIAL_SCHEMA_VERSION;
 use gateway_core::account::{PlaintextCredential, ProviderAccount};
@@ -75,24 +74,11 @@ impl CodexRuntimeAuthentication {
         client: &CodexBackendClient,
         account: &ProviderAccount,
     ) -> CodexClientResult<CodexBackendClient> {
-        Ok(self.with_model_route(client.for_account(account)?))
-    }
-
-    pub(crate) fn model_client_for_egress(
-        &self,
-        client: &CodexBackendClient,
-        account: &ProviderAccount,
-        assignment: &EgressAssignment,
-    ) -> CodexClientResult<CodexBackendClient> {
-        Ok(self.with_model_route(client.for_account_egress(account, assignment)?))
-    }
-
-    /// 连接池定位使用相同的协议与路由身份，此时可以没有账号级 HTTP client
-    pub(crate) fn with_model_route(&self, client: CodexBackendClient) -> CodexBackendClient {
-        match self {
+        let client = client.for_account(account)?;
+        Ok(match self {
             Self::ApiKey(auth) => client.with_responses_api_base_url(&auth.configuration.base_url),
             Self::OAuth(secret) => client.with_fedramp_routing(secret.has_fedramp_routing_claim()),
-        }
+        })
     }
 
     pub fn authorization_header(&self) -> Result<SecretString, CodexCredentialDataError> {

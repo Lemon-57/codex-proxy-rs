@@ -81,19 +81,6 @@ impl CodexWebSocketPool {
 }
 
 impl WebSocketPoolState {
-    pub(super) fn downstream_has_continuation_state(
-        &self,
-        account_id: &str,
-        downstream_id: &str,
-    ) -> bool {
-        !downstream_id.is_empty()
-            && self.slots.iter().any(|(key, slot)| {
-                key.account_id() == account_id
-                    && key.downstream_connection_id == downstream_id
-                    && slot.latest_response_id().is_some()
-            })
-    }
-
     pub(super) fn has_downstream_binding(&self, key: &CodexWebSocketPoolKey) -> bool {
         self.downstream_connections
             .get(&key.downstream_connection_id)

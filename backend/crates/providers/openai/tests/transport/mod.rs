@@ -53,7 +53,6 @@ mod catalog;
 mod client;
 mod connection;
 mod diagnostics;
-mod egress_continuation;
 mod endpoints;
 mod headers;
 mod http_client;

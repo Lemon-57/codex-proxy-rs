@@ -166,10 +166,7 @@ impl CodexCredentialAdminService {
             }
             ExistingRefresh::Replacement(_) => self
                 .refresher
-                .refresh_with_proxy(
-                    refresh_token,
-                    crate::credential::egress::dial_proxy(&current.account),
-                )
+                .refresh_with_proxy(refresh_token, current.account.outbound_proxy())
                 .await
                 .map_err(map_supplied_refresh_failure)?,
         };

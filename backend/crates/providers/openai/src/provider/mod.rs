@@ -18,7 +18,7 @@ use gateway_core::engine::provider::{
 };
 use gateway_core::engine::upstream_adapter::UpstreamAdapterSelection;
 use gateway_core::engine::{
-    AttemptContext, AttemptTransport, ClientReplayTrigger, ContinuationAttempt, ModelRequestId,
+    AttemptContext, AttemptTransport, ClientReplayTrigger, ContinuationAttempt,
 };
 use gateway_core::error::{
     ClientVisibleUpstreamError, ClientVisibleUpstreamResponse, ContinuationFailure,
@@ -30,6 +30,7 @@ use gateway_core::event::{
     ProviderResponseMetadata, ProviderResponseObservation, ProviderResponseTimings, ResponseMeta,
     UpstreamHttpVersion, WebSocketPoolKind,
 };
+use gateway_core::lifecycle::CancellationToken;
 use gateway_core::operation::{
     CapabilityRequirements, GenerateRequest, ImageRequest, ImageRequestKind, Operation,
     OperationKind, ProviderSessionState, StandaloneSearchRequest,
@@ -55,10 +56,6 @@ use url::Url;
 use uuid::Uuid;
 
 use crate::billing::normalize_service_tier;
-use crate::credential::egress::{
-    EgressAssignment, EgressContinuationLocator, EgressHints, EgressPlanner, EgressStickyKey,
-    EgressUse, dial_proxy,
-};
 use crate::credential::{
     CodexAccountFailure, CodexCredentialCatalogService, CodexCredentialLease,
     CodexCredentialQuotaService, CodexCredentialRefreshOutcome, CodexCredentialRefreshService,
@@ -236,66 +233,6 @@ struct SelectedGenerate {
     account_selection_wait_ms: u64,
     frozen_requirements: CapabilityRequirements,
     direct_model: bool,
-    session_affinity_hash: Option<String>,
-}
-
-fn egress_sticky_key<'a>(
-    downstream_id: Option<&'a str>,
-    affinity_hash: Option<&'a str>,
-) -> Option<EgressStickyKey<'a>> {
-    downstream_id
-        .map(EgressStickyKey::DownstreamWebSocket)
-        .or_else(|| affinity_hash.map(EgressStickyKey::SessionAffinity))
-}
-
-fn select_attempt_egress<'a>(
-    lease: &'a CodexCredentialLease,
-    attempt: &AttemptContext,
-    sticky_key: Option<EgressStickyKey<'_>>,
-    exact_response_id: Option<&str>,
-    locator: Option<&dyn EgressContinuationLocator>,
-) -> Result<&'a EgressAssignment, Box<ProviderError>> {
-    let hints = EgressHints {
-        request_id: attempt.request_id(),
-        sticky_key,
-        response_id: exact_response_id,
-        exact_websocket_continuation: exact_response_id.is_some(),
-    };
-    let assignment = EgressPlanner::shared().select(
-        lease.account(),
-        lease.egress_capacity(),
-        &hints,
-        attempt,
-        locator,
-    )?;
-    if lease.set_egress(assignment).is_err() {
-        return Err(Box::new(
-            provider_error(
-                ProviderErrorKind::ProviderInfrastructureUnavailable,
-                UpstreamSendState::NotSent,
-            )
-            .with_diagnostic(
-                ProviderDiagnostic::new("Multiple exit selections for one attempt")
-                    .with_classification("prepare", "egress_assignment_conflict"),
-            ),
-        ));
-    }
-    Ok(lease
-        .egress()
-        .expect("the current attempt has installed its egress assignment"))
-}
-
-fn lease_egress_use(lease: &CodexCredentialLease) -> EgressUse<'_> {
-    match lease.egress() {
-        Some(assignment) => EgressUse::Lease(assignment),
-        None => EgressUse::Fixed(dial_proxy(lease.account())),
-    }
-}
-
-fn record_attempt_egress_success(lease: &CodexCredentialLease) {
-    if let Some(assignment) = lease.egress() {
-        EgressPlanner::shared().record_success(lease.account(), assignment);
-    }
 }
 
 impl CodexProvider {
@@ -1071,10 +1008,6 @@ impl Provider for CodexProvider {
         let provider = Arc::clone(&self);
         let terminal_context = context.clone();
         let terminal_model = upstream_model.clone();
-        let session_affinity_hash = selection_session_affinity
-            .as_ref()
-            .or(messages_affinity.as_ref())
-            .map(|affinity| affinity.persistence_hash().to_owned());
         context
             .execute_middleware(
                 operation,
@@ -1106,7 +1039,6 @@ impl Provider for CodexProvider {
                                     account_selection_wait_ms,
                                     frozen_requirements,
                                     direct_model,
-                                    session_affinity_hash,
                                 },
                             )
                             .await

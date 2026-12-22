@@ -64,8 +64,6 @@ pub struct ProviderAccountSummary {
     pub outbound_proxy_enabled: bool,
     pub request_location: Option<gateway_core::account::RequestLocation>,
     pub outbound_proxy: Option<gateway_core::account::OutboundProxy>,
-    pub egress_members: std::sync::Arc<[gateway_core::account::EgressMember]>,
-    pub egress_routing: bool,
     pub id: String,
     pub provider_kind: String,
     pub name: String,
@@ -347,53 +345,37 @@ impl ProviderAccountStateUpdate {
     }
 }
 
-macro_rules! egress_columns {
-    ($account_id:literal) => {
-        concat!(
-            " coalesce((select jsonb_agg(jsonb_build_array(m.position, m.proxy_url) order by m.position)
-                from provider_account_egress_members m where m.account_id = ",
-            $account_id,
-            "), '[]'::jsonb) as egress_members,
-             (select routing_enabled from provider_account_egress_settings where id = 1) as egress_routing"
-        )
-    };
-}
-pub(crate) use egress_columns;
-
-pub(crate) const ACCOUNT_SELECT: &str = concat!("select coalesce(proxy_enabled, true) as outbound_proxy_enabled, coalesce(max_websocket_connections, 0) as outbound_proxy_max_websocket_connections, auto_location, detected_location_json, location_country, location_region, location_city, location_timezone, outbound_proxy_id, outbound_proxy_url, id, provider_kind, name, notes, supplier, manual_starts_at, manual_expires_at, scheduling_ends_at, email, upstream_user_id,
+pub(crate) const ACCOUNT_SELECT: &str = "select coalesce(proxy_enabled, true) as outbound_proxy_enabled, coalesce(max_websocket_connections, 0) as outbound_proxy_max_websocket_connections, auto_location, detected_location_json, location_country, location_region, location_city, location_timezone, outbound_proxy_id, outbound_proxy_url, id, provider_kind, name, notes, supplier, manual_starts_at, manual_expires_at, scheduling_ends_at, email, upstream_user_id,
             upstream_account_id, plan_type, authentication_kind, provider_credentials_json, credential_revision,
             has_refresh_token, access_token_expires_at, next_refresh_at, enabled, quota_settings, quota_paused, auto_use_quota_credits, concurrency_limit, weight, model_access_json, credential_state,
             quota_access_state, quota_evidence, quota_access_observed_at, quota_reset_at, quota_exhaustion_deadline, quota_limit_window_minutes,
             last_error_reason, last_error_message,
-            credential_observed_at, quota_observed_at, created_at, updated_at,",
-    egress_columns!("provider_accounts.id"), "
+            credential_observed_at, quota_observed_at, created_at, updated_at
      from provider_accounts
      left join (select id as location_proxy_id, enabled as proxy_enabled, max_websocket_connections, auto_location, detected_location_json, location_country, location_region, location_city, location_timezone from outbound_proxies) proxy_location
        on outbound_proxy_id = location_proxy_id
-     where id = $1");
+     where id = $1";
 
-pub(crate) const ACCOUNT_SELECT_BY_IDS: &str = concat!("select coalesce(proxy_enabled, true) as outbound_proxy_enabled, coalesce(max_websocket_connections, 0) as outbound_proxy_max_websocket_connections, auto_location, detected_location_json, location_country, location_region, location_city, location_timezone, outbound_proxy_id, outbound_proxy_url, id, provider_kind, name, notes, supplier, manual_starts_at, manual_expires_at, scheduling_ends_at, email, upstream_user_id,
+pub(crate) const ACCOUNT_SELECT_BY_IDS: &str = "select coalesce(proxy_enabled, true) as outbound_proxy_enabled, coalesce(max_websocket_connections, 0) as outbound_proxy_max_websocket_connections, auto_location, detected_location_json, location_country, location_region, location_city, location_timezone, outbound_proxy_id, outbound_proxy_url, id, provider_kind, name, notes, supplier, manual_starts_at, manual_expires_at, scheduling_ends_at, email, upstream_user_id,
             upstream_account_id, plan_type, authentication_kind, provider_credentials_json, credential_revision,
             has_refresh_token, access_token_expires_at, next_refresh_at, enabled, quota_settings, quota_paused, auto_use_quota_credits, concurrency_limit, weight, model_access_json, credential_state,
             quota_access_state, quota_evidence, quota_access_observed_at, quota_reset_at, quota_exhaustion_deadline, quota_limit_window_minutes,
             last_error_reason, last_error_message,
-            credential_observed_at, quota_observed_at, created_at, updated_at,",
-    egress_columns!("provider_accounts.id"), "
+            credential_observed_at, quota_observed_at, created_at, updated_at
      from provider_accounts
      left join (select id as location_proxy_id, enabled as proxy_enabled, max_websocket_connections, auto_location, detected_location_json, location_country, location_region, location_city, location_timezone from outbound_proxies) proxy_location
        on outbound_proxy_id = location_proxy_id
      join unnest($1::text[], $3::text[]) with ordinality as selected(account_id, expected_auth, position)
        on id = selected.account_id and ($3::text[] is null or authentication_kind = selected.expected_auth)
      where provider_kind = $2
-     order by selected.position");
+     order by selected.position";
 
-pub(crate) const REFRESH_CANDIDATES_SELECT: &str = concat!("select coalesce(proxy_enabled, true) as outbound_proxy_enabled, coalesce(max_websocket_connections, 0) as outbound_proxy_max_websocket_connections, auto_location, detected_location_json, location_country, location_region, location_city, location_timezone, outbound_proxy_id, outbound_proxy_url, id, provider_kind, name, notes, supplier, manual_starts_at, manual_expires_at, scheduling_ends_at, email, upstream_user_id,
+pub(crate) const REFRESH_CANDIDATES_SELECT: &str = "select coalesce(proxy_enabled, true) as outbound_proxy_enabled, coalesce(max_websocket_connections, 0) as outbound_proxy_max_websocket_connections, auto_location, detected_location_json, location_country, location_region, location_city, location_timezone, outbound_proxy_id, outbound_proxy_url, id, provider_kind, name, notes, supplier, manual_starts_at, manual_expires_at, scheduling_ends_at, email, upstream_user_id,
             upstream_account_id, plan_type, authentication_kind, provider_credentials_json, credential_revision,
             has_refresh_token, access_token_expires_at, next_refresh_at, enabled, quota_settings, quota_paused, auto_use_quota_credits, concurrency_limit, weight, model_access_json, credential_state,
             quota_access_state, quota_evidence, quota_access_observed_at, quota_reset_at, quota_exhaustion_deadline, quota_limit_window_minutes,
             last_error_reason, last_error_message,
-            credential_observed_at, quota_observed_at, created_at, updated_at,",
-    egress_columns!("provider_accounts.id"), "
+            credential_observed_at, quota_observed_at, created_at, updated_at
      from provider_accounts
      left join (select id as location_proxy_id, enabled as proxy_enabled, max_websocket_connections, auto_location, detected_location_json, location_country, location_region, location_city, location_timezone from outbound_proxies) proxy_location
        on outbound_proxy_id = location_proxy_id
@@ -412,7 +394,7 @@ pub(crate) const REFRESH_CANDIDATES_SELECT: &str = concat!("select coalesce(prox
          )
        )
      order by access_token_expires_at, id
-     limit $5");
+     limit $5";
 
 pub(crate) fn account_record_from_row(
     row: sqlx::postgres::PgRow,
@@ -424,7 +406,7 @@ pub(crate) fn account_record_from_row(
         CREDENTIALS_MAX_BYTES,
     )?;
     Ok(ProviderAccountRecord {
-        summary: ProviderAccountSummary::try_from(row)?,
+        summary: account_summary_from_row(row)?,
         provider_credentials_json: credentials,
     })
 }
@@ -470,14 +452,6 @@ pub(crate) fn core_account_from_summary(
             .outbound_proxy
             .filter(|_| summary.outbound_proxy_enabled),
     )
-    .with_egress(gateway_core::account::EgressGroup {
-        declared: !summary.egress_members.is_empty(),
-        members: if summary.egress_routing {
-            summary.egress_members
-        } else {
-            Default::default()
-        },
-    })
     .with_request_location(summary.request_location)
     .with_refresh_schedule(
         summary.has_refresh_token,
@@ -508,87 +482,81 @@ pub(crate) fn quota_version_from_row(
     }))
 }
 
-impl TryFrom<sqlx::postgres::PgRow> for ProviderAccountSummary {
-    type Error = StoreError;
-
-    fn try_from(row: sqlx::postgres::PgRow) -> StoreResult<Self> {
-        let revision = row
-            .try_get::<i64, _>("credential_revision")
-            .map_err(|source| invalid("invalid credential revision").with_source(source))?;
-        let status = account_status_facts_from_row(&row)?;
-        let concurrency_limit = get::<Option<i64>>(&row, "concurrency_limit")?
-            .map(|value| {
-                u32::try_from(value)
-                    .ok()
-                    .and_then(AccountConcurrencyLimit::new)
-                    .ok_or_else(|| invalid("invalid concurrency_limit"))
-            })
-            .transpose()?;
-        let weight = u16::try_from(get::<i16>(&row, "weight")?)
-            .ok()
-            .and_then(AccountWeight::new)
-            .ok_or_else(|| invalid("invalid weight"))?;
-        Ok(Self {
-            quota_paused: status.quota_paused,
-            quota_settings: get::<sqlx::types::Json<gateway_core::account::AccountQuotaSettings>>(
-                &row,
-                "quota_settings",
-            )?
-            .0,
-            auto_use_quota_credits: get(&row, "auto_use_quota_credits")?,
-            outbound_proxy_id: get(&row, "outbound_proxy_id")?,
-            outbound_proxy_enabled: get(&row, "outbound_proxy_enabled")?,
-            request_location: super::super::proxies::effective_location_from_row(&row)?,
-            outbound_proxy: get::<Option<String>>(&row, "outbound_proxy_url")?
-                .map(|url| {
-                    let limit = u32::try_from(get::<i64>(
-                        &row,
-                        "outbound_proxy_max_websocket_connections",
-                    )?)
-                    .map_err(|source| {
-                        invalid("invalid proxy websocket limit").with_source(source)
-                    })?;
-                    gateway_core::account::OutboundProxy::parse(&url)
-                        .map(|proxy| proxy.with_max_websocket_connections(limit))
-                        .map_err(|source| invalid("invalid outbound proxy").with_source(source))
-                })
-                .transpose()?,
-            egress_members: super::egress::hydrate_members(&row)?,
-            egress_routing: get(&row, "egress_routing")?,
-            id: get(&row, "id")?,
-            provider_kind: get(&row, "provider_kind")?,
-            name: get(&row, "name")?,
-            notes: get(&row, "notes")?,
-            supplier: get(&row, "supplier")?,
-            manual_starts_at: get(&row, "manual_starts_at")?,
-            manual_expires_at: get(&row, "manual_expires_at")?,
-            scheduling_ends_at: get(&row, "scheduling_ends_at")?,
-            email: get(&row, "email")?,
-            upstream_user_id: get(&row, "upstream_user_id")?,
-            upstream_account_id: get(&row, "upstream_account_id")?,
-            plan_type: get(&row, "plan_type")?,
-            authentication_kind: get(&row, "authentication_kind")?,
-            credential_revision: Revision::new(to_u64(revision)?)?,
-            has_refresh_token: get(&row, "has_refresh_token")?,
-            access_token_expires_at: status.access_token_expires_at.map(Into::into),
-            next_refresh_at: get(&row, "next_refresh_at")?,
-            enabled: status.enabled,
-            concurrency_limit,
-            weight,
-            model_access: get::<sqlx::types::Json<gateway_core::account::AccountModelAccess>>(
-                &row,
-                "model_access_json",
-            )?
-            .0,
-            credential_state: status.credential_state,
-            credential_observed_at: get(&row, "credential_observed_at")?,
-            quota: status.quota,
-            last_error_reason: status.last_error_reason,
-            last_error_message: status.last_error_message,
-            created_at: get(&row, "created_at")?,
-            updated_at: get(&row, "updated_at")?,
+pub(crate) fn account_summary_from_row(
+    row: sqlx::postgres::PgRow,
+) -> StoreResult<ProviderAccountSummary> {
+    let revision = row
+        .try_get::<i64, _>("credential_revision")
+        .map_err(|source| invalid("invalid credential revision").with_source(source))?;
+    let status = account_status_facts_from_row(&row)?;
+    let concurrency_limit = get::<Option<i64>>(&row, "concurrency_limit")?
+        .map(|value| {
+            u32::try_from(value)
+                .ok()
+                .and_then(AccountConcurrencyLimit::new)
+                .ok_or_else(|| invalid("invalid concurrency_limit"))
         })
-    }
+        .transpose()?;
+    let weight = u16::try_from(get::<i16>(&row, "weight")?)
+        .ok()
+        .and_then(AccountWeight::new)
+        .ok_or_else(|| invalid("invalid weight"))?;
+    Ok(ProviderAccountSummary {
+        quota_paused: status.quota_paused,
+        quota_settings: get::<sqlx::types::Json<gateway_core::account::AccountQuotaSettings>>(
+            &row,
+            "quota_settings",
+        )?
+        .0,
+        auto_use_quota_credits: get(&row, "auto_use_quota_credits")?,
+        outbound_proxy_id: get(&row, "outbound_proxy_id")?,
+        outbound_proxy_enabled: get(&row, "outbound_proxy_enabled")?,
+        request_location: super::super::proxies::effective_location_from_row(&row)?,
+        outbound_proxy: get::<Option<String>>(&row, "outbound_proxy_url")?
+            .map(|url| {
+                let limit = u32::try_from(get::<i64>(
+                    &row,
+                    "outbound_proxy_max_websocket_connections",
+                )?)
+                .map_err(|source| invalid("invalid proxy websocket limit").with_source(source))?;
+                gateway_core::account::OutboundProxy::parse(&url)
+                    .map(|proxy| proxy.with_max_websocket_connections(limit))
+                    .map_err(|source| invalid("invalid outbound proxy").with_source(source))
+            })
+            .transpose()?,
+        id: get(&row, "id")?,
+        provider_kind: get(&row, "provider_kind")?,
+        name: get(&row, "name")?,
+        notes: get(&row, "notes")?,
+        supplier: get(&row, "supplier")?,
+        manual_starts_at: get(&row, "manual_starts_at")?,
+        manual_expires_at: get(&row, "manual_expires_at")?,
+        scheduling_ends_at: get(&row, "scheduling_ends_at")?,
+        email: get(&row, "email")?,
+        upstream_user_id: get(&row, "upstream_user_id")?,
+        upstream_account_id: get(&row, "upstream_account_id")?,
+        plan_type: get(&row, "plan_type")?,
+        authentication_kind: get(&row, "authentication_kind")?,
+        credential_revision: Revision::new(to_u64(revision)?)?,
+        has_refresh_token: get(&row, "has_refresh_token")?,
+        access_token_expires_at: status.access_token_expires_at.map(Into::into),
+        next_refresh_at: get(&row, "next_refresh_at")?,
+        enabled: status.enabled,
+        concurrency_limit,
+        weight,
+        model_access: get::<sqlx::types::Json<gateway_core::account::AccountModelAccess>>(
+            &row,
+            "model_access_json",
+        )?
+        .0,
+        credential_state: status.credential_state,
+        credential_observed_at: get(&row, "credential_observed_at")?,
+        quota: status.quota,
+        last_error_reason: status.last_error_reason,
+        last_error_message: status.last_error_message,
+        created_at: get(&row, "created_at")?,
+        updated_at: get(&row, "updated_at")?,
+    })
 }
 
 pub(crate) fn get<'r, T>(row: &'r sqlx::postgres::PgRow, column: &'static str) -> StoreResult<T>

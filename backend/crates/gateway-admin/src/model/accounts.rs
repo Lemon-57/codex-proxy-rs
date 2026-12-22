@@ -10,11 +10,8 @@ use chrono::{DateTime, Utc};
 use futures::Stream;
 
 use gateway_core::{
-    engine::probe::AccountProbeErrorSource,
-    error::GatewayErrorKind,
-    provider_ports::ProviderScopedCooldown,
-    routing::ProviderKind,
-    upstream::{ProxyEndpoint, UpstreamSendState},
+    engine::probe::AccountProbeErrorSource, error::GatewayErrorKind,
+    provider_ports::ProviderScopedCooldown, routing::ProviderKind, upstream::UpstreamSendState,
 };
 
 use super::{PageSize, Revision, account_groups::AccountGroupRef, observability::TimeRange};
@@ -240,9 +237,6 @@ pub struct AccountRecord {
     pub outbound_proxy_id: Option<String>,
     pub outbound_proxy: Option<gateway_core::account::OutboundProxy>,
     pub outbound_proxy_enabled: bool,
-    pub egress_declared: bool,
-    /// 持久成员的拨号端点，关闭附加出口选路时仍可查询
-    pub egress_endpoints: Vec<ProxyEndpoint>,
     pub credential_state: CredentialState,
     pub credential_observed_at: DateTime<Utc>,
     pub quota: QuotaState,
@@ -282,11 +276,6 @@ impl AccountRecord {
         self.outbound_proxy
             .as_ref()
             .filter(|_| self.outbound_proxy_enabled)
-    }
-
-    #[must_use]
-    pub fn egress_primary_blocked(&self) -> bool {
-        self.egress_declared && self.effective_outbound_proxy().is_none()
     }
 }
 

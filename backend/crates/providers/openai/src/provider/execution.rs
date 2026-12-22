@@ -1,7 +1,5 @@
 //! OpenAI attempt 的选择、发送与响应流执行
 
-use std::borrow::Cow;
-
 use crate::transport::client::{EndpointBody, EndpointResponse, JsonEndpoint};
 
 use super::*;
@@ -26,7 +24,6 @@ impl CodexProvider {
             account_selection_wait_ms,
             frozen_requirements,
             direct_model,
-            session_affinity_hash,
         } = selected;
         let Operation::Generate(generate) = operation else {
             return Err(provider_error(
@@ -376,48 +373,12 @@ impl CodexProvider {
             AttemptTransport::Retry(retry_index) => retry_index.get(),
             AttemptTransport::Default | AttemptTransport::Fallback => 0,
         };
-        let affinity_hash = processed
-            .session_affinity
-            .as_ref()
-            .map(CodexSessionAffinity::persistence_hash);
-        // 跨协议转换可能丢弃原始会话字段，出口黏性可回退到选号时的绑定
-        let egress_affinity_hash = affinity_hash.or(session_affinity_hash.as_deref());
-        let exact = requirement == TransportRequirement::ExactWebSocketContinuation;
-        let locate_owner = exact && lease.account().egress().declared;
-        let client = if locate_owner {
-            // 最终握手头参与续接定位，先完成协议配置，池查询后再构建账号 client
-            lease.authentication().with_model_route(client)
-        } else {
-            let assignment = select_attempt_egress(
-                &lease,
-                &context,
-                egress_sticky_key(
-                    upstream_request
-                        .downstream_websocket_connection_id
-                        .as_deref(),
-                    egress_affinity_hash,
-                ),
-                upstream_request.previous_response_id().filter(|_| exact),
-                client.downstream_state_locator(),
-            )
-            .map_err(|error| *error)?;
-            lease
-                .authentication()
-                .model_client_for_egress(&client, lease.account(), assignment)
-                .map_err(|error| {
-                    map_client_error(
-                        error,
-                        UpstreamSendState::NotSent,
-                        EgressUse::Lease(assignment),
-                        None,
-                    )
-                    .error
-                })?
-        };
         let events = cold_response_stream(ColdResponse {
             installation_id,
-            exact_egress_affinity_hash: affinity_hash.filter(|_| locate_owner).map(str::to_owned),
-            client: client
+            client: lease
+                .authentication()
+                .model_client_for_account(&client, lease.account())
+                .map_err(|error| map_client_error(error, UpstreamSendState::NotSent, None).error)?
                 .with_routing_affinity(
                     guardian_parent
                         .filter(|_| guardian_role == Some(CodexGuardianRole::Reviewer))
@@ -430,7 +391,10 @@ impl CodexProvider {
                     context.privacy(),
                     context.cancellation().clone(),
                     lease.account(),
-                    affinity_hash,
+                    processed
+                        .session_affinity
+                        .as_ref()
+                        .map(|affinity| affinity.persistence_hash()),
                 ),
             response_origin: self.responses_url.clone(),
             request: upstream_request,
@@ -871,43 +835,21 @@ impl CodexProvider {
                     RequestAccountScope::Different,
                 )
             });
-        let affinity_hash = affinity
-            .as_ref()
-            .map(CodexSessionAffinity::persistence_hash);
-        let assignment = select_attempt_egress(
-            &lease,
-            &context,
-            egress_sticky_key(
-                payload_context
-                    .get("downstream_websocket_connection_id")
-                    .and_then(Value::as_str),
-                affinity_hash,
-            ),
-            None,
-            client.downstream_state_locator(),
-        )
-        .map_err(|error| *error)?;
         let events = cold_json_response_stream(ColdJsonResponse {
             installation_id,
             client: lease
                 .authentication()
-                .model_client_for_egress(&client, lease.account(), assignment)
-                .map_err(|error| {
-                    map_client_error(
-                        error,
-                        UpstreamSendState::NotSent,
-                        EgressUse::Lease(assignment),
-                        None,
-                    )
-                    .error
-                })?
+                .model_client_for_account(&client, lease.account())
+                .map_err(|error| map_client_error(error, UpstreamSendState::NotSent, None).error)?
                 .with_middleware_headers(middleware_headers)
                 .with_outbound_middleware(outbound_middleware)
                 .with_account_privacy(
                     context.privacy(),
                     context.cancellation().clone(),
                     lease.account(),
-                    affinity_hash,
+                    affinity
+                        .as_ref()
+                        .map(|affinity| affinity.persistence_hash()),
                 ),
             response_origin: request.response_origin,
             target: request.target,
@@ -949,7 +891,6 @@ struct RawJsonEndpointRequest {
 struct ColdResponse {
     client: CodexBackendClient,
     installation_id: String,
-    exact_egress_affinity_hash: Option<String>,
     response_origin: Url,
     request: CodexResponsesRequest,
     upstream_model: UpstreamModelId,
@@ -1239,51 +1180,21 @@ async fn create_response_attempt(
     client: &CodexBackendClient,
     request: &mut CodexResponsesRequest,
     request_context: CodexRequestContext<'_>,
-    lease: &CodexCredentialLease,
-    context: &AttemptContext,
-    exact_egress_affinity_hash: Option<&str>,
+    account_id: &str,
+    deadline: gateway_core::lifecycle::Deadline,
+    cancellation: &CancellationToken,
 ) -> Result<CodexBackendStreamingResponse, CodexHandshakeAttemptError> {
-    let deadline = context.deadline();
     if deadline.is_elapsed() {
         return Err(CodexHandshakeAttemptError::Timeout);
     };
-    let downstream_id = request.downstream_websocket_connection_id.clone();
-    let previous = request
-        .previous_response_id()
-        .filter(|_| {
-            transport_requirement(request) == TransportRequirement::ExactWebSocketContinuation
-        })
-        .map(str::to_owned);
     tokio::select! {
         biased;
-        _ = context.cancellation().cancelled() => Err(CodexHandshakeAttemptError::Cancelled),
+        _ = cancellation.cancelled() => Err(CodexHandshakeAttemptError::Cancelled),
         _ = deadline.wait() => Err(CodexHandshakeAttemptError::Timeout),
-        response = client.create_response_stream_resolving_egress(
+        response = client.create_response_stream_with_pool_account(
             request,
             request_context,
-            Some(lease.account_id().as_str()),
-            |locator| {
-                let assignment = if let Some(assignment) = lease.egress() {
-                    // client 正是用本份分配构建时直接借用，其他 client 都按本份分配重建
-                    if client
-                        .egress_send_marker()
-                        .is_some_and(|marker| assignment.owns_send_marker(marker))
-                    {
-                        return Ok(Cow::Borrowed(client));
-                    }
-                    assignment
-                } else {
-                    select_attempt_egress(
-                        lease,
-                        context,
-                        egress_sticky_key(downstream_id.as_deref(), exact_egress_affinity_hash),
-                        previous.as_deref(),
-                        locator.or_else(|| client.downstream_state_locator()),
-                    ).map_err(CodexClientError::Outbound)?
-                };
-                lease.authentication().model_client_for_egress(client, lease.account(), assignment)
-                    .map(Cow::Owned)
-            },
+            Some(account_id),
         ) => response.map_err(CodexHandshakeAttemptError::Client),
     }
 }
@@ -1324,10 +1235,10 @@ async fn create_json_attempt(
                     video.endpoint()
                 }
             };
-            request.client.send_fixed_http_body(request.client.post_raw_json(
+            request.client.post_raw_json(
                 endpoint, request.body.clone(), &request.passthrough_headers,
                 request.image_turn_id.as_deref(), request.stream, request_context,
-            )).await
+            ).await
         } => response.map_err(CodexHandshakeAttemptError::Client),
     }
 }
@@ -1391,9 +1302,7 @@ fn cold_json_response_stream(mut request: ColdJsonResponse) -> EventStream {
                 error,
             );
         }
-        let response = match response.map_err(|error| map_handshake_attempt_error(
-            error, &active_account, lease_egress_use(&request.lease), request.context.request_id(),
-        )) {
+        let response = match response.map_err(|error| map_handshake_attempt_error(error, &active_account)) {
             Ok(response) => response,
             Err(mut failure) => {
                 if let Some(observation) = failure.observation.take() {
@@ -1483,7 +1392,7 @@ fn cold_json_response_stream(mut request: ColdJsonResponse) -> EventStream {
                 yield ProviderEvent::wire(wire);
             }
             EndpointBody::Sse(body) => {
-                let mut events = images::stream(body, &request.body, &request.context, lease_egress_use(&request.lease));
+                let mut events = images::stream(body, &request.body, &request.context);
                 while let Some(event) = events.next().await {
                     let event = event?;
                     if metrics.first_event_ms.is_none() {
@@ -1496,7 +1405,6 @@ fn cold_json_response_stream(mut request: ColdJsonResponse) -> EventStream {
                 }
             }
         }
-        record_attempt_egress_success(&request.lease);
         if allows_account_state_mutation {
             request.selector.record_success(&active_account, request.lease.account().revision(), request.lease.authentication()).await;
         }
@@ -1510,7 +1418,6 @@ fn cold_response_stream(response: ColdResponse) -> EventStream {
     let ColdResponse {
         client,
         installation_id,
-        exact_egress_affinity_hash,
         response_origin,
         mut request,
         upstream_model,
@@ -1575,9 +1482,9 @@ fn cold_response_stream(response: ColdResponse) -> EventStream {
                 cookie_header.as_ref(),
                 account_selection,
             ).with_trace(&trace).with_response_control(context.response_control()),
-            &lease,
-            &context,
-            exact_egress_affinity_hash.as_deref(),
+            active_account.id().as_str(),
+            context.deadline(),
+            &cancellation,
         )
         .await;
         let websocket_failure_policy = match &response {
@@ -1594,10 +1501,7 @@ fn cold_response_stream(response: ColdResponse) -> EventStream {
                 error,
             );
         }
-        let egress = lease_egress_use(&lease);
-        let response = response.map_err(|error| map_handshake_attempt_error(
-            error, &active_account, egress, context.request_id(),
-        ));
+        let response = response.map_err(|error| map_handshake_attempt_error(error, &active_account));
         let response = match response {
             Ok(response) => response,
             Err(mut failure) => {
@@ -1769,7 +1673,7 @@ fn cold_response_stream(response: ColdResponse) -> EventStream {
                             ),
                             &error,
                         );
-                        Err(map_stream_error(error, egress))
+                        Err(map_stream_error(error))
                     }
                     None => Ok(None),
                 },
@@ -1917,11 +1821,10 @@ fn cold_response_stream(response: ColdResponse) -> EventStream {
                 .any(|event| matches!(event, GatewayEvent::Completed(_)));
             let terminal_changed = completed
                 && observation_state.mark_completed(terminal_response_is_incomplete(&events));
-            if completed && terminal_failure.is_none() {
-                record_attempt_egress_success(&lease);
-                if let Some(final_chunk) = &response.final_chunk {
-                    final_chunk.finish(&mut body);
-                }
+            if completed && terminal_failure.is_none()
+                && let Some(final_chunk) = &response.final_chunk
+            {
+                final_chunk.finish(&mut body);
             }
             if response_transport == CodexBackendTransport::WebSocket
                 && completed && terminal_failure.is_none()
@@ -2094,9 +1997,6 @@ fn cold_response_stream(response: ColdResponse) -> EventStream {
         attach_openai_session_update(&mut events, &mut session_capture);
         let terminal_changed = completed
             && observation_state.mark_completed(terminal_response_is_incomplete(&events));
-        if completed && terminal_failure.is_none() {
-            record_attempt_egress_success(&lease);
-        }
         if response_transport == CodexBackendTransport::WebSocket
             && completed && terminal_failure.is_none()
             && let Some(key) = session_transport_key.as_ref()

@@ -176,8 +176,6 @@ fn account_record(account: &ProviderAccount) -> AccountRecord {
         scheduling_ends_at: None,
         outbound_proxy_id: None,
         outbound_proxy_enabled: true,
-        egress_declared: false,
-        egress_endpoints: Vec::new(),
         notes: None,
         model_access: Default::default(),
         outbound_proxy: None,

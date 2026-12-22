@@ -24,7 +24,6 @@ mod client_budgets;
 mod client_keys;
 mod connection;
 mod control_plane;
-mod egress_members;
 mod execution;
 mod execution_buffer;
 mod health;

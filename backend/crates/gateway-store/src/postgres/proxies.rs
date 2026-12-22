@@ -12,7 +12,7 @@ use gateway_admin::{
     },
     ports::{
         proxy::{ProxyImportGuard, ProxyImportReservation, ProxyStore},
-        store::{AdminStoreError, AdminStoreResult, EGRESS_HOST, reserved_egress_port},
+        store::{AdminStoreError, AdminStoreResult},
     },
 };
 use gateway_core::{
@@ -323,25 +323,12 @@ async fn lock_url(
     Ok(())
 }
 
-fn reject_reserved_endpoint(proxy: &OutboundProxy) -> StoreResult<()> {
-    if let Some(port) = reserved_egress_port(proxy) {
-        return Err(StoreError::Conflict {
-            source: None,
-            entity: ENTITY,
-            id: format!("{EGRESS_HOST}:{port}"),
-            kind: ConflictKind::EgressEndpointReserved,
-        });
-    }
-    Ok(())
-}
-
 /// 按 URL 复用代理条目，与账号导入或代理创建共用事务
 pub(crate) async fn ensure_proxy_for_url(
     transaction: &mut Transaction<'_, Postgres>,
     proxy: &OutboundProxy,
     name: Option<&str>,
 ) -> StoreResult<(String, bool)> {
-    reject_reserved_endpoint(proxy)?;
     lock_url(transaction, proxy).await?;
     if let Some(id) = sqlx::query_scalar::<_, String>("select id from outbound_proxies where proxy_url = $1 order by created_at, id limit 1 for share")
         .bind(proxy.expose_url()).fetch_optional(&mut **transaction).await.map_err(unavailable)? {
@@ -382,17 +369,18 @@ pub(crate) async fn resolve_proxy_selection(
                 entity: ENTITY,
                 id: id.clone(),
             })?;
-            let proxy =
-                OutboundProxy::parse(&value).map_err(|source| invalid().with_source(source))?;
-            reject_reserved_endpoint(&proxy)?;
             if !enabled {
                 return Err(conflict(id));
             }
             Ok((
                 Some(id.clone()),
-                Some(proxy.with_max_websocket_connections(
-                    u32::try_from(limit).map_err(|source| invalid().with_source(source))?,
-                )),
+                Some(
+                    OutboundProxy::parse(&value)
+                        .map_err(|source| invalid().with_source(source))?
+                        .with_max_websocket_connections(
+                            u32::try_from(limit).map_err(|source| invalid().with_source(source))?,
+                        ),
+                ),
             ))
         }
     }
@@ -651,7 +639,6 @@ impl ProxyStore for PgProxyRepository {
             return Err(store_error(conflict(id)));
         }
         let record = match self.get(id).await.and_then(|record| {
-            reject_reserved_endpoint(&record.proxy).map_err(store_error)?;
             if record.enabled {
                 Ok(record)
             } else {
@@ -740,7 +727,6 @@ impl ProxyStore for PgProxyRepository {
         command: NewProxy,
         context: &MutationContext,
     ) -> AdminStoreResult<ProxyMutation> {
-        reject_reserved_endpoint(&command.proxy).map_err(store_error)?;
         let mut transaction = self
             .pool
             .begin()
@@ -805,9 +791,6 @@ impl ProxyStore for PgProxyRepository {
         command: UpdateProxy,
         context: &MutationContext,
     ) -> AdminStoreResult<ProxyMutation> {
-        if let Some(proxy) = &command.proxy {
-            reject_reserved_endpoint(proxy).map_err(store_error)?;
-        }
         let mut transaction = self
             .pool
             .begin()

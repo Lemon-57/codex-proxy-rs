@@ -46,18 +46,15 @@ pub(super) fn cold_messages_stream(mut request: ColdMessages) -> EventStream {
         let upstream_context = CodexRequestContext::auxiliary(authorization.expose_secret(), None,
             request.context.request_id().as_str(), None).with_trace(&trace);
         let endpoint = if request.count_protocol.is_some() { "/messages/count_tokens" } else { "/messages" };
-        let egress = lease_egress_use(&request.lease);
         let response = tokio::select! {
             biased;
             _ = request.context.cancellation().cancelled() => Err(provider_error(ProviderErrorKind::Cancelled, UpstreamSendState::NotSent)),
             _ = request.context.deadline().wait() => Err(provider_error(ProviderErrorKind::Timeout, UpstreamSendState::NotSent)),
-            response = request.client.send_fixed_http_body(request.client.post_messages(endpoint, std::mem::take(&mut request.body), &request.passthrough_headers, upstream_context)) => {
+            response = request.client.post_messages(endpoint, std::mem::take(&mut request.body), &request.passthrough_headers, upstream_context) => {
                 match response {
                     Ok(response) => Ok(response),
                     Err(error) => {
-                        let account = request.lease.account();
-                        let handshake = account.egress().declared.then_some((account, request.context.request_id()));
-                        let failure = map_client_error(error, UpstreamSendState::Sent, egress, handshake);
+                        let failure = map_client_error(error, UpstreamSendState::Sent, None);
                         apply_failure(&failure_context, request.lease.account(), &failure).await;
                         Err(failure.error)
                     }
@@ -83,7 +80,7 @@ pub(super) fn cold_messages_stream(mut request: ColdMessages) -> EventStream {
                 _ = request.context.deadline().wait() => Err(provider_error(ProviderErrorKind::Timeout, UpstreamSendState::Sent)),
                 chunk = body.next() => match chunk {
                     Some(Ok(bytes)) => Ok(Some(bytes)),
-                    Some(Err(error)) => Err(map_stream_error(error, egress).error),
+                    Some(Err(error)) => Err(map_stream_error(error).error),
                     None => Ok(None),
                 },
             }?;
@@ -165,7 +162,6 @@ pub(super) fn cold_messages_stream(mut request: ColdMessages) -> EventStream {
                     event.attach_observation(snapshot);
                 }
             }
-            record_attempt_egress_success(&request.lease);
             yield event.with_fact(GatewayEvent::Completed(meta.with_finish_reason(finish_reason(value.get("stop_reason").and_then(Value::as_str)))));
         }
     })
@@ -460,12 +456,7 @@ async fn observed_frame(
     request: &ColdMessages,
 ) -> Result<ProviderEvent, ProviderError> {
     match state.frame(frame, request) {
-        Ok(event) => {
-            if state.completed {
-                record_attempt_egress_success(&request.lease);
-            }
-            Ok(event)
-        }
+        Ok(event) => Ok(event),
         Err(error) => {
             record_message_failure(request, &error).await;
             Err(error)

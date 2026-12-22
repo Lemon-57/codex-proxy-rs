@@ -122,7 +122,7 @@ impl UpstreamAccountConnection for SelectedConnection {
         self.lease.account().authentication_kind()
     }
     fn outbound_proxy(&self) -> Option<&OutboundProxy> {
-        crate::credential::egress::dial_proxy(self.lease.account())
+        self.lease.account().outbound_proxy()
     }
 
     fn authorization(&self) -> Result<Vec<MiddlewareHeader>, ProviderError> {

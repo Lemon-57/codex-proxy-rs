@@ -19,7 +19,7 @@ pub(super) fn account_page_data(
         items: result
             .items
             .into_iter()
-            .map(|item| account_view_with_egress(item, now, time))
+            .map(|item| account_view(item, now, time))
             .collect(),
         page: PageMeta::new(page, u32::from(page_size), result.total, total_pages),
         summary: AccountSummaryView {
@@ -162,7 +162,6 @@ pub(super) fn account_view(
             .outbound_proxy
             .as_ref()
             .map(|proxy| proxy.endpoint()),
-        egress: None,
         access_token_expires_at: expires_at,
         access_token_expires_at_display: account
             .access_token_expires_at
@@ -177,27 +176,6 @@ pub(super) fn account_view(
         updated_at_display: time.datetime(&account.updated_at),
         quota,
         usage,
-    }
-}
-
-pub(super) fn account_view_with_egress(
-    item: AccountDirectoryItem,
-    now: DateTime<Utc>,
-    time: crate::time::TimePresenter,
-) -> AccountView {
-    let account = &item.account;
-    let egress = AccountEgressView {
-        outbound_egress_endpoints: account
-            .egress_endpoints
-            .iter()
-            // 水合保证成员使用 HTTP、IPv4 回环地址和非默认端口
-            .map(|endpoint| format!("http://{}:{}/", endpoint.host(), endpoint.port()))
-            .collect(),
-        egress_primary_blocked: account.egress_primary_blocked(),
-    };
-    AccountView {
-        egress: Some(egress),
-        ..account_view(item, now, time)
     }
 }
 

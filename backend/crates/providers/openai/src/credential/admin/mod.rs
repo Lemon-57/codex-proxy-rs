@@ -250,8 +250,6 @@ pub enum CodexCredentialAdminError {
     },
     #[error("Codex refresh send state is ambiguous")]
     RefreshAmbiguous { message: Option<String> },
-    #[error("Codex import proxy uses a reserved egress endpoint")]
-    EgressEndpointReserved,
 }
 
 impl CodexCredentialAdminError {
@@ -269,8 +267,7 @@ impl CodexCredentialAdminError {
             | Self::MissingRefreshToken
             | Self::RefreshLeaseUnavailable
             | Self::RefreshCredentialChanged
-            | Self::RefreshUnavailable
-            | Self::EgressEndpointReserved => None,
+            | Self::RefreshUnavailable => None,
         }
     }
 }

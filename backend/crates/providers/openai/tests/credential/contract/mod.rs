@@ -2,7 +2,6 @@
 
 mod capacity;
 mod cooldown_reads;
-mod egress_selection;
 mod recent_load;
 mod scheduling_projection;
 
