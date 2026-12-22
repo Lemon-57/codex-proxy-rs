@@ -35,24 +35,23 @@ const GUARDIAN_SUBAGENT_KIND: &str = "guardian";
 /// 分组显式覆盖后的档位；强制加速仅使用所选账号对该模型的目录声明
 pub(crate) fn fast_policy_tier(
     mode: FastMode,
-    current: Option<&str>,
+    current: Option<&Value>,
     advertises: impl Fn(&str) -> bool,
 ) -> Option<&'static str> {
-    let target = match mode {
-        FastMode::Enabled if advertises("priority") => "priority",
-        FastMode::Ultrafast if advertises("ultrafast") => "ultrafast",
-        FastMode::Disabled
-            if current.is_some_and(|tier| {
-                ["priority", "fast", "ultrafast"]
-                    .iter()
-                    .any(|name| tier.trim().eq_ignore_ascii_case(name))
-            }) =>
+    let target = match (mode, current) {
+        (FastMode::Ultrafast, _) if advertises("ultrafast") => "ultrafast",
+        (FastMode::Enabled | FastMode::Ultrafast, _) if advertises("priority") => "priority",
+        (FastMode::Enabled | FastMode::Ultrafast, Some(_)) => "default",
+        (FastMode::Disabled, Some(Value::String(tier)))
+            if ["priority", "fast", "ultrafast"]
+                .iter()
+                .any(|name| tier.trim().eq_ignore_ascii_case(name)) =>
         {
             "default"
         }
         _ => return None,
     };
-    (current != Some(target)).then_some(target)
+    (current.and_then(Value::as_str) != Some(target)).then_some(target)
 }
 
 /// 连接内历史按实际负责回填的协议匹配，中间件自行转换的请求沿用原生协议
@@ -60,6 +59,12 @@ pub(crate) fn fast_policy_tier(
 pub(crate) enum HistoryProtocol {
     Responses,
     Chat,
+}
+
+/// 仅当前换号请求记录轮次头里省略的标识及其原位置，供本地 WS 匹配
+#[derive(Clone, Default)]
+pub(crate) struct AccountSwitch {
+    pub(crate) turn_ids: Vec<(usize, String, String)>,
 }
 
 /// Codex Responses 上游请求体
@@ -80,8 +85,7 @@ pub struct CodexResponsesRequest {
     pub(crate) passthrough_headers: HeaderMap,
     /// 原始请求的 Guardian 身份，保留 HTTP 两侧冲突和 WS 帧边界的判定结果
     pub(crate) guardian_role: Option<CodexGuardianRole>,
-    /// 仅本次出站省略会话标识，本地选号和历史匹配仍使用原值
-    pub(crate) omit_session_ids: bool,
+    pub(crate) account_switch: Option<AccountSwitch>,
     /// 是否由客户端显式提供了 prompt cache key
     pub explicit_prompt_cache_key: bool,
     /// 客户端会话 ID
@@ -107,6 +111,7 @@ pub struct CodexResponsesRequest {
     /// 已鉴权 Client Key 的稳定 ID，用于约束连接内的历史续接
     pub client_api_key_id: Option<String>,
     pub(crate) history_protocol: HistoryProtocol,
+    pub(crate) string_digests: std::sync::Weak<gateway_protocol::request::StringDigests>,
     /// 是否偏好 WebSocket 传输
     pub use_websocket: bool,
     /// 是否强制 HTTP SSE
@@ -708,7 +713,7 @@ impl CodexResponsesRequest {
             body,
             passthrough_headers: HeaderMap::new(),
             guardian_role: None,
-            omit_session_ids: false,
+            account_switch: None,
             explicit_prompt_cache_key: false,
             client_conversation_id: None,
             client_session_id: None,
@@ -722,6 +727,7 @@ impl CodexResponsesRequest {
             client_user_agent: None,
             client_api_key_id: None,
             history_protocol: HistoryProtocol::Responses,
+            string_digests: std::sync::Weak::new(),
             use_websocket: false,
             force_http_sse: false,
             turn_state: None,

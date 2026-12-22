@@ -104,7 +104,7 @@ function handlePageSizeChange(value: number) {
     class="flex min-h-125 flex-1 flex-col"
   >
     <template #actions>
-      <ZButton variant="plain" :loading="loading" @click="emit('refresh')">
+      <ZButton plain :loading="loading" @click="emit('refresh')">
         <template #icon>
           <RefreshCw
             class="size-4"

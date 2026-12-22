@@ -150,9 +150,15 @@ pub(crate) fn decode_request_with_body(
         decoded_bytes = decompressed.as_ref().ok().map(|body| body.len()),
         accepted = decompressed.is_ok(), "HTTP request body decompressed");
     let body = decompressed?;
+    decode_decompressed(&body, headers).map(|decoded| (decoded, Bytes::from(body.into_owned())))
+}
+
+pub(super) fn decode_decompressed(
+    body: &[u8],
+    headers: &HeaderMap,
+) -> Result<DecodedGenerationRequest, RequestDecodeError> {
     let started = std::time::Instant::now();
-    let decoded = decode_request_inner(&body, &OpenAiRequestHeaders::from_headers(headers))
-        .map(|decoded| (decoded, Bytes::copy_from_slice(&body)));
+    let decoded = decode_request_inner(body, &OpenAiRequestHeaders::from_headers(headers));
     tracing::info!(target: "request_trace", stage = "http.body.decoded",
         decode_ms = started.elapsed().as_millis(), accepted = decoded.is_ok(),
         "HTTP request body decoded");
@@ -202,7 +208,7 @@ pub(super) fn decode_request_object(
         .unwrap_or(ContinuationIntent::None);
 
     let mut protocol_context = request_headers.protocol_context(use_websocket, source);
-    let client_turn = request_headers.codex.apply(
+    let (client_session_id, client_turn) = request_headers.codex.apply(
         &mut object,
         &mut protocol_context,
         matches!(source, RequestDecodeSource::WebSocketFrame),
@@ -214,7 +220,9 @@ pub(super) fn decode_request_object(
         })?
         .with_context(protocol_context);
     let operation = Operation::Generate(
-        GenerateRequest::from_protocol_payload(payload).with_client_turn(client_turn),
+        GenerateRequest::from_protocol_payload(payload)
+            .with_client_session_id(client_session_id)
+            .with_client_turn(client_turn),
     );
     Ok(DecodedGenerationRequest {
         operation,

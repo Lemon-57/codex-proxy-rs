@@ -21,7 +21,7 @@ function role(index: number) {
 </script>
 
 <template>
-  <ZPopover v-if="emails.length" trigger="hover-click" placement="top">
+  <ZPopover v-if="emails.length" :trigger="['hover', 'click']" placement="top">
     <template #reference="{ open }">
       <button type="button" class="grid w-full min-w-0 cursor-pointer gap-0.5 border-0 bg-transparent p-0 text-left" :aria-expanded="open" @click.stop>
         <span v-for="(email, index) in emails.slice(0, 2)" :key="email" class="flex min-w-0 items-center gap-1.5">

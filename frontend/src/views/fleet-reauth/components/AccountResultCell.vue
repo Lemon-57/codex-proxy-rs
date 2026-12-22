@@ -32,9 +32,9 @@ const hasDetails = computed(() => !!(props.view.history || props.view.source || 
   <ZPopover
     class="w-full min-w-0"
     :disabled="!hasDetails"
-    :trigger="canHover ? 'hover-click' : 'click'"
+    :trigger="canHover ? ['hover', 'click'] : 'click'"
     placement="top-start"
-    :hover-delay="240"
+    :show-after="240"
   >
     <template #reference="{ open }">
       <component

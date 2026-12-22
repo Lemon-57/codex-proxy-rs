@@ -50,12 +50,12 @@ function toneClass(tone: FleetReauthMetricView['tone']) {
       trigger="hover"
       placement="top"
       role="tooltip"
-      :hover-delay="240"
+      :show-after="240"
     >
       <template #reference="{ close }">
         <ZButton
           size="small"
-          variant="plain"
+          plain
           :type="metric.active ? 'primary' : 'default'"
           :aria-pressed="metric.active"
           :aria-label="t('fleetReauth.metrics.showFilterAria', { label: metric.label })"

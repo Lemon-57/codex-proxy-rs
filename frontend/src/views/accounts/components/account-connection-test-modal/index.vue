@@ -78,6 +78,7 @@ function connectionLogClass(tone: string) {
               {{ t('accounts.connectionTest.model') }}
             </span>
             <ZIconButton
+              text
               size="small"
               :aria-label="t('accounts.connectionTest.refreshModels')"
               :loading="refreshingModels"

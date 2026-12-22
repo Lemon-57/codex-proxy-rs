@@ -7030,7 +7030,7 @@ async fn cross_account_scope_removes_only_account_bound_body_fields() {
 }
 
 #[tokio::test]
-async fn cross_account_full_replay_should_preserve_the_complete_transcript() {
+async fn cross_account_full_replay_only_omits_unreferenced_encrypted_reasoning() {
     let transcript = json!([
         {
             "type": "reasoning",
@@ -7038,6 +7038,12 @@ async fn cross_account_full_replay_should_preserve_the_complete_transcript() {
             "encrypted_content": "reasoning-ciphertext",
             "summary": []
         },
+        {"type":"reasoning","summary":[],"content":[{"type":"reasoning_text","text":"plain"}]},
+        {"type":"reasoning","summary":[],"encrypted_content":""},
+        {"type":"reasoning","id":"rs_linked","summary":[],"encrypted_content":"linked"},
+        {"type":"item_reference","id":"rs_linked"},
+        {"type":"reasoning","id":"rs_implicit","summary":[],"encrypted_content":"linked"},
+        {"id":"rs_implicit"},
         {
             "type": "compaction",
             "id": "compaction-item-id",
@@ -7073,7 +7079,10 @@ async fn cross_account_full_replay_should_preserve_the_complete_transcript() {
     .await;
     let body: Value = captured_request_body(&request);
 
-    assert_eq!(body.get("input"), Some(&transcript));
+    assert_eq!(
+        body["input"].as_array().unwrap(),
+        &transcript.as_array().unwrap()[1..]
+    );
 }
 
 #[tokio::test]
@@ -7961,7 +7970,11 @@ async fn affinity_quota_switch_should_clear_old_turn_state_without_a_provider_st
             ("model".to_owned(), json!("gpt-5.4")),
             (
                 "input".to_owned(),
-                json!([{"role": "user", "content": "second request"}]),
+                json!([
+                    {"type":"reasoning","summary":[],"encrypted_content":"first-cipher"},
+                    {"role":"user","content":"second request","prompt_cache_breakpoint":true},
+                    {"type":"reasoning","summary":[],"encrypted_content":"second-cipher"}
+                ]),
             ),
             ("session_id".to_owned(), json!(session_id)),
             ("prompt_cache_key".to_owned(), json!(session_id)),
@@ -8031,6 +8044,14 @@ async fn affinity_quota_switch_should_clear_old_turn_state_without_a_provider_st
     }
     // 下一次仍由 B 处理，客户端重发的标识和缓存键恢复正常映射
     let third_body = captured_request_body(&requests[2]);
+    assert_eq!(
+        third_body["input"],
+        json!([
+            {"type":"reasoning","summary":[],"encrypted_content":"first-cipher"},
+            {"role":"user","content":"second request"},
+            {"type":"reasoning","summary":[],"encrypted_content":"second-cipher"}
+        ])
+    );
     assert_eq!(third_body["session_id"], first_body["session_id"]);
     assert_eq!(
         third_body["prompt_cache_key"],
@@ -8741,6 +8762,14 @@ async fn responses_should_observe_and_bill_the_outbound_service_tier_on_both_tra
             (FastMode::Enabled, None, None, None, None, Some(3_437_500)),
             (
                 FastMode::Enabled,
+                Some("ultrafast"),
+                Some(json!("ultrafast")),
+                None,
+                Some("default"),
+                Some(3_437_500),
+            ),
+            (
+                FastMode::Enabled,
                 None,
                 Some(json!("default")),
                 None,
@@ -8782,12 +8811,44 @@ async fn responses_should_observe_and_bill_the_outbound_service_tier_on_both_tra
             (
                 FastMode::Ultrafast,
                 Some("priority"),
+                None,
+                Some("default"),
+                Some("priority"),
+                Some(6_875_000),
+            ),
+            (
+                FastMode::Ultrafast,
+                Some("priority"),
+                Some(json!("default")),
+                None,
+                Some("priority"),
+                Some(6_875_000),
+            ),
+            (
+                FastMode::Ultrafast,
+                Some("priority"),
+                Some(Value::Null),
+                None,
+                Some("priority"),
+                Some(6_875_000),
+            ),
+            (
+                FastMode::Ultrafast,
+                Some("priority"),
                 Some(json!("priority")),
                 None,
                 Some("priority"),
                 Some(6_875_000),
             ),
             (FastMode::Ultrafast, None, None, None, None, Some(3_437_500)),
+            (
+                FastMode::Ultrafast,
+                None,
+                Some(json!("priority")),
+                None,
+                Some("default"),
+                Some(3_437_500),
+            ),
         ];
         let guardian_cases = [
             ("reviewer", None, 3_437_500),
@@ -9095,9 +9156,13 @@ async fn responses_should_observe_and_bill_the_outbound_service_tier_on_both_tra
                     .map(|value| value.to_str().unwrap()),
                 expected_hint.as_deref()
             );
+            // 显式 null 与缺失都不产生观测档位，但透传时正文应保留 null
+            let expected_field = expected_tier.map(|tier| json!(tier));
             assert_eq!(
                 outbound.get("service_tier"),
-                expected_tier.map(|tier| json!(tier)).as_ref()
+                expected_field
+                    .as_ref()
+                    .or(requested.as_ref().filter(|tier| tier.is_null()))
             );
             assert_eq!(operation, original);
             for (field, value) in body["client_metadata"]
@@ -13838,11 +13903,11 @@ async fn fast_policy_changes_preserve_the_websocket_continuation_and_meter_each_
         ]),
     )
     .unwrap();
-    for (index, (fast_mode, tier, cost)) in [
-        (FastMode::Default, "default", 2_525_000),
-        (FastMode::Enabled, "priority", 5_050_000),
-        (FastMode::Ultrafast, "ultrafast", 15_150_000),
-        (FastMode::Disabled, "default", 2_525_000),
+    for (index, (fast_mode, requested, tier, cost)) in [
+        (FastMode::Default, Some("default"), "default", 2_525_000),
+        (FastMode::Enabled, Some("default"), "priority", 5_050_000),
+        (FastMode::Ultrafast, None, "ultrafast", 15_150_000),
+        (FastMode::Disabled, Some("priority"), "default", 2_525_000),
     ]
     .into_iter()
     .enumerate()
@@ -13850,7 +13915,10 @@ async fn fast_policy_changes_preserve_the_websocket_continuation_and_meter_each_
         let previous = index
             .checked_sub(1)
             .map(|index| format!("resp_fast_turn_{index}"));
-        let mut body = json!({"model":"gpt-6.1-sol","input":"next turn","service_tier":"default","store":false});
+        let mut body = json!({"model":"gpt-6.1-sol","input":"next turn","store":false});
+        if let Some(requested) = requested {
+            body["service_tier"] = json!(requested);
+        }
         if let Some(previous) = &previous {
             body["previous_response_id"] = json!(previous);
         }

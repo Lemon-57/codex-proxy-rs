@@ -209,7 +209,7 @@ async function confirmActivationChange() {
       :description="t('fleetSettings.description')"
     >
       <template #actions>
-        <ZButton variant="plain" :disabled="initialLoading" @click="refreshAll">
+        <ZButton plain :disabled="initialLoading" @click="refreshAll">
           <template #icon>
             <RefreshCw
               class="size-4"

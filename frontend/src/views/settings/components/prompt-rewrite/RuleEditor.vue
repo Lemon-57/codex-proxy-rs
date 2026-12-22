@@ -133,9 +133,9 @@ async function confirm() {
       </ZFormItem>
       <ZFormItem :label="t('settings.promptRewrite.matchMode')">
         <template #label-extra>
-          <ZPopover class="-my-1" trigger="hover-click" placement="top-start">
+          <ZPopover class="-my-1" :trigger="['hover', 'click']" placement="top-start">
             <template #reference="{ open: helpOpen }">
-              <ZIconButton variant="link" :aria-label="t('settings.promptRewrite.matchHelp')" :aria-expanded="helpOpen" class="size-6!">
+              <ZIconButton link :aria-label="t('settings.promptRewrite.matchHelp')" :aria-expanded="helpOpen" class="size-6!">
                 <CircleAlert class="size-3.5" aria-hidden="true" />
               </ZIconButton>
             </template>

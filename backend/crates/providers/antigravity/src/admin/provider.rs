@@ -83,7 +83,7 @@ impl ProviderAdmin for AntigravityAdmin {
             "g1-pro-tier" => Some("Google AI Pro".to_owned()),
             "g1-ultra-tier" => Some("Google AI Ultra".to_owned()),
             "free-tier" => Some("Antigravity".to_owned()),
-            _ => None,
+            _ => crate::credential::quota::team_plan_display(plan).map(str::to_owned),
         }
     }
     fn supported_pricing_bands(&self) -> &'static [&'static str] {

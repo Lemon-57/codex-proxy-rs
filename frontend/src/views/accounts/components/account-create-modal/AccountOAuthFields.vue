@@ -92,7 +92,6 @@ const authUrl = computed(() => props.authorization.flow?.authorizationUrl ?? '')
         <ZFormItem :label="t('accounts.onboarding.verificationLink')">
           <template #extra>
             <ZIconButton
-              variant="solid"
               size="small"
               :aria-label="t('accounts.onboarding.copyVerificationLink')"
               :disabled="disabled"
@@ -145,7 +144,6 @@ const authUrl = computed(() => props.authorization.flow?.authorizationUrl ?? '')
         <ZFormItem :label="t('accounts.onboarding.authorizationLink')">
           <template #extra>
             <ZIconButton
-              variant="solid"
               size="small"
               :aria-label="t('accounts.onboarding.copyLink')"
               :disabled="disabled"

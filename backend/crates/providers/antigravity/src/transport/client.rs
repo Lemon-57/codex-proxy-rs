@@ -12,7 +12,7 @@ use std::{collections::BTreeMap, time::Duration};
 use url::Url;
 
 use super::failure::{network, sent, successful, unsent};
-use crate::profile::ClientProfile;
+use crate::profile::{ClientKind, ClientProfile};
 use gateway_core::engine::middleware::MiddlewareHeader;
 // Desktop 独立搜索使用固定任务指令，常规生成与计数使用账号画像
 static SEARCH_INSTRUCTION: std::sync::LazyLock<Result<&RawValue, serde_json::Error>> =
@@ -126,6 +126,7 @@ impl From<bool> for GenerateMode {
 
 pub(crate) struct CloudCodeClient {
     client: Client,
+    pub(super) client_kind: ClientKind,
     origin: Url,
     system_instruction: Box<RawValue>,
     use_quota_credits: bool,
@@ -172,6 +173,7 @@ impl CloudCodeClient {
     ) -> Result<Self, ProviderError> {
         Ok(Self {
             client,
+            client_kind: profile.client,
             origin: origin.clone(),
             use_quota_credits,
             system_instruction: RawValue::from_string(
@@ -266,13 +268,13 @@ impl CloudCodeClient {
         #[derive(Serialize)]
         struct Envelope<'a> {
             project: &'a str,
+            #[serde(rename = "requestId", skip_serializing_if = "Option::is_none")]
+            request_id: Option<String>,
             model: &'a str,
             #[serde(rename = "userAgent")]
             user_agent: &'static str,
             #[serde(rename = "requestType")]
             request_type: &'static str,
-            #[serde(rename = "requestId", skip_serializing_if = "Option::is_none")]
-            request_id: Option<String>,
             #[serde(rename = "enabledCreditTypes", skip_serializing_if = "Option::is_none")]
             enabled_credit_types: Option<[&'static str; 1]>,
             request: &'a RawValue,
@@ -293,20 +295,20 @@ impl CloudCodeClient {
         } else {
             options
         };
-        let request = super::request::request_body_with_options(
+        let prepared = super::request::request_body_with_options(
             body,
             instruction,
-            false,
-            Some(model),
+            Some((mode, model)),
             body_options,
         )?;
+        let cli_request_id = prepared.request_id;
         let request = if matches!(mode, GenerateMode::Json | GenerateMode::Stream)
             && model.starts_with("claude-")
         {
-            super::tool_ids::repair(request)
+            super::tool_ids::repair(prepared.body)
                 .map_err(|error| unsent(Kind::InvalidRequest).with_source(error))?
         } else {
-            request
+            prepared.body
         };
         let upstream_sse = matches!(
             mode,
@@ -340,10 +342,13 @@ impl CloudCodeClient {
                     } else {
                         "agent"
                     },
-                    request_id: cascade_id.map(|cascade_id| {
-                        let ts_ms = chrono::Utc::now().timestamp_millis();
-                        let attempt_id = uuid::Uuid::now_v7();
-                        format!("agent/{cascade_id}/{ts_ms}/{attempt_id}/1")
+                    // CLI 轨迹能还原出同一轮的请求标识时沿用它，其余请求按本地规则生成
+                    request_id: cli_request_id.clone().or_else(|| {
+                        cascade_id.map(|cascade_id| {
+                            let ts_ms = chrono::Utc::now().timestamp_millis();
+                            let attempt_id = uuid::Uuid::now_v7();
+                            format!("agent/{cascade_id}/{ts_ms}/{attempt_id}/1")
+                        })
                     }),
                     enabled_credit_types: self
                         .use_quota_credits
@@ -380,7 +385,7 @@ impl CloudCodeClient {
     ) -> Result<Response, ProviderError> {
         // Desktop 的计数封套只接受 Vertex CountTokensRequest，没有项目和生成控制字段
         let request =
-            super::request::request_body(body, Some(&self.system_instruction), true, None)?;
+            super::request::request_body(body, Some(&self.system_instruction), None)?.body;
         #[derive(Serialize)]
         struct Envelope<'a> {
             request: &'a RawValue,

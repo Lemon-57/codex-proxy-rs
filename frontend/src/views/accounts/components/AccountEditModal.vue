@@ -5,15 +5,14 @@ import { ZButton, ZDatePicker, ZDialog, ZForm, ZFormItem } from '@codex-proxy/ui
 import { computed, reactive, shallowRef, useTemplateRef } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { updateAccount } from '@/api'
-import AccountPlanBadge from '@/components/account-plan-badge/index.vue'
-import ProviderIconGroup from '@/components/ProviderIconGroup.vue'
 import { useAsyncAction } from '@/composables/useAsyncAction'
 import { notification as ZNotification } from '@/plugins/notification'
 import { providerAccounts } from '@/providers/accounts'
+import { dialogBusyProps } from '@/utils/dialog'
 import { useAccountSettingsFormRules } from '../composables/useAccountSettingsFormRules'
 import { accountNameUpdate } from '../utils/accountName'
 import { accountSchedulingValues, concurrencyLimitInput } from '../utils/schedulingForm'
-import AccountIdentityCell from './AccountIdentityCell.vue'
+import AccountIdentityCard from './AccountIdentityCard.vue'
 import AccountSettingsFields from './AccountSettingsFields.vue'
 
 const props = defineProps<{
@@ -105,26 +104,11 @@ async function requestSave() {
     destroy-on-close
     :title="t('accounts.editor.title')"
     width="52rem"
-    :show-close="!saving" :close-on-click-modal="!saving" :close-on-press-escape="!saving"
+    v-bind="dialogBusyProps(saving)"
     @closed="emit('closed')"
   >
     <ZForm ref="formElement" :model="form" :rules="rules" :validate-on-rule-change="false" scroll-to-error focus-on-error novalidate @submit="requestSave">
-      <div
-        class="flex flex-wrap items-center justify-between gap-4 rounded-z bg-z-fill-quaternary px-4 py-3.5"
-      >
-        <AccountIdentityCell
-          class="min-w-0 flex-1"
-          :account="account"
-          size="lg"
-        />
-        <div class="flex shrink-0 items-center gap-3">
-          <AccountPlanBadge :upstream="account.upstream" :authentication-kind="account.authenticationKind" :plan-type="account.planType" :plan-type-display="account.planTypeDisplay" size="sm" />
-          <ProviderIconGroup
-            :platform-icon="account.platformIcon" :provider="account.provider"
-            :authentication-kind="account.authenticationKind"
-          />
-        </div>
-      </div>
+      <AccountIdentityCard :account="account" />
 
       <AccountSettingsFields
         v-model:name="draft.name"

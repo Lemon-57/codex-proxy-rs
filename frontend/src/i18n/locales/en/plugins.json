@@ -206,7 +206,7 @@
       "removeIdentityMapping": "Remove identity mapping {value}"
     },
     "installation": {
-      "uploadPackage": "Upload package",
+      "uploadPackage": "Upload",
       "enterDigitHexadecimalDigest": "Please enter a 64-digit hexadecimal digest",
       "installNewVersion": "Install new version",
       "pluginPackageCannotExceedMib": "Plugin package cannot exceed 32 MiB",
@@ -511,6 +511,7 @@
       "maintenanceTasks": "Maintenance tasks",
       "httpRequest": "HTTP request",
       "allHttpRequests": "All HTTP requests",
+      "httpPaths": "Matches {paths}",
       "websocketMessages": "WebSocket messages",
       "allWebsocketMessages": "All WebSocket messages",
       "serviceCall": "Service call",

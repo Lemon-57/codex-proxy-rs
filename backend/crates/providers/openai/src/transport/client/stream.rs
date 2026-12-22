@@ -32,7 +32,7 @@ use crate::transport::{
     headers::websocket_header_pairs,
     protocol::{
         responses::{
-            CodexResponsesRequest, HistoryProtocol, TransportRequirement,
+            AccountSwitch, CodexResponsesRequest, HistoryProtocol, TransportRequirement,
             is_replaceable_response_prelude, transport_requirement,
         },
         websocket::{
@@ -73,13 +73,14 @@ impl CodexBackendClient {
         context: CodexRequestContext<'_>,
         body: &mut serde_json::Value,
         headers: &mut HeaderMap,
+        match_history: bool,
     ) {
         profile.apply_response_identity(body);
         super::super::correlation::scope_request(
             body,
             headers,
             CorrelationScope::for_request(context.client_api_key_id, context.installation_id),
-            request.omit_session_ids,
+            request.account_switch.is_some() && !match_history,
             (self.protocol == OpenAiUpstreamProtocol::Codex)
                 .then_some(request.guardian_role)
                 .flatten(),
@@ -129,6 +130,7 @@ impl CodexBackendClient {
                 context,
                 &mut projection.body,
                 &mut headers,
+                false,
             );
             self.apply_privacy(&mut projection.body, &mut headers)?;
             crate::compat::normalize_responses_lite_body(
@@ -143,7 +145,8 @@ impl CodexBackendClient {
             {
                 crate::compat::normalize_codex_outbound_input(
                     body,
-                    projection.original_items.as_mut(),
+                    projection.original.account_switch.is_some(),
+                    projection.input_edits.as_mut(),
                 );
             }
             let encoded = serde_json::to_vec(&projection.body)
@@ -353,7 +356,20 @@ impl CodexBackendClient {
             );
         }
         let mut body = serde_json::Value::Object(std::mem::take(websocket_request.body_mut()));
-        self.apply_response_context(&profile, request, context, &mut body, &mut headers);
+        let can_reduce_history = self.protocol == OpenAiUpstreamProtocol::Codex
+            && self.outbound_middleware.is_none()
+            && requirement == TransportRequirement::NewChain
+            && (request.stream() || request.history_protocol == HistoryProtocol::Chat)
+            && !request.websocket_frame
+            && request.downstream_websocket_connection_id.is_none();
+        self.apply_response_context(
+            &profile,
+            request,
+            context,
+            &mut body,
+            &mut headers,
+            can_reduce_history,
+        );
         let original_headers = self.privacy.as_ref().map(|_| headers.clone());
         self.apply_privacy(&mut body, &mut headers)?;
         // WS 逐帧 Lite 标记来自 metadata；缺少投影时才采用握手头
@@ -397,7 +413,8 @@ impl CodexBackendClient {
             if self.protocol == OpenAiUpstreamProtocol::Codex {
                 crate::compat::normalize_codex_outbound_input(
                     frame.body_mut(),
-                    projection.original_items.as_mut(),
+                    request.account_switch.is_some(),
+                    projection.input_edits.as_mut(),
                 );
             }
         };
@@ -430,6 +447,13 @@ impl CodexBackendClient {
             &headers,
             &self.middleware_headers,
             original_headers.as_ref(),
+            request
+                .account_switch
+                .as_ref()
+                .zip(CorrelationScope::for_request(
+                    context.client_api_key_id,
+                    context.installation_id,
+                )),
         );
         if let Some(profile) = outbound_profile {
             connection_profile.push('\0');
@@ -511,12 +535,6 @@ impl CodexBackendClient {
             ),
         )
         .await;
-        let can_reduce_history = self.protocol == OpenAiUpstreamProtocol::Codex
-            && plugin_payload.is_none()
-            && requirement == TransportRequirement::NewChain
-            && (request.stream() || request.history_protocol == HistoryProtocol::Chat)
-            && !request.websocket_frame
-            && request.downstream_websocket_connection_id.is_none();
         if let Ok(WebSocketFastPath::Ready(socket)) = &mut prepared {
             socket.prepare_continuation(
                 can_reduce_history.then_some(websocket_request),
@@ -527,6 +545,9 @@ impl CodexBackendClient {
             );
         }
         if plugin_payload.is_none() {
+            if can_reduce_history && request.account_switch.is_some() {
+                super::super::correlation::omit_git_session_ids(websocket_request.body_mut());
+            }
             prepare_input(websocket_request);
         }
         // 审计未启用时跳过 artifact 构造：payload 快照会深拷贝整个请求 body，
@@ -889,6 +910,7 @@ fn websocket_connection_profile(
     headers: &HeaderMap,
     middleware_headers: &[gateway_core::engine::middleware::MiddlewareHeader],
     original_headers: Option<&HeaderMap>,
+    switched: Option<(&AccountSwitch, CorrelationScope<'_>)>,
 ) -> String {
     let mut profile = [
         "originator",
@@ -946,8 +968,18 @@ fn websocket_connection_profile(
             digest.update(name.as_bytes());
             digest.update(headers.get_all(name).iter().count().to_le_bytes());
             for value in headers.get_all(name) {
-                digest.update(value.len().to_le_bytes());
-                digest.update(value.as_bytes());
+                let metadata = if name == "x-codex-turn-metadata"
+                    && let Some((switch, scope)) = switched
+                {
+                    super::super::correlation::switched_turn_metadata_profile(value, switch, scope)
+                } else {
+                    None
+                };
+                let bytes = metadata
+                    .as_ref()
+                    .map_or_else(|| value.as_bytes(), |s| s.as_bytes());
+                digest.update(bytes.len().to_le_bytes());
+                digest.update(bytes);
             }
         }
         // 改写后的握手头必须参与池身份，避免复用仍携带旧隐私值的连接

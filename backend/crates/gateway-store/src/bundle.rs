@@ -290,6 +290,10 @@ async fn connect(
     .with_account_error_protection(cooldowns.clone())
     .with_budget(Arc::new(budgets))
     .with_session_affinity(Arc::clone(&provider_session_affinity))
+    .with_session_protection(Arc::new(redis::RedisSessionProtectionRepository::new(
+        redis_connection.clone(),
+        REDIS_NAMESPACE,
+    )?))
     .with_client_retry_store(Arc::new(redis::RedisClientRetryRepository::new(
         redis_connection.clone(),
         REDIS_NAMESPACE,

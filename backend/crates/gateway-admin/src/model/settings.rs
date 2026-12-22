@@ -98,11 +98,13 @@ pub struct RuntimeSettingsValues {
     pub overload_retry_delays_seconds: Vec<u32>,
     pub openai_guardian_reserved_concurrency: u32,
     pub account_affinity: gateway_core::account::AccountAffinity,
+    pub migrate_session_on_account_loss: bool,
     pub max_account_rotations: u32,
     pub session_affinity_ttl_hours: u32,
     pub responses_max_decompressed_body_bytes: u64,
     pub smart_scheduling: gateway_core::account::SmartSchedulingConfig,
     pub quota_reset_window_weights: gateway_core::account::QuotaResetConfig,
+    pub require_codex_client: bool,
     pub min_codex_desktop_version: Option<String>,
     pub min_codex_cli_version: Option<String>,
     pub usage_retention_days: u32,
@@ -110,6 +112,7 @@ pub struct RuntimeSettingsValues {
     pub audit_retention_days: u32,
     pub prompt_rewrite_rules: Vec<gateway_core::settings::prompt_rewrite::PromptRewriteRule>,
     pub account_error_protection: gateway_core::account::AccountErrorProtection,
+    pub session_error_protection: gateway_core::account::SessionErrorProtection,
     pub account_warmup_enabled: bool,
     pub account_warmup_cron: String,
     pub account_warmup_model: Option<String>,
@@ -284,6 +287,7 @@ impl RuntimeSettingsValues {
             self.audit_retention_days,
         )?;
         self.account_error_protection.validate()?;
+        self.session_error_protection.validate()?;
         gateway_core::provider_ports::ProviderWarmupPolicy::validate_values(
             self.account_warmup_enabled,
             &self.account_warmup_cron,

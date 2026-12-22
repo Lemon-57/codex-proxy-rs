@@ -31,6 +31,7 @@ export {
   getAccountConcurrency,
   getAccountDetail,
   getAccounts,
+  MAX_ACCOUNT_BATCH_UPDATE,
   recoverAccount,
   updateAccount,
 } from './management'

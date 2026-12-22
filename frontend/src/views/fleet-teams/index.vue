@@ -257,7 +257,7 @@ function handleRecover(payload: Parameters<typeof recoverTeam>[0]) {
       :description="t('fleetTeams.description')"
     >
       <template #actions>
-        <ZButton variant="plain" @click="openTaskPanel">
+        <ZButton plain @click="openTaskPanel">
           <template #icon>
             <ClipboardList class="size-4" :class="{ 'text-z-primary-text': activeJobCount > 0 }" />
           </template>
@@ -269,7 +269,7 @@ function handleRecover(payload: Parameters<typeof recoverTeam>[0]) {
             {{ activeJobCount }}
           </span>
         </ZButton>
-        <ZButton variant="plain" :loading="loading" @click="refreshCurrent">
+        <ZButton plain :loading="loading" @click="refreshCurrent">
           <template #icon>
             <RefreshCw class="size-4" :class="{ 'animate-spin motion-reduce:animate-none': loading }" />
           </template>
@@ -298,11 +298,11 @@ function handleRecover(payload: Parameters<typeof recoverTeam>[0]) {
       <template #body>
         <div class="flex h-full min-h-0 flex-col">
           <div class="mb-3 flex flex-wrap items-center gap-3">
-            <ZButton variant="plain" :disabled="actionBusy || loading || !filteredTeams.length" @click="toggleFiltered">
+            <ZButton plain :disabled="actionBusy || loading || !filteredTeams.length" @click="toggleFiltered">
               {{ allChecked ? t('fleetTeams.detail.clearSelection') : t('fleetTeams.detail.selectFiltered', { count: filteredTeams.length }) }}
             </ZButton>
             <span class="text-z-xs text-z-text-secondary">{{ t('fleetTeams.detail.checkedTeams', { count: checkedTeams.length }) }}</span>
-            <ZButton type="danger" variant="plain" :disabled="!checkedTeams.length || actionBusy || loading" @click="requestDeleteTeam()">
+            <ZButton type="danger" plain :disabled="!checkedTeams.length || actionBusy || loading" @click="requestDeleteTeam()">
               <template #icon>
                 <Trash2 class="size-4" />
               </template>

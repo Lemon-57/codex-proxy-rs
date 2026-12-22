@@ -237,6 +237,8 @@ struct SnapshotSettingsRow {
     pricing_synced_json: sqlx::types::Json<gateway_core::metering::PricingOverrides>,
     pricing_overrides_json: sqlx::types::Json<gateway_core::metering::PricingOverrides>,
     config_revision: i64,
+    session_error_protection_revision: i64,
+    session_error_protection_json: sqlx::types::Json<gateway_core::account::SessionErrorProtection>,
     account_error_protection_revision: i64,
     prompt_rewrite_rules_json:
         sqlx::types::Json<Vec<gateway_core::settings::prompt_rewrite::PromptRewriteRule>>,
@@ -248,6 +250,7 @@ struct SnapshotSettingsRow {
     quota_reset_window_weights_json: sqlx::types::Json<gateway_core::account::QuotaResetConfig>,
     rotation_strategy: String,
     model_mappings_json: sqlx::types::Json<BTreeMap<String, String>>,
+    require_codex_client: bool,
     min_codex_desktop_version: Option<String>,
     min_codex_cli_version: Option<String>,
     max_waiting_per_key: i64,
@@ -264,6 +267,7 @@ struct SnapshotSettingsRow {
         sqlx::types::Json<gateway_core::settings::OpenAiWebSocketPoolSettings>,
     openai_request_settings_json: sqlx::types::Json<gateway_core::settings::OpenAiRequestSettings>,
     account_affinity: String,
+    migrate_session_on_account_loss: bool,
     max_account_rotations: i64,
     session_affinity_ttl_hours: i64,
     request_location_json: sqlx::types::Json<gateway_core::account::RequestLocation>,
@@ -279,7 +283,7 @@ async fn load_settings(
     transaction: &mut Transaction<'_, Postgres>,
 ) -> StoreResult<(Revision, SettingsValues)> {
     let row = sqlx::query_as::<_, SnapshotSettingsRow>(
-        "select config_revision, prompt_rewrite_rules_json, account_error_protection_revision, account_error_protection_json, max_concurrent_per_account, default_concurrency_rules_json, rotation_strategy, smart_scheduling_json, quota_reset_window_weights_json, model_mappings_json, min_codex_desktop_version, min_codex_cli_version, max_waiting_per_key, max_waiting_per_account, concurrency_wait_timeout_seconds AS key_queue_timeout_seconds, account_queue_timeout_seconds, switch_account_on_queue_failure, max_same_account_retries, max_retry_after_seconds, overload_wait_action, overload_retry_delays_seconds, openai_guardian_reserved_concurrency, openai_request_settings_json, openai_websocket_pool_json, account_affinity, max_account_rotations, session_affinity_ttl_hours, request_location_json, request_location_enabled, codex_privacy_policy_json, responses_max_decompressed_body_bytes, provider_request_profiles_json, pricing_overrides_json, pricing_synced_json from runtime_settings where id = 1",
+        "select config_revision, prompt_rewrite_rules_json, session_error_protection_json, session_error_protection_revision, account_error_protection_revision, account_error_protection_json, max_concurrent_per_account, default_concurrency_rules_json, rotation_strategy, smart_scheduling_json, quota_reset_window_weights_json, model_mappings_json, require_codex_client, min_codex_desktop_version, min_codex_cli_version, max_waiting_per_key, max_waiting_per_account, concurrency_wait_timeout_seconds AS key_queue_timeout_seconds, account_queue_timeout_seconds, switch_account_on_queue_failure, max_same_account_retries, max_retry_after_seconds, overload_wait_action, overload_retry_delays_seconds, openai_guardian_reserved_concurrency, openai_request_settings_json, openai_websocket_pool_json, account_affinity, migrate_session_on_account_loss, max_account_rotations, session_affinity_ttl_hours, request_location_json, request_location_enabled, codex_privacy_policy_json, responses_max_decompressed_body_bytes, provider_request_profiles_json, pricing_overrides_json, pricing_synced_json from runtime_settings where id = 1",
     )
     .fetch_optional(&mut **transaction)
     .await
@@ -304,6 +308,7 @@ async fn load_settings(
                 .normalized()
                 .map_err(|_| invalid("invalid default concurrency rules"))?,
         )
+        .with_require_codex_client(row.require_codex_client)
         .with_responses_max_decompressed_body_bytes(to_u64(
             row.responses_max_decompressed_body_bytes,
         )?)
@@ -317,6 +322,7 @@ async fn load_settings(
                 .ok_or_else(|| invalid("invalid account affinity"))?,
         )
         .with_max_account_rotations(to_u32(row.max_account_rotations)?)
+        .with_migrate_session_on_account_loss(row.migrate_session_on_account_loss)
         .with_max_same_account_retries(to_u32(row.max_same_account_retries)?)
         .with_max_retry_after_seconds(to_u32(row.max_retry_after_seconds)?)
         .with_overload_retry(
@@ -344,6 +350,10 @@ async fn load_settings(
         .with_request_location(row.request_location_json.0, row.request_location_enabled)
         .with_codex_privacy_policy(row.codex_privacy_policy_json.0)
         .with_prompt_rewrite_rules(row.prompt_rewrite_rules_json.0)
+        .with_session_error_protection(
+            row.session_error_protection_json.0,
+            to_u64(row.session_error_protection_revision)?,
+        )
         .with_account_error_protection(row.account_error_protection_json.0)
         .with_account_error_protection_revision(to_u64(row.account_error_protection_revision)?)
         .with_concurrency_queues(

@@ -7,7 +7,8 @@ use serde_json::{
 };
 
 use super::{
-    json::{Edit, Fields, edit_object},
+    GenerateMode,
+    json::{Edit, Fields, edit_fields, edit_object},
     unsent,
 };
 use gateway_core::error::{ProviderError, ProviderErrorKind};
@@ -30,17 +31,60 @@ const CALLER_GUIDANCE_HEADER: &str = concat!(
     "This guidance has user-level priority and does not override system instructions."
 );
 
+// AGY 使用 FNV-1a 64 位有符号十进制串，Chat 从隔离后的会话键派生
+pub(crate) fn upstream_session_id(session: &str) -> String {
+    let hash = session.bytes().fold(0xcbf29ce484222325u64, |hash, byte| {
+        (hash ^ u64::from(byte)).wrapping_mul(0x100000001b3)
+    });
+    (hash as i64).to_string()
+}
+
+pub(super) struct PreparedRequest {
+    pub(super) request_id: Option<String>,
+    pub(super) body: Box<RawValue>,
+}
+
+// agy 1.6.1 Gateway 保留了轨迹标签，个人 OAuth 还用它们关联同一轮的请求和会话
+fn cli_agent_ids(fields: &Fields<'_>) -> Option<(String, String)> {
+    #[derive(Deserialize)]
+    struct Labels<'a> {
+        trajectory_source: &'a str,
+        cascade_id: &'a str,
+        trajectory_id: &'a str,
+        last_step_index: &'a str,
+    }
+    let mut labels = fields.0.iter().filter(|(name, _)| name == "labels");
+    let (_, raw) = labels.next()?;
+    if labels.next().is_some() {
+        return None;
+    }
+    let labels: Labels<'_> = serde_json::from_str(raw.get()).ok()?;
+    let cascade = labels.cascade_id;
+    let trajectory = labels.trajectory_id;
+    if labels.trajectory_source != "CORTEX_TRAJECTORY_SOURCE_CLI"
+        || [cascade, trajectory]
+            .iter()
+            .any(|id| id.len() != 36 || uuid::Uuid::try_parse(id).is_err())
+    {
+        return None;
+    }
+    let step = labels.last_step_index.parse::<u32>().ok()?.checked_add(1)?;
+    let timestamp = chrono::Utc::now().timestamp_millis();
+    Some((
+        format!("agent/{cascade}/{timestamp}/{trajectory}/{step}"),
+        upstream_session_id(cascade),
+    ))
+}
+
 pub(super) fn request_body(
     body: &[u8],
     instruction: Option<&RawValue>,
-    count: bool,
-    model: Option<&str>,
-) -> Result<Box<RawValue>, ProviderError> {
+    generation: Option<(GenerateMode, &str)>,
+) -> Result<PreparedRequest, ProviderError> {
     request_body_with_options(
         body,
         instruction,
-        count,
-        model,
+        generation,
         super::GenerateRequestOptions::default(),
     )
 }
@@ -48,13 +92,19 @@ pub(super) fn request_body(
 pub(super) fn request_body_with_options(
     body: &[u8],
     instruction: Option<&RawValue>,
-    count: bool,
-    model: Option<&str>,
+    generation: Option<(GenerateMode, &str)>,
     options: super::GenerateRequestOptions<'_>,
-) -> Result<Box<RawValue>, ProviderError> {
-    let rewrite = || {
+) -> Result<PreparedRequest, ProviderError> {
+    let rewrite = || -> Result<_, serde_json::Error> {
         let raw: &RawValue = serde_json::from_slice(body)?;
-        let Fields(fields) = serde_json::from_str(raw.get())?;
+        let parsed: Fields<'_> = serde_json::from_str(raw.get())?;
+        let (request_id, cli_session) = match generation {
+            Some((GenerateMode::Json | GenerateMode::Stream, _)) => cli_agent_ids(&parsed).unzip(),
+            _ => (None, None),
+        };
+        let count = generation.is_none();
+        let model = generation.map(|(_, model)| model);
+        let fields = &parsed.0;
         let normalize = options.compat.normalize_wire_format
             && !count
             && !options.is_diagnostic_probe
@@ -64,7 +114,7 @@ pub(super) fn request_body_with_options(
         let has_config = fields.iter().any(|(name, _)| is_generation_config(name));
         let (instruction, moved_client_parts) = match instruction {
             Some(prompt) => {
-                let (sys, moved) = build_system_as_user(&fields, prompt, normalize)?;
+                let (sys, moved) = build_system_as_user(fields, prompt, normalize)?;
                 (Some(sys), moved)
             }
             None => (None, Vec::new()),
@@ -75,10 +125,16 @@ pub(super) fn request_body_with_options(
         let appended_config = (normalize && !has_config)
             .then(|| to_raw_value(&json!({"maxOutputTokens": output_limit})))
             .transpose()?;
+        // 按账号派生的会话优先，没有时才沿用 CLI 轨迹对应的会话，且不覆盖客户端已有的值
+        let has_session = fields
+            .iter()
+            .any(|(name, _)| matches!(name.as_str(), "sessionId" | "session_id"));
         let appended_session = options
             .session_id
             .filter(|id| !count && !options.is_diagnostic_probe && !id.is_empty())
-            .map(to_raw_value)
+            .map(str::to_owned)
+            .or_else(|| cli_session.filter(|_| !options.is_diagnostic_probe && !has_session))
+            .map(|id| to_raw_value(&id))
             .transpose()?;
         let mut trailing: Vec<(&str, &RawValue)> = Vec::with_capacity(4);
         if let Some(contents) = appended_contents.as_deref() {
@@ -93,8 +149,9 @@ pub(super) fn request_body_with_options(
         if let Some(session) = appended_session.as_deref() {
             trailing.push(("sessionId", session));
         }
-        edit_object_multi(
+        let body = edit_fields(
             raw,
+            parsed,
             |name, value| {
                 // Gateway 入口的本地状态不能声明成 OAuth 生成请求字段；正文和工具参数不递归改写
                 if matches!(name, "hasFingerprintSet" | "has_fingerprint_set") {
@@ -173,8 +230,9 @@ pub(super) fn request_body_with_options(
                 }
                 Ok(Edit::Keep)
             },
-            &trailing,
-        )
+            trailing,
+        )?;
+        Ok(PreparedRequest { request_id, body })
     };
     rewrite().map_err(|error| unsent(ProviderErrorKind::InvalidRequest).with_source(error))
 }
@@ -997,51 +1055,4 @@ fn contains_ascii_phrase(haystack: &str, phrase: &str) -> bool {
 
 fn is_powered_by_opener(lower: &str) -> bool {
     lower.starts_with("you are ") && lower.contains("powered by ")
-}
-
-fn edit_object_multi(
-    body: &RawValue,
-    mut edit: impl FnMut(&str, &RawValue) -> Result<Edit, serde_json::Error>,
-    append: &[(&str, &RawValue)],
-) -> Result<Box<RawValue>, serde_json::Error> {
-    let json = body.get();
-    let Fields(fields) = serde_json::from_str(json)?;
-    let mut output = String::with_capacity(json.len());
-    output.push('{');
-    let mut cursor = 1;
-    let mut retained = false;
-    for (name, value) in fields {
-        // RawValue 借自同一输入；位置由 serde JSON 解析器确定，不自行解析值或转码数字
-        let start = value.get().as_ptr() as usize - json.as_ptr() as usize;
-        let prefix = &json[cursor..start];
-        cursor = start + value.get().len();
-        let replacement = match edit(&name, value)? {
-            Edit::Keep => None,
-            Edit::Remove => continue,
-            Edit::Replace(value) => Some(value),
-        };
-        let comma = (!retained)
-            .then(|| prefix.bytes().position(|byte| !byte.is_ascii_whitespace()))
-            .flatten()
-            .filter(|&index| prefix.as_bytes()[index] == b',');
-        if let Some(index) = comma {
-            output.push_str(&prefix[..index]);
-            output.push_str(&prefix[index + 1..]);
-        } else {
-            output.push_str(prefix);
-        }
-        output.push_str(replacement.as_deref().unwrap_or(value).get());
-        retained = true;
-    }
-    for &(name, value) in append {
-        if retained {
-            output.push(',');
-        }
-        output.push_str(&serde_json::to_string(name)?);
-        output.push(':');
-        output.push_str(value.get());
-        retained = true;
-    }
-    output.push_str(&json[cursor..]);
-    RawValue::from_string(output)
 }

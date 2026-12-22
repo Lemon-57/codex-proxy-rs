@@ -18,7 +18,7 @@ import AntigravityQueryCard from './components/AntigravityQueryCard.vue'
 import SettingsBackupSection from './components/backup/index.vue'
 import ClientVersionSettings from './components/client-version/index.vue'
 import ConcurrencyPolicyCard from './components/ConcurrencyPolicyCard.vue'
-import AccountErrorProtectionCard from './components/error-protection/index.vue'
+import ErrorProtectionCard from './components/error-protection/index.vue'
 import GuardianReviewCard from './components/GuardianReviewCard.vue'
 import ModelAliasesCard from './components/ModelAliasesCard.vue'
 import OpenAiRequestCard from './components/OpenAiRequestCard.vue'
@@ -133,6 +133,8 @@ const formRef = useTemplateRef<InstanceType<typeof ZForm>>('formElement')
 const formModel = computed(() => ({ ...form, modelMappings: mappings.value }))
 const rules = useSettingsFormRules(() => form)
 
+const protectionCard = useTemplateRef<InstanceType<typeof ErrorProtectionCard>>('protectionCard')
+
 async function requestSave() {
   if (disabled.value || !hasChanges.value)
     return
@@ -144,6 +146,7 @@ async function requestSave() {
     const path = Object.keys(errors ?? {})[0]
     if (!path)
       return
+    protectionCard.value?.showField(path)
     const field = formRef.value?.getField(path)
     const target = field?.$el?.closest('[data-settings-section]')?.getAttribute('data-settings-section')
     const targetProvider = field?.$el?.closest('[data-settings-provider]')?.getAttribute('data-settings-provider')
@@ -204,7 +207,7 @@ watch(() => !loading.value && route.hash === '#reset-credits', async (ready) => 
       <ProviderSelect v-if="section === 'upstream'" :model-value="provider" display="label" class="w-full @sm/settings:w-auto @max-sm/settings:[&>button]:px-2" :aria-label="t('settings.page.providerLabel')" :disabled="disabled" @update:model-value="switchProvider" />
       <div v-if="isBasicSection || hasChanges" class="ml-auto flex items-center justify-end gap-2">
         <span v-if="hasChanges" class="mr-1 size-1.5 shrink-0 rounded-full bg-z-warning" aria-hidden="true" />
-        <ZIconButton v-if="hasChanges" :aria-label="t('settings.page.undoAllBasicSettingsChanges')" variant="solid" :disabled="saving || loading || detectingLocation" @click="resetForm">
+        <ZIconButton v-if="hasChanges" :aria-label="t('settings.page.undoAllBasicSettingsChanges')" :disabled="saving || loading || detectingLocation" @click="resetForm">
           <Undo2 class="size-4" />
         </ZIconButton>
         <ZButton type="primary" :loading="saving" :disabled="disabled || !hasChanges" @click="requestSave">
@@ -255,11 +258,18 @@ watch(() => !loading.value && route.hash === '#reset-credits', async (ready) => 
             />
             <AccountAffinityCard
               v-model="form.accountAffinity"
+              v-model:migrate-session-on-account-loss="form.migrateSessionOnAccountLoss"
               v-model:ttl-hours="sessionAffinityTtlHoursValue"
               :disabled="disabled"
             />
             <TokenRefreshCard v-model:refresh-margin-seconds="refreshMarginSecondsValue" v-model:refresh-concurrency="refreshConcurrencyValue" />
-            <AccountErrorProtectionCard v-model="form.accountErrorProtection" class="col-span-full" :disabled="disabled" />
+            <ErrorProtectionCard
+              ref="protectionCard"
+              v-model:account="form.accountErrorProtection"
+              v-model:session="form.sessionErrorProtection"
+              class="col-span-full"
+              :disabled="disabled"
+            />
             <PromptRewriteRulesCard v-model="form.promptRewriteRules" :ready="!loading && !error" :disabled="disabled" class="col-span-full" />
             <ModelAliasesCard
               :mappings="mappings"
@@ -331,9 +341,10 @@ watch(() => !loading.value && route.hash === '#reset-credits', async (ready) => 
                   v-model:model="form.accountWarmupModel"
                 />
                 <ClientVersionSettings
+                  v-model:require-codex-client="form.requireCodexClient"
                   v-model:min-codex-desktop-version="form.minCodexDesktopVersion"
                   v-model:min-codex-cli-version="form.minCodexCliVersion"
-                  :loading="loading"
+                  :disabled="disabled"
                 />
                 <div class="col-span-full min-w-0">
                   <PrivacyPolicyCard v-model="form.codexPrivacyPolicy" :disabled="disabled" />

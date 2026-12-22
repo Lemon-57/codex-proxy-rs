@@ -13,13 +13,13 @@ defineProps<{
 
 <template>
   <ZPopover
-    trigger="hover-click"
-    :hover-delay="500"
+    :trigger="['hover', 'click']"
+    :show-after="500"
     placement="right"
   >
     <template #reference="{ open }">
       <ZIconButton
-        variant="link"
+        link
         :type="tone === 'warning' ? 'warning' : 'primary'"
         class="size-4! rounded-full!"
         :aria-label="triggerLabel"

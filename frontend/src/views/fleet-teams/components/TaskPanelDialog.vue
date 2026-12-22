@@ -429,7 +429,7 @@ function jobSkippedDetails(job: FleetTeamJob) {
         </ZTag>
         <span>{{ t('fleetTeams.jobs.recentCount', { count: jobs.length }) }}</span>
       </div>
-      <ZButton variant="plain" :loading="loading" @click="emit('refresh')">
+      <ZButton plain :loading="loading" @click="emit('refresh')">
         <template #icon>
           <RefreshCw class="size-4" :class="{ 'animate-spin motion-reduce:animate-none': loading }" />
         </template>
@@ -486,7 +486,7 @@ function jobSkippedDetails(job: FleetTeamJob) {
               <ZButton
                 v-if="canCancel(job)"
                 size="small"
-                variant="plain"
+                plain
                 :loading="cancellingIds.has(job.id)"
                 :disabled="job.cancelRequested === true"
                 @click="emit('cancel', job.id)"

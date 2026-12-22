@@ -20,9 +20,9 @@ const canHover = useMediaQuery('(hover: hover)')
     <ZPopover
       v-if="groups.length > 1"
       class="shrink-0"
-      :trigger="canHover ? 'hover-click' : 'click'"
+      :trigger="canHover ? ['hover', 'click'] : 'click'"
       placement="top-start"
-      :hover-delay="240"
+      :show-after="240"
     >
       <template #reference="{ open }">
         <button

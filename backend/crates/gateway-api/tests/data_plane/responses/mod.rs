@@ -245,6 +245,39 @@ fn guardian_roles_should_use_complete_current_request_identity_before_header_pro
 }
 
 #[test]
+fn session_protection_requires_an_explicit_bounded_identity_and_skips_warmup() {
+    let mut base = json!({
+        "model":"smart-code", "input":"hello", "prompt_cache_key":"cache",
+        "client_metadata":{"thread_id":"child", "turn_id":"turn"}
+    });
+    for (id, generate, expected) in [
+        (Value::Null, true, None),
+        (json!("root"), false, None),
+        (json!("  "), true, None),
+        (json!("invalid\nid"), true, None),
+        (json!("x".repeat(257)), true, None),
+        (json!("界".repeat(86)), true, None),
+        (json!("root"), true, Some("root")),
+    ] {
+        let mut body = base.clone();
+        body["generate"] = json!(generate);
+        body["client_metadata"]["session_id"] = id;
+        let decoded = generate_request(body.clone());
+        assert_eq!(generate_operation(&decoded).client_session_id(), expected);
+        assert_eq!(Value::Object(openai_wire_body(&decoded).clone()), body);
+    }
+
+    // 仅声明预热类型不能让真实推理绕过会话保护
+    base["client_metadata"]["session_id"] = json!("root");
+    base["client_metadata"]["x-codex-turn-metadata"] = json!(r#"{"request_kind":"prewarm"}"#);
+    let decoded = generate_request(base);
+    assert_eq!(
+        generate_operation(&decoded).client_session_id(),
+        Some("root")
+    );
+}
+
+#[test]
 fn decoder_should_attach_only_identified_codex_inference_turns() {
     let body = json!({"model":"smart-code", "input":"hello", "client_metadata": {
         "thread_id":"thread", "turn_id":"turn", "x-codex-turn-metadata": r#"{"request_kind":"turn"}"#

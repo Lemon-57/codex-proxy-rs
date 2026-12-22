@@ -12,11 +12,12 @@ const infoId = useId()
 </script>
 
 <template>
-  <ZPopover v-model="infoOpen" placement="bottom-start" trigger="hover-click">
+  <ZPopover v-model="infoOpen" placement="bottom-start" :trigger="['hover', 'click']">
     <template #reference>
       <ZIconButton
-        variant="link"
+        link
         size="small"
+        class="size-6!"
         :aria-label="t('settings.pricing.unitHelp')"
         :aria-expanded="infoOpen"
         :aria-controls="infoOpen ? infoId : undefined"

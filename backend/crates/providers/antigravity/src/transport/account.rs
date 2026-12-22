@@ -109,6 +109,8 @@ pub(crate) struct QuotaGroup {
     #[serde(skip_serializing)]
     pub(crate) description: Option<String>,
     pub(crate) display_name: String,
+    // Workspace 的说明性分组可以没有额度桶
+    #[serde(default)]
     pub(crate) buckets: Vec<QuotaBucket>,
 }
 
@@ -135,10 +137,14 @@ impl CloudCodeClient {
         &self,
         token: &str,
     ) -> Result<AccountInfo, ProviderError> {
+        let metadata = match self.client_kind {
+            crate::profile::ClientKind::Cli => json!({"ideType":"ANTIGRAVITY"}),
+            crate::profile::ClientKind::Desktop => json!({}),
+        };
         let info: AccountInfo = control(
             self.post("loadCodeAssist", token)
                 .timeout(std::time::Duration::from_secs(15))
-                .json(&json!({"metadata":{}})),
+                .json(&json!({"metadata":metadata})),
             token,
         )
         .await?;

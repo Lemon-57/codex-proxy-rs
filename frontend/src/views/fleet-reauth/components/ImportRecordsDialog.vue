@@ -68,7 +68,7 @@ function toneTag(tone: FleetReauthImportEntry['view']['tone']) {
           v-for="option in filters"
           :key="option.value"
           size="small"
-          variant="plain"
+          plain
           :type="filter === option.value ? 'primary' : 'default'"
           :aria-pressed="filter === option.value"
           @click="filter = option.value"

@@ -268,10 +268,10 @@ function statusClass(status: PreviewTableRow['status']) {
                   </template>
                   {{ t('appearance.preview.components.exportData') }}
                 </ZButton>
-                <ZButton variant="text">
+                <ZButton text>
                   {{ t('appearance.preview.components.dealWithItLater') }}
                 </ZButton>
-                <ZButton type="danger" variant="plain">
+                <ZButton type="danger" plain>
                   <template #icon>
                     <Trash2 class="size-4" />
                   </template>
@@ -305,16 +305,16 @@ function statusClass(status: PreviewTableRow['status']) {
               </div>
               <div class="flex items-center gap-2">
                 <ZBadge is-dot :hidden="!notifications">
-                  <ZIconButton :aria-label="t('appearance.preview.components.notification')" variant="solid">
+                  <ZIconButton :aria-label="t('appearance.preview.components.notification')">
                     <ZMotionIcon>
                       <Bell />
                     </ZMotionIcon>
                   </ZIconButton>
                 </ZBadge>
-                <ZIconButton :aria-label="t('appearance.preview.components.moreActions')" variant="solid">
+                <ZIconButton :aria-label="t('appearance.preview.components.moreActions')">
                   <MoreHorizontal />
                 </ZIconButton>
-                <ZIconButton :aria-label="t('appearance.preview.components.deleteRecord')" type="danger">
+                <ZIconButton text :aria-label="t('appearance.preview.components.deleteRecord')" type="danger">
                   <Trash2 />
                 </ZIconButton>
               </div>
@@ -355,6 +355,7 @@ function statusClass(status: PreviewTableRow['status']) {
                 <ZInputNumber
                   v-model="controlHeight"
                   size="small"
+                  align="right"
                   :aria-label="t('appearance.preview.components.componentExampleControlHeight')"
                   :min="28"
                   :max="52"
@@ -423,7 +424,7 @@ function statusClass(status: PreviewTableRow['status']) {
               <ZTag v-if="syncTagVisible" type="info" round closable @close="syncTagVisible = false">
                 {{ t('appearance.preview.components.synchronizing') }}
               </ZTag>
-              <ZButton v-else size="small" variant="text" @click="syncTagVisible = true">
+              <ZButton v-else size="small" text @click="syncTagVisible = true">
                 {{ t('appearance.preview.components.restoreTag') }}
               </ZButton>
             </div>
@@ -518,7 +519,7 @@ function statusClass(status: PreviewTableRow['status']) {
               </div>
               <ZPopover>
                 <template #reference>
-                  <ZIconButton :aria-label="t('appearance.preview.components.accountOperation')" variant="solid">
+                  <ZIconButton :aria-label="t('appearance.preview.components.accountOperation')">
                     <MoreHorizontal />
                   </ZIconButton>
                 </template>

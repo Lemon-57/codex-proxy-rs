@@ -18,7 +18,8 @@ pub(crate) use chat::{
 pub(crate) use headers::is_non_codex_request_header;
 pub(crate) use interrupt::responses_api_interrupt_policy;
 pub(crate) use request::{
-    normalize_codex_outbound_input, normalize_codex_request_body, normalize_responses_lite_body,
+    OutboundInputEdits, normalize_codex_outbound_input, normalize_codex_request_body,
+    normalize_responses_lite_body,
 };
 pub(crate) use search_tools::declares_hosted_search;
 

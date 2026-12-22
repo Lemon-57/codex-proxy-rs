@@ -100,7 +100,7 @@ const banDetails = computed(() => {
 </script>
 
 <template>
-  <ZPopover trigger="hover-click" placement="top">
+  <ZPopover :trigger="['hover', 'click']" placement="top">
     <template #reference>
       <button type="button" class="inline-flex cursor-help flex-wrap items-center gap-1.5 border-0 bg-transparent p-0 text-left">
         <ZTag :type="tone">

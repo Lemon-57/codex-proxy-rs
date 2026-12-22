@@ -238,6 +238,7 @@ fn sdk_settings_contract_matches_host_declarations() {
             "../gateway-core/src/account/error_protection.rs",
             &[
                 "AccountErrorProtection",
+                "SessionErrorProtection",
                 "AccountErrorRule",
                 "AccountErrorCondition",
                 "AccountErrorField",

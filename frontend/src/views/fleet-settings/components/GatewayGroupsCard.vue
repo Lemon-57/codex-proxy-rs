@@ -86,7 +86,7 @@ function resolvedGroup(role: FleetSettingsGatewayRole): FleetSettingsGatewayReso
     <template #actions>
       <div class="flex flex-wrap items-center gap-2">
         <ZButton
-          variant="plain"
+          plain
           :loading="groupsLoading"
           :disabled="disabled"
           @click="emit('refreshGroups')"

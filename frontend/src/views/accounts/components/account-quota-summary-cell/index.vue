@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import type { Account } from '@/api'
-import { ZPopover } from '@codex-proxy/ui'
+import { ZPopover, ZProgress } from '@codex-proxy/ui'
 import { computed } from 'vue'
 import { useI18n } from 'vue-i18n'
 import AccountUsageWindow from '@/components/account-usage-window/index.vue'
@@ -111,7 +111,7 @@ const additionalEntryCount = computed(() => Math.max(summaryEntries.value.length
     <div v-else class="flex min-w-0 items-end gap-2">
       <!-- 共用列轨道为容量留位，进度条仍铺满整行，容量标记独立于额度弹层 -->
       <div class="grid min-w-0 flex-1 grid-cols-[minmax(0,1fr)_auto] gap-x-2">
-        <ZPopover class="col-span-full col-start-1 row-start-1 grid! w-full grid-cols-subgrid" trigger="hover-click" placement="right" :offset="12" :hover-delay="240">
+        <ZPopover class="col-span-full col-start-1 row-start-1 grid! w-full grid-cols-subgrid" :trigger="['hover', 'click']" placement="right" :offset="12" :show-after="240">
           <template #reference="{ open }">
             <button
               type="button"
@@ -125,23 +125,15 @@ const additionalEntryCount = computed(() => Math.max(summaryEntries.value.length
                   {{ detailTitle }}
                 </span>
                 <div class="col-span-full grid min-w-0 auto-cols-fr grid-flow-col gap-1">
-                  <div
+                  <ZProgress
                     v-for="{ window, label, presentation } in windowItems"
                     :key="window.key"
-                    class="h-1 w-full overflow-hidden rounded-full bg-z-border-secondary"
-                    role="progressbar"
+                    v-bind="presentation.progress"
+                    :stroke-width="4"
                     :aria-label="label"
-                    aria-valuemin="0"
-                    aria-valuemax="100"
                     :aria-valuenow="window.stale ? undefined : window.usedPercent ?? undefined"
                     :aria-valuetext="window.usedPercentDisplay"
-                  >
-                    <div
-                      class="h-full rounded-full transition-[width,background-color] duration-200 motion-reduce:transition-none"
-                      :class="presentation.barClass"
-                      :style="presentation.barStyle"
-                    />
-                  </div>
+                  />
                 </div>
               </div>
               <AccountUsageWindow

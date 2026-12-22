@@ -48,19 +48,19 @@ const status = defineModel<'all' | FleetTeamStatusKind>('status', { required: tr
     </div>
 
     <div class="flex flex-wrap items-center justify-end gap-2 sm:ml-auto">
-      <ZButton variant="plain" :disabled="busy" @click="emit('checkAll')">
+      <ZButton plain :disabled="busy" @click="emit('checkAll')">
         <template #icon>
           <RefreshCw class="size-4" />
         </template>
         {{ t('fleetTeams.toolbar.checkAll') }}
       </ZButton>
-      <ZButton variant="plain" :disabled="busy" @click="emit('syncGateway')">
+      <ZButton plain :disabled="busy" @click="emit('syncGateway')">
         <template #icon>
           <CloudSync class="size-4" />
         </template>
         {{ t('fleetTeams.toolbar.syncGateway') }}
       </ZButton>
-      <ZButton type="danger" variant="plain" :disabled="busy" @click="emit('refillAll')">
+      <ZButton type="danger" plain :disabled="busy" @click="emit('refillAll')">
         <template #icon>
           <UserMinus class="size-4" />
         </template>

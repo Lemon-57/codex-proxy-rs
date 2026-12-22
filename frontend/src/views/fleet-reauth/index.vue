@@ -152,13 +152,13 @@ function handleConcurrencyChange(value: string) {
           />
           <div class="flex items-center gap-2">
             <ZButton
-              variant="text"
+              text
               @click="showTeamDirectory = true"
             >
               {{ t('fleetReauth.teamDirectory.button') }}
             </ZButton>
             <ZButton
-              variant="plain"
+              plain
               :disabled="loading || directoryCompleting || busy"
               @click="load"
             >

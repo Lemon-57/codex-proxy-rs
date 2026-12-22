@@ -62,7 +62,7 @@ const { t } = useI18n({ useScope: 'global' })
       <ZIconButton
         v-if="selectedCount > 0"
         size="small"
-        variant="plain"
+        plain
         :disabled="busy"
         :title="t('fleetReauth.selection.clear')"
         :aria-label="t('fleetReauth.selection.clearAria')"

@@ -1,13 +1,13 @@
 <script setup lang="ts">
 import type { PrivacyRule } from '@/api'
 
-import { defineTableColumns, ZIconButton, ZSwitch, ZTable } from '@codex-proxy/ui'
+import { ZIconButton, ZSwitch, ZTable } from '@codex-proxy/ui'
 import { GripVertical, Pencil, Trash2 } from '@lucide/vue'
 import { usePreferredReducedMotion } from '@vueuse/core'
 import { moveArrayElement, useSortable } from '@vueuse/integrations/useSortable'
 import { computed, nextTick, shallowRef, useId, useTemplateRef, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
-import { actionColumn } from '@/utils/table'
+import { actionColumn, defineResizableColumns } from '@/utils/table'
 import { actions, scopes } from './presets'
 
 const props = defineProps<{ rules: PrivacyRule[], disabled: boolean }>()
@@ -86,7 +86,7 @@ function moveWithKeyboard(id: string, direction: -1 | 1) {
   void nextTick(() => focusMovedRule(id))
 }
 
-const columns = computed(() => (defineTableColumns<PrivacyRule>([
+const columns = computed(() => (defineResizableColumns<PrivacyRule>([
   {
     key: 'enabled',
     label: t('common.actions.enable'),
@@ -147,13 +147,14 @@ const columns = computed(() => (defineTableColumns<PrivacyRule>([
       </template>
       <template #actions="{ row }">
         <div class="table-actions">
-          <ZIconButton size="small" :disabled="disabled" :aria-label="t('settings.privacy.rules.edit', { name: row.name })" @click="emit('edit', row)">
+          <ZIconButton text size="small" :disabled="disabled" :aria-label="t('settings.privacy.rules.edit', { name: row.name })" @click="emit('edit', row)">
             <Pencil class="size-3.5" />
           </ZIconButton>
-          <ZIconButton size="small" :disabled="disabled" :aria-label="t('settings.privacy.rules.delete', { name: row.name })" @click="emit('remove', row)">
+          <ZIconButton text size="small" :disabled="disabled" :aria-label="t('settings.privacy.rules.delete', { name: row.name })" @click="emit('remove', row)">
             <Trash2 class="size-3.5" />
           </ZIconButton>
           <ZIconButton
+            text
             size="small"
             :disabled="sortingDisabled"
             :aria-label="t('settings.privacy.rules.dragToReorder', { name: row.name })"

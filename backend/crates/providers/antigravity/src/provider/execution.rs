@@ -223,14 +223,9 @@ impl AntigravityProvider {
                     let (operation, translator) = super::chat::prepare(operation, &terminal_context, session, replay)?;
                     (operation, translator, None)
                 };
-                let mut headers = crate::transport::request_headers(&operation, headers, selected.account_switch, profile.passthrough);
-                if !native_api {
-                    // 会话头只参与入站亲和，OAuth 上游使用账号派生的正文会话
-                    headers.retain(|header| {
-                        !header.name().eq_ignore_ascii_case("x-http-session-id")
-                            && !header.name().eq_ignore_ascii_case("x-session-id")
-                    });
-                }
+                let headers = crate::transport::request_headers(
+                    &operation, headers, selected.account_switch, profile.passthrough, native_api,
+                );
                 let resource = match &selected.material {
                     crate::credential::Authentication::OAuth(_) => {
                         Resource::CloudCode(feedback.clients.client(&feedback.origin, &selected.account, &profile, &headers)?)
@@ -297,7 +292,7 @@ impl AntigravityProvider {
                     None
                 } else {
                     match isolated_affinity.as_ref() {
-                        Some(key) => Some(super::affinity::upstream_session_id(key)),
+                        Some(key) => Some(crate::transport::upstream_session_id(key.expose_to_store())),
                         None if wire_compat.normalize_wire_format || carries_body_session => {
                             let scope = trusted_tenant.as_deref().unwrap_or(client_key_ref.as_str());
                             let digest = super::refusal_guard::keyed_hmac_hex(
@@ -313,7 +308,7 @@ impl AntigravityProvider {
                                 digest,
                             )
                             .ok()
-                            .map(|isolated| super::affinity::upstream_session_id(&isolated))
+                            .map(|isolated| crate::transport::upstream_session_id(isolated.expose_to_store()))
                         }
                         None => None,
                     }

@@ -7,10 +7,10 @@
 
 use std::collections::BTreeSet;
 use std::fmt;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 use bytes::Bytes;
-use gateway_protocol::request::{Daybreak, RequestFacts, request_facts};
+use gateway_protocol::request::{Daybreak, RequestFacts, StringDigests, request_facts};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
@@ -419,9 +419,17 @@ impl fmt::Debug for RawHttpPayload {
 }
 
 /// 通用生成请求
-#[derive(Clone, PartialEq)]
+#[derive(Clone)]
 pub struct GenerateRequest {
     payload: Arc<GeneratePayload>,
+    string_digests: Weak<StringDigests>,
+}
+
+// 传输时的计算结果不属于请求语义，也不延长中间件正文的生命周期
+impl PartialEq for GenerateRequest {
+    fn eq(&self, other: &Self) -> bool {
+        self.payload == other.payload
+    }
 }
 
 #[derive(Clone, PartialEq)]
@@ -431,6 +439,7 @@ struct GeneratePayload {
     source_image_generation: bool,
     wire_facts: RequestFacts,
     protocol_payload: ProtocolPayload,
+    client_session_id: Option<String>,
     client_turn: Option<ClientTurn>,
     provider_session_state: Option<ProviderSessionState>,
     source_requirements: Option<CapabilityRequirements>,
@@ -444,11 +453,13 @@ pub struct ClientTurn {
     turn_id: String,
 }
 
+fn valid_client_identity(value: &str) -> bool {
+    validate_text(value, 256, false, None).is_ok() && !value.trim().is_empty()
+}
+
 impl ClientTurn {
     pub fn new(thread_id: String, turn_id: String) -> Option<Self> {
-        if [thread_id.as_str(), turn_id.as_str()].iter().any(|value| {
-            value.trim().is_empty() || value.len() > 256 || value.chars().any(char::is_control)
-        }) {
+        if !valid_client_identity(&thread_id) || !valid_client_identity(&turn_id) {
             return None;
         }
         Some(Self { thread_id, turn_id })
@@ -464,6 +475,17 @@ impl ClientTurn {
 }
 
 impl GenerateRequest {
+    /// 绑定当前入站正文的候选索引，使用方须按最终字节查找
+    pub fn set_string_digests(&mut self, digests: &Arc<StringDigests>) {
+        self.string_digests = Arc::downgrade(digests);
+    }
+
+    /// 请求准备结束后允许索引失效，不能据此判定是否续接
+    #[must_use]
+    pub fn string_digests(&self) -> Weak<StringDigests> {
+        self.string_digests.clone()
+    }
+
     /// 只在命中后对共享请求执行写时复制，重试持有的原请求仍可独立使用
     pub(crate) fn apply_prompt_edit(&mut self, edit: gateway_protocol::prompt_rewrite::PromptEdit) {
         let wire = match self.protocol_payload().raw_json_body() {
@@ -497,12 +519,14 @@ impl GenerateRequest {
     #[must_use]
     pub fn from_protocol_payload(protocol_payload: ProtocolPayload) -> Self {
         Self {
+            string_digests: Weak::new(),
             payload: Arc::new(GeneratePayload {
                 source_protocol: None,
                 requires_native_protocol: false,
                 source_image_generation: false,
                 wire_facts: request_facts(protocol_payload.protocol(), protocol_payload.body()),
                 protocol_payload,
+                client_session_id: None,
                 client_turn: None,
                 provider_session_state: None,
                 source_requirements: None,
@@ -526,6 +550,18 @@ impl GenerateRequest {
     #[must_use]
     pub fn daybreak(&self) -> Option<Daybreak> {
         self.payload.wire_facts.daybreak
+    }
+
+    #[must_use]
+    pub fn with_client_session_id(mut self, id: Option<String>) -> Self {
+        Arc::make_mut(&mut self.payload).client_session_id =
+            id.filter(|value| valid_client_identity(value));
+        self
+    }
+
+    #[must_use]
+    pub fn client_session_id(&self) -> Option<&str> {
+        self.payload.client_session_id.as_deref()
     }
 
     #[must_use]
@@ -1147,6 +1183,7 @@ impl Operation {
                 }
                 Ok(Self::Generate(GenerateRequest {
                     payload: Arc::new(payload),
+                    string_digests: request.string_digests,
                 }))
             }
             Self::GenerateImage(request) => {

@@ -540,7 +540,7 @@ watch(() => props.team.id, () => {
         <span v-if="snapshot || mother?.lastSubscriptionProbe?.ok === false" class="text-z-sm text-z-warning">
           {{ snapshot ? (team.lastSync ? t('fleetTeams.detail.snapshotHint') : t('fleetTeams.detail.syncSourceLocal')) : t('fleetTeams.detail.seatError') }}
         </span>
-        <ZPopover v-if="syncErrors" trigger="hover-click" placement="top">
+        <ZPopover v-if="syncErrors" :trigger="['hover', 'click']" placement="top">
           <template #reference>
             <button type="button" class="cursor-help border-0 bg-transparent p-0 text-z-xs text-z-link">
               {{ t('fleetTeams.detail.syncReason') }}
@@ -577,13 +577,13 @@ watch(() => props.team.id, () => {
           </p>
         </div>
         <div class="flex flex-wrap items-center gap-2">
-          <ZButton variant="plain" :disabled="busy || !mother" @click="emit('sync')">
+          <ZButton plain :disabled="busy || !mother" @click="emit('sync')">
             <template #icon>
               <RefreshCw class="size-4" />
             </template>
             {{ t('fleetTeams.detail.syncMembers') }}
           </ZButton>
-          <ZButton variant="plain" :disabled="busy || !mother" @click="emit('check')">
+          <ZButton plain :disabled="busy || !mother" @click="emit('check')">
             <template #icon>
               <Check class="size-4" />
             </template>
@@ -595,7 +595,7 @@ watch(() => props.team.id, () => {
             </template>
             {{ t('fleetTeams.detail.normalizeOwners') }}
           </ZButton>
-          <ZButton type="danger" variant="plain" :disabled="busy || !workspaceId" @click="requestClear">
+          <ZButton type="danger" plain :disabled="busy || !workspaceId" @click="requestClear">
             <template #icon>
               <Trash2 class="size-4" />
             </template>
@@ -625,7 +625,7 @@ watch(() => props.team.id, () => {
           <ZButton
             size="small"
             type="danger"
-            variant="plain"
+            plain
             :disabled="busy || !selectedRemovalTargets.length"
             @click="requestRemoveSelected"
           >
@@ -696,7 +696,7 @@ watch(() => props.team.id, () => {
           <template #quota5h="{ row }">
             <div class="grid gap-1">
               <span class="font-mono text-z-xs tabular-nums" :class="quotaClass(row.quota5h)">
-                <ZPopover v-if="!row.quotaLocal && row.quota5h !== null && row.gateway?.quota5h" trigger="hover-click" placement="top">
+                <ZPopover v-if="!row.quotaLocal && row.quota5h !== null && row.gateway?.quota5h" :trigger="['hover', 'click']" placement="top">
                   <template #reference>
                     <button type="button" class="cursor-help border-0 bg-transparent p-0">{{ quotaText(row.quota5h) }}</button>
                   </template>
@@ -717,7 +717,7 @@ watch(() => props.team.id, () => {
           <template #quota7d="{ row }">
             <div class="grid gap-1">
               <span class="font-mono text-z-xs tabular-nums" :class="quotaClass(row.quota7d)">
-                <ZPopover v-if="!row.quotaLocal && row.quota7d !== null && row.gateway?.quota7d" trigger="hover-click" placement="top">
+                <ZPopover v-if="!row.quotaLocal && row.quota7d !== null && row.gateway?.quota7d" :trigger="['hover', 'click']" placement="top">
                   <template #reference>
                     <button type="button" class="cursor-help border-0 bg-transparent p-0">{{ quotaText(row.quota7d) }}</button>
                   </template>
@@ -741,7 +741,7 @@ watch(() => props.team.id, () => {
             </ZTag>
           </template>
           <template #status="{ row }">
-            <ZPopover v-if="row.availability.reason" trigger="hover-click" placement="top">
+            <ZPopover v-if="row.availability.reason" :trigger="['hover', 'click']" placement="top">
               <template #reference>
                 <button type="button" class="cursor-help border-0 bg-transparent p-0">
                   <ZTag :type="row.availability.type">
